@@ -1277,7 +1277,16 @@ pub fn merge_disallowed_tools_for_main(settings_tools: &[String]) -> Vec<String>
 
 /// Stable hook filenames under `{GROK_HOME}/hooks/` (agent-home when independent).
 pub const NATIVE_MEDIA_BLOCK_HOOK_FILE: &str = "grok-app-block-native-imagine.json";
-pub const NATIVE_MEDIA_BLOCK_HOOK_SCRIPT: &str = "grok-app-block-native-imagine.sh";
+pub const NATIVE_MEDIA_BLOCK_HOOK_UNIX_SCRIPT: &str = "grok-app-block-native-imagine.sh";
+pub const NATIVE_MEDIA_BLOCK_HOOK_WINDOWS_SCRIPT: &str = "grok-app-block-native-imagine.cmd";
+
+fn native_media_block_hook_script_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        NATIVE_MEDIA_BLOCK_HOOK_WINDOWS_SCRIPT
+    } else {
+        NATIVE_MEDIA_BLOCK_HOOK_UNIX_SCRIPT
+    }
+}
 
 /// Deny reason when native Imagine tools fire on custom main.
 pub fn native_media_block_hook_reason() -> &'static str {
@@ -1379,19 +1388,62 @@ PY
     )
 }
 
+fn powershell_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Windows command script for the managed hook. Grok Build invokes hook commands
+/// directly, so a POSIX `.sh` file can be handed to PowerShell as a document
+/// instead of a process. Keep this a `.cmd` entry point and use the inbox
+/// PowerShell executable to consume the event JSON from stdin.
+fn native_media_block_hook_windows_powershell_body(block_image_read: bool) -> String {
+    let reason_imagine = powershell_single_quoted(native_media_block_hook_reason());
+    let reason_read = powershell_single_quoted(native_media_block_read_image_reason());
+    let block_flag = if block_image_read { "$true" } else { "$false" };
+    format!(
+        r#"$raw = [Console]::In.ReadToEnd(); if ([string]::IsNullOrWhiteSpace($raw)) {{ exit 0 }}; try {{ $ev = $raw | ConvertFrom-Json -ErrorAction Stop }} catch {{ exit 0 }}; $reasonImagine = '{reason_imagine}'; $reasonRead = '{reason_read}'; $blockImageRead = {block_flag}; function Deny([string]$reason) {{ [Console]::Out.WriteLine((@{{ decision = 'deny'; reason = $reason }} | ConvertTo-Json -Compress)); exit 0 }}; $name = [string]$ev.toolName; if (-not $name) {{ $name = [string]$ev.tool_name }}; $nameLower = $name.ToLowerInvariant(); if (@('image_gen','image_edit','image_to_video','reference_to_video') -contains $nameLower) {{ Deny $reasonImagine }}; if ($blockImageRead -and @('read_file','read','notebookread') -contains $nameLower) {{ $toolInput = $ev.toolInput; if ($null -eq $toolInput) {{ $toolInput = $ev.tool_input }}; $path = $toolInput.target_file; if ($null -eq $path) {{ $path = $toolInput.path }}; if ($null -eq $path) {{ $path = $toolInput.file_path }}; if ($null -eq $path) {{ $path = $toolInput.filePath }}; if ($path -is [System.Array] -and $path.Count -gt 0) {{ $path = $path[0] }}; $lower = ([string]$path).Trim().ToLowerInvariant(); if (@('.png','.jpg','.jpeg','.gif','.webp','.bmp','.heic','.avif','.svg') | Where-Object {{ $lower.EndsWith($_) }}) {{ Deny $reasonRead }} }}; exit 0"#
+    )
+}
+
+fn native_media_block_hook_windows_script_body(block_image_read: bool) -> String {
+    use base64::Engine;
+
+    let command = native_media_block_hook_windows_powershell_body(block_image_read);
+    let utf16le: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
+    format!(
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}\r\n"
+    )
+}
+
+fn native_media_block_hook_script_body_for_platform(
+    block_image_read: bool,
+    windows: bool,
+) -> String {
+    if windows {
+        native_media_block_hook_windows_script_body(block_image_read)
+    } else {
+        native_media_block_hook_script_body_with(block_image_read)
+    }
+}
+
 /// JSON body for the managed PreToolUse hook that denies native Imagine tools
 /// and read_file of image files (custom text-only main safety).
 ///
 /// `command` is relative to the hook JSON file (Grok resolves relative paths).
 /// Matcher is broad; the script decides allow vs deny from stdin toolName/input.
 pub fn native_media_block_hook_json() -> String {
+    native_media_block_hook_json_for_command(native_media_block_hook_script_name())
+}
+
+fn native_media_block_hook_json_for_command(command: &str) -> String {
     let doc = serde_json::json!({
         "hooks": {
             "PreToolUse": [{
                 "matcher": "^(image_gen|image_edit|image_to_video|reference_to_video|read_file|Read|NotebookRead)$",
                 "hooks": [{
                     "type": "command",
-                    "command": NATIVE_MEDIA_BLOCK_HOOK_SCRIPT,
+                    "command": command,
                     "timeout": 5
                 }]
             }]
@@ -1414,7 +1466,7 @@ fn current_main_is_text_only() -> bool {
 
 /// Install or remove the native-Imagine block hook under agent GROK_HOME.
 ///
-/// When `enabled` (custom + inject): write `{home}/hooks/grok-app-block-native-imagine.{json,sh}`.
+/// When `enabled` (custom + inject): write the platform-native managed hook.
 /// When disabled: remove those managed files only (never touch user hooks).
 pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> Result<(), String> {
     if session_data_mode == "shared" {
@@ -1424,12 +1476,20 @@ pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> R
     let home = crate::paths::resolve_agent_grok_home(session_data_mode);
     let hooks_dir = home.join("hooks");
     let path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE);
-    let script_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+    let script_path = hooks_dir.join(native_media_block_hook_script_name());
+    let stale_script_path = hooks_dir.join(if cfg!(target_os = "windows") {
+        NATIVE_MEDIA_BLOCK_HOOK_UNIX_SCRIPT
+    } else {
+        NATIVE_MEDIA_BLOCK_HOOK_WINDOWS_SCRIPT
+    });
     if enabled {
         fs::create_dir_all(&hooks_dir).map_err(|e| format!("create agent hooks dir: {e}"))?;
         let body = native_media_block_hook_json();
         let block_image_read = current_main_is_text_only();
-        let script = native_media_block_hook_script_body_with(block_image_read);
+        let script = native_media_block_hook_script_body_for_platform(
+            block_image_read,
+            cfg!(target_os = "windows"),
+        );
         let need_json = match fs::read_to_string(&path) {
             Ok(existing) => existing != body,
             Err(_) => true,
@@ -1450,6 +1510,9 @@ pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> R
                 let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
             }
         }
+        if stale_script_path.is_file() {
+            let _ = fs::remove_file(&stale_script_path);
+        }
         if need_json || need_script {
             tracing::info!(
                 target: "official_aux",
@@ -1463,6 +1526,9 @@ pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> R
         }
         if script_path.is_file() {
             let _ = fs::remove_file(&script_path);
+        }
+        if stale_script_path.is_file() {
+            let _ = fs::remove_file(&stale_script_path);
         }
         if !path.exists() {
             tracing::info!(
@@ -2536,7 +2602,7 @@ A UI screenshot.
         let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap_or("");
-        assert_eq!(cmd, NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+        assert_eq!(cmd, native_media_block_hook_script_name());
         let script = native_media_block_hook_script_body();
         assert!(script.contains("decision"));
         assert!(script.contains("deny"));
@@ -2548,6 +2614,24 @@ A UI screenshot.
         assert!(vision.contains("BLOCK_IMAGE_READ = False"));
         let text_only = native_media_block_hook_script_body_with(true);
         assert!(text_only.contains("BLOCK_IMAGE_READ = True"));
+
+        let windows_json =
+            native_media_block_hook_json_for_command(NATIVE_MEDIA_BLOCK_HOOK_WINDOWS_SCRIPT);
+        let windows: serde_json::Value =
+            serde_json::from_str(&windows_json).expect("windows hook json");
+        assert_eq!(
+            windows["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            NATIVE_MEDIA_BLOCK_HOOK_WINDOWS_SCRIPT
+        );
+        let windows_script = native_media_block_hook_script_body_for_platform(true, true);
+        assert!(windows_script.starts_with("@echo off"));
+        assert!(windows_script.contains("powershell.exe -NoProfile"));
+        assert!(windows_script.contains("-EncodedCommand "));
+        assert!(windows_script.len() < 8_191, "Windows cmd line is too long");
+        let windows_powershell = native_media_block_hook_windows_powershell_body(true);
+        assert!(windows_powershell.contains("[Console]::In.ReadToEnd"));
+        assert!(windows_powershell.contains("decision = 'deny'"));
+        assert!(windows_powershell.contains("official-aux__image_gen"));
     }
 
     #[test]

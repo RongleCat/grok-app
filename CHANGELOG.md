@@ -13,6 +13,14 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows custom-provider sessions no longer run the managed media hook as a POSIX script.
+
+**中文 · 修复**
+
+- Windows 自定义提供商会使用原生方式运行托管媒体钩子，不再当作 POSIX 脚本执行。
+
 ## [0.2.51] - 2026-11-14
 
 > **Highlight:** Rewound chats keep their new replies, and model menus use a fresh catalog.
