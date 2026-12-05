@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  countChatMatches,
   findChatMatches,
   findMatchesBeforeVisible,
   formatChatFindCount,
@@ -161,5 +162,27 @@ describe("formatChatFindCount", () => {
     expect(formatChatFindCount(0, 5)).toEqual({ current: 1, total: 5 });
     expect(formatChatFindCount(4, 5)).toEqual({ current: 5, total: 5 });
     expect(formatChatFindCount(0, 0)).toEqual({ current: 0, total: 0 });
+  });
+});
+
+describe("Unicode chat-find offsets", () => {
+  it.each([
+    ["İstanbul", "i", 0, 1],
+    ["AİB", "ai", 0, 2],
+    ["İ🙂letter", "LETTER", 3, 9],
+    ["İ🙂x", "İ", 0, 1],
+    ["İ ΣΩΣ", "σως", 2, 5],
+  ])("maps %s / %s back to the original text", (text, query, start, end) => {
+    expect(findChatMatches(query, [{ id: "m", role: "assistant", content: text }]))
+      .toEqual([{ index: 0, messageId: "m", occurrence: 0, start, end }]);
+    const parts = splitHighlightParts(text, query);
+    expect(parts.filter((p) => p.match).map((p) => p.text)).toEqual([text.slice(start, end)]);
+    expect(parts.map((p) => p.text).join("")).toBe(text);
+    expect(countChatMatches(text, query)).toBe(1);
+  });
+
+  it("counts adjacent original characters once each", () => {
+    expect(countChatMatches("İİ", "i")).toBe(2);
+    expect(splitHighlightParts("İİ", "i").map((p) => p.text)).toEqual(["İ", "İ"]);
   });
 });
