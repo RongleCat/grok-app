@@ -16,6 +16,8 @@
  * - Path-less blob drops (some cross-app images) may still need paste / picker.
  */
 
+import { detectAppPlatform, type AppPlatform } from "./appPlatform";
+
 /** How long HTML5 drop should yield to a just-handled Tauri OS drop. */
 export const HTML5_NATIVE_DROP_GUARD_MS = 400;
 
@@ -54,13 +56,20 @@ export function pathsFromDroppedFiles(files: Iterable<File>): string[] {
 }
 
 /** `file://` URL → local path (Windows drive letters un-prefixed). */
-export function fileUrlToFsPath(raw: string): string | null {
+export function fileUrlToFsPath(
+  raw: string,
+  platform = detectAppPlatform(),
+): string | null {
   const s = raw.trim();
   if (!/^file:/i.test(s)) return null;
   try {
     const u = new URL(s);
     if (u.protocol !== "file:") return null;
     let path = decodeURIComponent(u.pathname);
+    if (u.hostname) {
+      if (platform !== "win" || !/^\/[^/]/.test(path)) return null;
+      return `\\\\${u.hostname}${path.replaceAll("/", "\\")}`;
+    }
     // Chromium file URLs use `/C:/...` — strip the leading slash.
     if (/^\/[A-Za-z]:[\\/]/.test(path)) path = path.slice(1);
     // file://localhost/Users/... → pathname already `/Users/...`
@@ -74,7 +83,10 @@ export function fileUrlToFsPath(raw: string): string | null {
  * Decode `text/uri-list` lines into absolute filesystem paths.
  * Ignores http(s) links and blank / comment lines.
  */
-export function pathsFromUriList(raw: string | null | undefined): string[] {
+export function pathsFromUriList(
+  raw: string | null | undefined,
+  platform: AppPlatform = detectAppPlatform(),
+): string[] {
   if (!raw) return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -83,7 +95,7 @@ export function pathsFromUriList(raw: string | null | undefined): string[] {
     if (!t || t.startsWith("#")) continue;
     let path = "";
     if (/^file:/i.test(t)) {
-      path = fileUrlToFsPath(t) ?? "";
+      path = fileUrlToFsPath(t, platform) ?? "";
     } else if (
       /^[A-Za-z]:[\\/]/.test(t) ||
       t.startsWith("\\\\") ||
@@ -105,6 +117,7 @@ export function pathsFromUriList(raw: string | null | undefined): string[] {
  */
 export function pathsFromDataTransfer(
   data: DataTransfer | null | undefined,
+  platform: AppPlatform = detectAppPlatform(),
 ): string[] {
   if (!data) return [];
   const files = data.files?.length ? Array.from(data.files) : [];
@@ -120,7 +133,7 @@ export function pathsFromDataTransfer(
   try {
     const types = Array.from(data.types ?? []);
     if (types.includes("text/uri-list")) {
-      for (const p of pathsFromUriList(data.getData("text/uri-list"))) push(p);
+      for (const p of pathsFromUriList(data.getData("text/uri-list"), platform)) push(p);
     }
   } catch {
     /* getData can throw outside drop in some engines */
