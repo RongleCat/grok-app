@@ -118,7 +118,7 @@
   "pnpm": {
     "overrides": {
       "markdown-it": "14.3.3",
-      "dompurify": "^3.4.17"
+      "dompurify": "^3.5.1"
     },
     "patchedDependencies": {
       "mdast-util-gfm-autolink-literal@2.0.1": "patches/mdast-util-gfm-autolink-literal@2.0.1.patch"
