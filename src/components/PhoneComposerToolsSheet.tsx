@@ -256,6 +256,8 @@ export function PhoneComposerToolsSheet({
     officialModels: modelList,
     providers,
     officialGroupTitle: labels.modelGroupOfficial,
+    activeSource,
+    activeProviderId,
   });
   const customRoute =
     activeSource === "custom"

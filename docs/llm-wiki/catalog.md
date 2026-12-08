@@ -23,7 +23,7 @@ CLI `models_cache.json` 的 `info.context_window` 是目录默认值（Grok 4.7 
 
 `/context-window` 与 Grok Build pager 相同：接受 `256k` / `1m`（大小写不敏感）或原始 token 数；空参数给出用法和当前值；不在列表里则报未知。新对话还没有 `session/new` 时，选择会记在 composer 上并在第一次建会话的 `session/set_model` 里带上 `_meta.contextWindow`，菜单立刻显示新长度。只有一个或没有可选窗口时命令说明该模型不能选。缩到比当前用量更小的窗口时，自动压缩由 CLI 自己做。
 
-自定义提供商仍在同一行手填 token，写入通道配置，不走这条 ACP。
+自定义提供商同一行改用上下文预算按钮（128K、200K、256K、500K、1M），点选直接沿用原保存逻辑写入通道配置，不走这条 ACP；已有非预设值也保留为按钮并显示选中状态，这些是用户设置的预算，不代表探测到服务商支持该最大长度。
 
 `/context` 读取 live 会话的 `x.ai/session/info`（先 `_x.ai/session/info`）。用量菜单按 pager 拆成系统提示、消息、推理/开销、空闲，工具定义、技能、工作流、MCP 标成已经算进上面的行。自动压缩阈值和剩余 token 用快照里的 `autoCompactThresholdPercent`。没有活动会话时命令报错，不把这行发给模型。会话信息拿不到时，菜单仍用原来的角色估算。
 
@@ -206,10 +206,12 @@ grok --no-auto-update --permission-mode <mode> agent [--model <id>] [--reasoning
 
 ## 服务商
 
-自定义提供商 = 渠道路由。Composer **模型菜单**会聚合：
+自定义提供商 = 渠道路由。Composer **模型菜单**只展示当前服务商：
 
-1. **官方**分组：catalog 模型（`availableModels`）
-2. **每个已配置提供商**一组：列出该提供商 catalog 中的全部请求模型（`models[]`，每项含 **展示名称** + model id），**不**在菜单里拉远程 `/v1/models`
+1. **官方**路由：catalog 模型（`availableModels`），不混入自定义服务商。
+2. **自定义**路由：只列出当前提供商 `models[]` 与 `verifiedModelIds` 的交集，不显示其他服务商、未验证或通信失败的模型；尚未检测时显示检测中，无成功模型时显示暂无可用模型，说明按钮提示“只显示可用模型”。
+
+自定义目录在启动、切换服务商、窗口重新聚焦、网络恢复、打开模型菜单和提供商设置时后台刷新，仅检测当前选中的服务商，正常刷新由 Host 限频。`/models` 仅提供候选型号，实际通信成功才加入 `verifiedModelIds`。刷新保留已有模型配置以维持旧会话映射，不切换当前聊天模型、不回收运行中的 Agent，也不覆盖设置里尚未保存的编辑草稿；切换服务商后的过期结果不能改写当前选择。
 
 选择一条模型只写入这条对话（`composer_prefs_set` 的 `provider_id` / `modelId`）。不调用 `providers_activate`，也不改全局 `[models].default`。Settings → **Use** 才是全局路由，会回收所有 warm agent。
 

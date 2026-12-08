@@ -62,6 +62,9 @@ import {
   type ComposerPortalMenu,
 } from "@/components/ComposerPortalPop";
 import { FLOATING_MENU_Z_INDEX } from "@/lib/floatingMenu";
+import { requestProviderModelsRefresh } from "@/lib/providerModelRefresh";
+import { createT, resolveLocale } from "@/i18n";
+import { IconInfo } from "@/components/icons";
 
 type Pane = "simple" | "advanced";
 type HubFlyout = "models" | "effort" | "window";
@@ -71,8 +74,8 @@ const FLYOUT_EDGE = 8;
 const FLYOUT_MIN_W = 168;
 
 function flyoutPreferredWidth(kind: HubFlyout, measured: number): number {
-  // Window flyout needs room for token input + Save side-by-side; don't
-  // collapse to a clipped hit target after the first measure pass.
+  // Keep context-window choices wide enough to avoid clipped hit targets
+  // after the first measure pass.
   if (kind === "window") return Math.max(measured, 260);
   if (measured > 0) return measured;
   return kind === "models" ? 220 : 200;
@@ -391,7 +394,7 @@ export interface ComposerModelMenuProps {
   /** Effective context window (tokens) for the active route. */
   contextWindow?: number | null;
   /**
-   * True for custom routes (type a token count). Official routes with more
+   * True for custom routes (choose a preset). Official routes with more
    * than one advertised window list those sizes instead.
    */
   contextWindowEditable?: boolean;
@@ -582,7 +585,6 @@ export function ComposerModelMenu({
 }: ComposerModelMenuProps) {
   const [pane, setPane] = useState<Pane>("simple");
   const [modelQuery, setModelQuery] = useState("");
-  const [windowDraft, setWindowDraft] = useState("");
   const modelSearchRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
@@ -594,6 +596,8 @@ export function ComposerModelMenu({
   const [flySide, setFlySide] = useState<"left" | "right">("right");
   const flyLeave = useRef(0);
   const [bodyH, setBodyH] = useState<number | undefined>(undefined);
+  const [modelInfoOpen, setModelInfoOpen] = useState(false);
+  const tr = useMemo(() => createT(resolveLocale(locale)), [locale]);
   const modelMenu = useComposerPortalMenu({
     estHeight: 320,
     width: 280,
@@ -628,10 +632,16 @@ export function ComposerModelMenu({
   const officialWindowChoices = contextWindowEditable
     ? []
     : selectableContextWindows(findModel(modelId, modelList));
+  const windowChoices = contextWindowEditable
+    ? [...new Set([128000, 200000, 256000, 500000, 1000000,
+        ...(contextWindow && contextWindow > 0 ? [contextWindow] : [])])].sort((a, b) => a - b)
+    : officialWindowChoices;
   const groups = buildComposerModelGroups({
     officialModels: modelList,
     providers,
     officialGroupTitle: labels.modelGroupOfficial,
+    activeSource,
+    activeProviderId,
   });
   const filteredGroups = filterComposerModelGroups(groups, modelQuery);
   const activeModel = findModel(modelId, modelList);
@@ -656,11 +666,16 @@ export function ComposerModelMenu({
     setHubFlyout(null);
     if (modelMenu.open) return;
     setPane("simple");
+    setModelInfoOpen(false);
     setBodyH(undefined);
     clearModelQuery();
   }, [modelMenu.open, modelMenu.exiting]);
 
   useEffect(() => () => window.clearTimeout(flyLeave.current), []);
+
+  useEffect(() => {
+    if (modelMenu.open && activeSource === "custom" && activeProviderId) requestProviderModelsRefresh(activeProviderId);
+  }, [modelMenu.open, activeSource, activeProviderId]);
 
   useLayoutEffect(() => {
     if (!modelMenu.open) return;
@@ -903,14 +918,7 @@ export function ComposerModelMenu({
               }
               aria-haspopup="true"
               aria-expanded={hubFlyout === "window"}
-              onMouseEnter={() => {
-                setWindowDraft(
-                  contextWindowEditable && contextWindow
-                    ? String(contextWindow)
-                    : "",
-                );
-                showFlyout("window");
-              }}
+              onMouseEnter={() => showFlyout("window")}
               onFocus={() => showFlyout("window")}
               onClick={() => showFlyout("window")}
             >
@@ -965,14 +973,16 @@ export function ComposerModelMenu({
               onMouseLeave={hideFlyoutSoon}
             >
               {hubFlyout === "models" ? (
-                groups.length === 0 ? (
-                  <div className="cmm__opt cmm__opt--muted" role="status">
-                    <span className="cmm__opt-main">
-                      <span className="cmm__opt-title">{modelId || "—"}</span>
-                    </span>
-                  </div>
-                ) : (
                   <div className="cmm__flyout-stack">
+                    {activeSource === "custom" ? (
+                      <div className="cmm__availability-head">
+                        <span>{providers.find((p) => p.id === activeProviderId)?.name}</span>
+                        <button type="button" className="cmm__availability-info" aria-label={tr("composer.modelAvailabilityInfo")} aria-expanded={modelInfoOpen} onClick={() => setModelInfoOpen((open) => !open)}>
+                          <IconInfo size={14} />
+                        </button>
+                        {modelInfoOpen ? <div className="cmm__availability-note" role="note">{tr("composer.modelAvailabilityExplanation")}</div> : null}
+                      </div>
+                    ) : null}
                     <div className="cmm__search">
                       <input
                         ref={modelSearchRef}
@@ -994,7 +1004,9 @@ export function ComposerModelMenu({
                         <div className="cmm__opt cmm__opt--muted" role="status">
                           <span className="cmm__opt-main">
                             <span className="cmm__opt-title">
-                              {labels.modelSearchEmpty}
+                              {groups.length === 0 && activeSource === "custom"
+                                ? tr(providers.find((p) => p.id === activeProviderId)?.verifiedModelIds === undefined ? "composer.modelChecking" : "composer.modelNoneAvailable")
+                                : labels.modelSearchEmpty}
                             </span>
                           </span>
                         </div>
@@ -1049,7 +1061,6 @@ export function ComposerModelMenu({
                       )}
                     </div>
                   </div>
-                )
               ) : hubFlyout === "effort" ? (
                 pickerStops.map((s) => {
                   const active = s.spawnId === effort;
@@ -1078,14 +1089,15 @@ export function ComposerModelMenu({
                     </button>
                   );
                 })
-              ) : officialWindowChoices.length > 1 ? (
-                officialWindowChoices.map((n) => {
+              ) : windowChoices.length > 1 ? (
+                windowChoices.map((n) => {
                   const active = contextWindow === n;
                   return (
                     <button
                       key={n}
                       type="button"
                       className={"cmm__opt" + (active ? " is-active" : "")}
+                      aria-pressed={active}
                       onClick={() => onContextWindow?.(n)}
                     >
                       <span className="cmm__opt-main">
@@ -1101,45 +1113,6 @@ export function ComposerModelMenu({
                     </button>
                   );
                 })
-              ) : contextWindowEditable ? (
-                <div className="cmm__window-edit">
-                  <div className="cmm__window-edit__label">
-                    {labels.contextWindowCustom}
-                  </div>
-                  <div className="cmm__inline-edit">
-                    <input
-                      type="number"
-                      inputMode="numeric"
-                      min={1}
-                      value={windowDraft}
-                      placeholder={labels.contextWindowPlaceholder}
-                      aria-label={labels.contextWindowCustom}
-                      onChange={(e) => setWindowDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          const n = parseInt(windowDraft, 10);
-                          if (Number.isFinite(n) && n > 0) {
-                            onContextWindow?.(n);
-                          }
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="cmm__inline-save"
-                      disabled={!Number.isFinite(parseInt(windowDraft, 10))}
-                      onClick={() => {
-                        const n = parseInt(windowDraft, 10);
-                        if (Number.isFinite(n) && n > 0) {
-                          onContextWindow?.(n);
-                        }
-                      }}
-                    >
-                      {labels.contextWindowSave}
-                    </button>
-                  </div>
-                </div>
               ) : (
                 <div className="cmm__opt cmm__opt--muted">
                   <span className="cmm__opt-main">

@@ -586,73 +586,6 @@
   -webkit-appearance: none;
 }
 
-.cmm__window-edit {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 4px 6px 6px;
-  min-width: 0;
-  box-sizing: border-box;
-}
-
-.cmm__window-edit__label {
-  font-size: 12px;
-  line-height: 1.3;
-  color: var(--text-secondary);
-  padding: 0 2px;
-}
-
-.cmm__inline-edit {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-}
-.cmm__inline-edit input {
-  flex: 1 1 0;
-  min-width: 0;
-  /* type=number carries an intrinsic minimum width in some engines (notably
-     WKWebView); width:0 lets flex ignore it so the Save button always fits. */
-  width: 0;
-  min-height: 32px;
-  padding: 6px 10px;
-  font-size: 13px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  color: inherit;
-  outline: none;
-  box-sizing: border-box;
-}
-.cmm__inline-edit input:focus {
-  border-color: var(--border-focus, var(--accent, #6b8cff));
-}
-.cmm__inline-save {
-  flex: 0 0 auto;
-  min-width: 52px;
-  min-height: 32px;
-  padding: 6px 12px;
-  font-size: 13px;
-  font-weight: 550;
-  line-height: 1;
-  background: var(--accent, #6b8cff);
-  color: #fff;
-  border: none;
-  border-radius: 8px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.cmm__inline-save:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.cmm__inline-save:hover:not(:disabled) {
-  filter: brightness(1.06);
-}
-
-
 .cmm__opt {
   display: flex;
   align-items: flex-start;
@@ -1372,3 +1305,28 @@ textarea::-webkit-scrollbar-thumb:active,
   gap: 6px;
   flex-shrink: 0;
 }
+.cmm__availability-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.cmm__availability-info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.cmm__availability-info:hover { background: var(--bg-hover); }
+.cmm__availability-info:focus-visible { outline: 2px solid var(--accent); }
+.cmm__availability-note { flex-basis: 100%; line-height: 1.5; }

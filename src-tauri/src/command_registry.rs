@@ -364,6 +364,7 @@ pub fn app_invoke_handler(
         commands::session_import_transcript_file,
         // ── Providers, aux models & editors ──
         commands::providers_list,
+        commands::providers_refresh_models,
         commands::providers_upsert,
         commands::providers_remove,
         commands::providers_set_default,
