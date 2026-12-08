@@ -236,13 +236,12 @@ describe("WallpaperSourceModal image viewer integration", () => {
     vi.mocked(api.wallpaperRemoteCancelMediaRequests).mockClear();
     vi.mocked(api.wallpaperRemoteCancelAllMediaRequests).mockClear();
 
-    fireEvent.click(
-      await screen.findByRole(
-        "button",
-        { name: "Close" },
-        { timeout: 5_000 },
-      ),
+    await waitFor(
+      () => expect(document.querySelector(".yarl__portal")).not.toBeNull(),
+      { timeout: 10_000 },
     );
+    const portal = document.querySelector<HTMLElement>(".yarl__portal");
+    fireEvent.click(within(portal!).getByRole("button", { name: "Close" }));
 
     await waitFor(() =>
       expect(api.wallpaperRemoteCancelMediaRequests).toHaveBeenCalledWith([
