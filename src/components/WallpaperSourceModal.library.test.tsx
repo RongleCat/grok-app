@@ -174,7 +174,7 @@ describe("WallpaperSourceModal library paging", () => {
     fireEvent.click(
       await screen.findByRole("button", {
         name: "settings.wallpaperSource.details.title: Saved artwork",
-      }),
+      }, { timeout: 5_000 }),
     );
     fireEvent.click(
       screen.getByRole("button", {

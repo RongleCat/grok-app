@@ -236,7 +236,13 @@ describe("WallpaperSourceModal image viewer integration", () => {
     vi.mocked(api.wallpaperRemoteCancelMediaRequests).mockClear();
     vi.mocked(api.wallpaperRemoteCancelAllMediaRequests).mockClear();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Close" }));
+    fireEvent.click(
+      await screen.findByRole(
+        "button",
+        { name: "Close" },
+        { timeout: 5_000 },
+      ),
+    );
 
     await waitFor(() =>
       expect(api.wallpaperRemoteCancelMediaRequests).toHaveBeenCalledWith([

@@ -118,11 +118,15 @@ describe("i18n catalog", () => {
   });
 
   it("every value is a non-empty string", () => {
+    const empty: string[] = [];
     for (const loc of LOCALES) {
       for (const [k, v] of Object.entries(messages[loc])) {
-        expect(v.trim().length, `${loc}.${k}`).toBeGreaterThan(0);
+        if (typeof v !== "string" || v.trim().length === 0) {
+          empty.push(`${loc}.${k}`);
+        }
       }
     }
+    expect(empty, `empty or non-string catalog values: ${empty.join(", ")}`).toEqual([]);
   });
 
   it("non-Chinese catalogs do not copy Simplified Chinese values", () => {
