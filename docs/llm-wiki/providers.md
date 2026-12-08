@@ -34,7 +34,8 @@ Custom providers are written to **`$GROK_HOME/config.toml`** as `[model.<id>]` s
 | `baseUrlFullPath` | When **true**, host stores the URL as typed and **does not** auto-append `/v1` (App TOML `app_base_url_full_path`). Default **false** = legacy auto-`/v1` for CPA/sub2api. Use for gateways like Volcengine Ark Coding Plan (`…/api/coding`, `…/api/coding/v3`). Settings UI: switch **完整路径 / Full path** next to Base URL label. |
 | `apiKey` | Required for custom relay; never returned plaintext to UI |
 | `model` | **Active** request body model id (written to config `model = …`) |
-| `models` | Multi-model catalog (`[{id, name, contextWindow?, supportsVision?, supportsVideo?, efforts?}]`); App field `app_models` JSON in TOML (ignored by Grok Build). Each entry has request id + **display name**. Per-model extras (context window, image/video, reasoning ladder) live here; Settings row **gear** edits them. Live `/models` fills `contextWindow` / modalities when the API advertises them. The composer lists every catalog id under the provider (#1394). For a **generic** relay, each id is its own `[model.<providerId>__<slug>]` section (`model` = that upstream id) so `session/set_model` of the section name changes the request body (#1337). The original `[model.<providerId>]` stays the channel. A **Grok Build-compatible relay** still sends the catalog id and does not get extra sections. |
+| `models` | Multi-model catalog (`[{id, name, contextWindow?, supportsVision?, supportsVideo?, efforts?}]`); App field `app_models` JSON in TOML (ignored by Grok Build). Each entry has request id + **display name**. Per-model extras (context window, image/video, reasoning ladder) live here; Settings row **gear** edits them. Live `/models` fills `contextWindow` / modalities when the API advertises them. The composer lists only verified catalog IDs for the selected provider. For a **generic** relay, each id is its own `[model.<providerId>__<slug>]` section (`model` = that upstream id) so `session/set_model` of the section name changes the request body (#1337). The original `[model.<providerId>]` stays the channel. A **Grok Build-compatible relay** still sends the catalog id and does not get extra sections. |
+| `verifiedModelIds` / `checkedModelIds` | Process-local successful/all recent inference checks, keyed by the effective provider credentials, endpoint, backend, headers, model and provider mode. These are returned by the Host and never persisted to config. |
 | `efforts` | Channel-level reasoning-effort fallback (`[{id, name, isDefault}]`); App field `app_efforts` JSON. Composer uses the **active model**'s `efforts` when present, else this list. Empty → Grok `low`/`medium`/`high` fallback. Switching models copies the active model's ladder onto `app_efforts` so Grok Build spawn stays unchanged. |
 | `contextWindow` | Channel-level token cap → TOML `context_window` as a **bare integer** (never `"1000000"`). Grok Build rejects string type and falls back to 200k (#538). Effective value is the **active model**'s window when set, else this field. Composer can still edit it; upsert writes both the model row and the channel field. Missing → UI chip uses `DEFAULT_CUSTOM_CONTEXT_WINDOW` (200k) only. |
 | `apiBackend` | Message format: `responses` (default) \| `chat_completions` \| `messages` |
@@ -122,6 +123,8 @@ Linux, and native Windows inherit them directly on the child command. This mode
 does not enable `official-aux`, does not mix official OAuth into the relay home,
 and does not require a second xAI credential.
 
+The composer shows only the selected provider's catalog models whose IDs are in `verifiedModelIds`; missing verification produces a checking state, and an empty verified set produces an unavailable state. Other providers and official models never act as a fallback for a custom route. The small information popover says only “Only available models are shown.” Regular checks are throttled by the host and occur on startup, provider change, window focus, network recovery, model-menu open, and provider-settings open. A `/models` entry is only a candidate; a successful connection check makes it selectable. UI snapshots update provider cards and the composer without overwriting an editor draft or an active chat selection; responses for a previously selected provider cannot repaint the current route.
+
 ## Settings UI (Account → Custom providers)
 
 Left / right split (`ProvidersPanel`):
@@ -181,6 +184,7 @@ Host must rebind both sides on every switch and before each ACP spawn (`prepare_
 | `providers_activate` | Switch official/custom route + rebind auth; recycles warm agents |
 | `providers_ping` | `GET {base}/models` RTT |
 | `providers_list_models` | Fetch remote model ids |
+| `providers_refresh_models` | Selected-provider discovery and text inference checks; caches successes for five minutes and failures for one minute, preserves saved routes and does not restart agents |
 | `providers_test_model` | Per-model probe: one tiny non-streaming inference request to `{base}/chat/completions` (\| `/responses` \| `/v1/messages` by `api_backend`); success = HTTP 2xx |
 | `providers_balance` | Account balance / plan probe (Phase 1: **DeepSeek only**) |
 | `providers_cc_switch_scan` | Read-only scan of local **CC Switch** Grok Build providers |

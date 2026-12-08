@@ -681,6 +681,7 @@ import { useSessionRuntime } from "@/hooks/useSessionRuntime";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import { useSessionConnect, createSessionConnectHost } from "@/hooks/useSessionConnect";
 import { useSessionProviderChip } from "@/hooks/useSessionProviderChip";
+import { useProviderModelRefresh } from "@/hooks/useProviderModelRefresh";
 import {
   createGitWorktreeChromeHost,
   useGitWorktreeChrome,
@@ -8951,7 +8952,7 @@ export function AppWorkbench() {
   }, [contextUsage, messages, locale, currentModelWindow]);
   const sessionSpend = useSessionSpend(session.sessionId);
   const [providerActiveSource, setProviderActiveSource] =
-    useState<string>("official");
+    useState<string>("unresolved");
   const [providerActiveId, setProviderActiveId] = useState<string | null>(null);
   const [modelPickBusy, setModelPickBusy] = useState(false);
   const modelPickBusyRef = useRef(false);
@@ -8965,23 +8966,10 @@ export function AppWorkbench() {
     setProviderActiveId,
     setActiveCustomProvider,
   });
-  const refreshProviderRoute = useCallback(async () => {
-    if (!api.isTauri()) {
-      sessionProviderChip.noteProviderList(null);
-      setCustomProviders([]);
-      return;
-    }
-    try {
-      const list = await api.providersList();
-      setCustomProviders(list.providers);
-      sessionProviderChip.noteProviderList(list);
-    } catch {
-      /* keep previous */
-    }
-  }, [sessionProviderChip]);
-  useEffect(() => {
-    void refreshProviderRoute();
-  }, [refreshProviderRoute]);
+  const refreshProviderRoute = useProviderModelRefresh((list) => {
+    setCustomProviders(list?.providers ?? []);
+    sessionProviderChip.noteProviderList(list);
+  }, { source: providerActiveSource, providerId: providerActiveId });
 
   const loadProviderBalance = useCallback(
     async (opts?: { force?: boolean; provider?: api.CustomProvider | null }) => {

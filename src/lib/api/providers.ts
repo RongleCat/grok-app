@@ -48,6 +48,9 @@ export interface CustomProvider {
   isDefault: boolean;
   /** Selectable models for this channel (App-managed catalog). */
   models?: ProviderModelEntry[];
+  /** Models that passed the provider's latest connection check. Missing means not checked. */
+  verifiedModelIds?: string[];
+  checkedModelIds?: string[];
   /** Reasoning efforts for this channel (App-managed). Empty → Grok 3-tier fallback. */
   efforts?: ProviderEffortEntry[];
   /** Per-channel context window (tokens). None → catalog window, then default. */
@@ -91,6 +94,17 @@ export interface ProvidersListResult {
 
 export async function providersList() {
   return invoke<ProvidersListResult>("providers_list");
+}
+
+export interface ProviderModelsRefreshResult {
+  providers: ProvidersListResult;
+  updated: number;
+  failed: number;
+}
+
+/** Refresh remote catalogs; the host throttles background requests. */
+export async function providersRefreshModels(force = false, providerId?: string) {
+  return invoke<ProviderModelsRefreshResult>("providers_refresh_models", { force, providerId: providerId ?? null });
 }
 
 /** CC Switch Grok Build provider preview (no full API key). */

@@ -53,6 +53,15 @@ pub async fn providers_list() -> Result<crate::providers::ProvidersListResult, S
     .map_err(|e| e.to_string())?
 }
 
+/// Verify the selected custom provider without restarting a running agent.
+#[tauri::command]
+pub async fn providers_refresh_models(
+    force: Option<bool>,
+    provider_id: Option<String>,
+) -> Result<crate::providers::ProviderModelsRefreshResult, String> {
+    crate::providers::refresh_provider_models(force.unwrap_or(false), provider_id).await
+}
+
 /// Activate official Grok Build or a custom provider; returns updated list.
 ///
 /// Recycles warm agents so the next send spawns with rebound auth / config

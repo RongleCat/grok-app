@@ -83,6 +83,7 @@ import {
   supportsProviderBalance,
 } from "@/lib/providerBalanceHonesty";
 import { formatProviderBalanceLine } from "@/lib/providerBalanceFormat";
+import { PROVIDER_MODELS_REFRESHED, refreshProviderModels } from "@/lib/providerModelRefresh";
 
 export interface ProvidersPanelProps {
   locale: Locale;
@@ -261,6 +262,7 @@ export function ProvidersPanel({
       ]);
       setList(r);
       setHasOfficialKey(!!masked?.hasOfficialKey);
+      if (r.activeSource === "custom" && r.activeProviderId) void refreshProviderModels(false, r.activeProviderId).catch(() => {});
     } catch (e) {
       setError(String(e));
     } finally {
@@ -271,6 +273,15 @@ export function ProvidersPanel({
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    const onRefreshed = (event: Event) => {
+      // Refresh cards only; never overwrite an unsaved editor draft.
+      setList((event as CustomEvent<{ providers: api.ProvidersListResult }>).detail.providers);
+    };
+    window.addEventListener(PROVIDER_MODELS_REFRESHED, onRefreshed);
+    return () => window.removeEventListener(PROVIDER_MODELS_REFRESHED, onRefreshed);
+  }, []);
 
   const providers = list?.providers ?? [];
   const activeSource = list?.activeSource ?? "official";

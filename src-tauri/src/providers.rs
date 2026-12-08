@@ -12,6 +12,10 @@ use crate::provider_headers::{
     decode_extra_headers, encode_extra_headers_toml, normalize_extra_headers, EXTRA_HEADERS_KEY,
 };
 
+#[path = "provider_model_refresh.rs"]
+mod model_refresh;
+pub use model_refresh::{refresh_provider_models, ProviderModelsRefreshResult};
+
 pub use crate::provider_headers::ProviderHeaderEntry;
 
 /// One selectable request model under a custom provider channel.
@@ -78,6 +82,11 @@ pub struct CustomProvider {
     /// Catalog of selectable models for this channel (App-managed).
     #[serde(default)]
     pub models: Vec<ProviderModelEntry>,
+    /// Fresh real-inference results for this provider and effective route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_model_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_model_ids: Option<Vec<String>>,
     /// Reasoning efforts for this channel (App-managed). Empty → App falls back to Grok 3.
     #[serde(default)]
     pub efforts: Vec<ProviderEffortEntry>,
@@ -1172,6 +1181,9 @@ fn sync_parent_children(text: &str, parent_id: &str) -> String {
     let Some(parent) = sections.iter().find(|s| s.id == parent_id).cloned() else {
         return text.to_string();
     };
+    if !is_generic_parent(&parent) {
+        return text.to_string();
+    }
     let model_fallback = parent.fields.get("model").cloned().unwrap_or_default();
     let name_fallback = parent
         .fields
@@ -1902,6 +1914,7 @@ fn build_list_result(home: PathBuf, path: PathBuf, text: &str) -> ProvidersListR
         let supports_vision = supports_vision_from_fields(&s.fields);
         let extra_headers =
             decode_extra_headers(s.fields.get(EXTRA_HEADERS_KEY).map(|s| s.as_str()));
+        let (checked_model_ids, verified_model_ids) = model_refresh::verification_for(&s, &models);
         providers.push(CustomProvider {
             id: s.id,
             model,
@@ -1912,6 +1925,8 @@ fn build_list_result(home: PathBuf, path: PathBuf, text: &str) -> ProvidersListR
             provider_mode,
             is_default,
             models,
+            verified_model_ids,
+            checked_model_ids,
             efforts,
             context_window,
             base_url_full_path,
@@ -2560,6 +2575,12 @@ pub fn provider_mutation_needs_agent_reload(
 }
 
 pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersListResult, String> {
+    crate::agent_home_config::with_config_write_lock(|| upsert_custom_provider_locked(input))
+}
+
+fn upsert_custom_provider_locked(
+    input: UpsertProviderInput,
+) -> Result<ProvidersListResult, String> {
     let id = sanitize_id(&input.id)?;
     let model = {
         let m = input.model.trim();
@@ -2811,6 +2832,15 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
 }
 
 pub fn remove_custom_provider(id: &str) -> Result<ProvidersListResult, String> {
+    let (result, fell_back_official) =
+        crate::agent_home_config::with_config_write_lock(|| remove_custom_provider_locked(id))?;
+    if fell_back_official {
+        prepare_route_auth_for_agent();
+    }
+    Ok(result)
+}
+
+fn remove_custom_provider_locked(id: &str) -> Result<(ProvidersListResult, bool), String> {
     let id = sanitize_id(id)?;
     let path = agent_config_toml();
     let mut text = read_text(&path);
@@ -2832,13 +2862,14 @@ pub fn remove_custom_provider(id: &str) -> Result<ProvidersListResult, String> {
     }
     write_text(&path, &text)?;
     let result = list_custom_providers()?;
-    if fell_back_official {
-        prepare_route_auth_for_agent();
-    }
-    Ok(result)
+    Ok((result, fell_back_official))
 }
 
 pub fn set_default_model_id(model_id: &str) -> Result<ProvidersListResult, String> {
+    crate::agent_home_config::with_config_write_lock(|| set_default_model_id_locked(model_id))
+}
+
+fn set_default_model_id_locked(model_id: &str) -> Result<ProvidersListResult, String> {
     let id = model_id.trim();
     if id.is_empty() {
         return Err("modelId is required".into());
@@ -3885,6 +3916,8 @@ base_url = \"http://127.0.0.1:8080/v1\"
             provider_mode: PROVIDER_MODE_GENERIC.into(),
             is_default: false,
             models: vec![],
+            verified_model_ids: None,
+            checked_model_ids: None,
             efforts: vec![],
             context_window: None,
             base_url_full_path: false,
@@ -4150,6 +4183,8 @@ base_url = \"http://127.0.0.1:8080/v1\"
                 provider_mode: PROVIDER_MODE_GENERIC.into(),
                 is_default: true,
                 models: vec![ProviderModelEntry::named("m", "m")],
+                verified_model_ids: None,
+                checked_model_ids: None,
                 efforts: vec![],
                 context_window: None,
                 base_url_full_path: false,

@@ -3,6 +3,7 @@ import {
   buildComposerModelGroups,
   filterComposerModelGroups,
   isComposerModelEntryActive,
+  composerMenuProviders,
   type ComposerModelEntry,
 } from "./composerModelGroups";
 import type { ModelOption } from "./grokCatalog";
@@ -31,6 +32,36 @@ const providers = [
 ];
 
 describe("buildComposerModelGroups", () => {
+  it("shows only verified models for the selected provider", () => {
+    const groups = buildComposerModelGroups({
+      officialModels: official,
+      providers: [
+        { ...providers[0], verifiedModelIds: ["deepseek-reasoner", "missing"] },
+        { ...providers[1], verifiedModelIds: ["llama3"] },
+      ],
+      officialGroupTitle: "Official",
+      activeSource: "custom",
+      activeProviderId: "yunyi",
+    });
+    expect(groups.map((g) => g.key)).toEqual(["provider:yunyi"]);
+    expect(groups[0].entries.map((e) => e.pick.modelId)).toEqual(["deepseek-reasoner"]);
+  });
+
+  it("does not fall back to another provider or official models before checks finish", () => {
+    for (const verifiedModelIds of [undefined, []]) {
+      expect(buildComposerModelGroups({ officialModels: official, providers: [{ ...providers[0], verifiedModelIds }], officialGroupTitle: "Official", activeSource: "custom", activeProviderId: "yunyi" })).toEqual([]);
+    }
+  });
+
+  it("shows only official models on the official route", () => {
+    const groups = buildComposerModelGroups({ officialModels: official, providers, officialGroupTitle: "Official", activeSource: "official", activeProviderId: null });
+    expect(groups.map((g) => g.key)).toEqual(["official"]);
+  });
+
+  it("carries verification IDs without inventing verified fallback models", () => {
+    expect(composerMenuProviders([{ ...providers[0], verifiedModelIds: ["deepseek-chat"] }])[0].verifiedModelIds).toEqual(["deepseek-chat"]);
+    expect(composerMenuProviders([providers[1]])[0].verifiedModelIds).toBeUndefined();
+  });
   it("builds official group plus multi-model provider groups", () => {
     const groups = buildComposerModelGroups({
       officialModels: official,

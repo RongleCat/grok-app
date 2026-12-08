@@ -407,12 +407,16 @@ describe("composer chip portal pops", () => {
     expect(pop.textContent).not.toContain("Last compact");
   });
 
-  it("model chip keeps dialog semantics and aria-controls wiring", async () => {
+  it("model chip keeps dialog semantics and requests a background catalog refresh", async () => {
     const user = userEvent.setup();
+    const onCatalogRefresh = vi.fn();
+    window.addEventListener("grok:provider-models-refresh-requested", onCatalogRefresh, { once: true });
     render(
       <ComposerModelMenu
         modelId="test-model"
         effort="high"
+        activeSource="custom"
+        activeProviderId="relay"
         labels={{
           model: "Model",
           effort: "Effort",
@@ -436,6 +440,8 @@ describe("composer chip portal pops", () => {
     const trigger = screen.getByRole("button", { name: "Model" });
     expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
     await user.click(trigger);
+    expect(onCatalogRefresh).toHaveBeenCalledTimes(1);
+    expect(onCatalogRefresh.mock.calls[0][0].detail).toBe("relay");
 
     const pop = bodyPop();
     expect(pop).not.toBeNull();
@@ -678,14 +684,14 @@ describe("composer chip portal pops", () => {
     expect(screen.queryByRole("searchbox", { name: "Search models" })).toBeNull();
   });
 
-  it("keeps context-window Save reachable in the Advanced flyout", async () => {
+  it("changes custom context windows with preset buttons instead of an input and Save", async () => {
     const user = userEvent.setup();
     const onContextWindow = vi.fn();
     render(
       <ComposerModelMenu
         modelId="test-model"
         effort="high"
-        contextWindow={500000}
+        contextWindow={64000}
         contextWindowEditable
         onContextWindow={onContextWindow}
         labels={{
@@ -723,12 +729,14 @@ describe("composer chip portal pops", () => {
       expect(el).not.toBeNull();
       return el!;
     });
-    expect(flyout.querySelector(".cmm__window-edit")).not.toBeNull();
-    expect(flyout.querySelector(".cmm__inline-edit")).not.toBeNull();
-    const save = screen.getByRole("button", { name: "Save" });
-    expect(save.classList.contains("cmm__inline-save")).toBe(true);
-    expect((save as HTMLButtonElement).disabled).toBe(false);
-    await user.click(save);
+    expect(flyout.querySelector("input")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.getByRole("button", { name: "64K" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "128K" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "200K" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "256K" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "1M" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "500K" }));
     expect(onContextWindow).toHaveBeenCalledWith(500000);
   });
 

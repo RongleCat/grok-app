@@ -36,6 +36,7 @@ export type ComposerProviderInput = {
   providerMode?: string | null;
   /** Catalog of selectable models; falls back to single `model` when empty. */
   models?: ComposerProviderModelInput[];
+  verifiedModelIds?: string[];
 };
 
 function cleanModels(
@@ -75,6 +76,7 @@ export function composerMenuProviders(
     model: string;
     providerMode?: string | null;
     models?: ReadonlyArray<{ id: string; name?: string | null }> | null;
+    verifiedModelIds?: string[];
   }>,
 ): Array<
   ComposerProviderInput & {
@@ -87,6 +89,7 @@ export function composerMenuProviders(
     name: p.name,
     model: p.model,
     providerMode: p.providerMode ?? "generic",
+    verifiedModelIds: p.verifiedModelIds,
     models: (p.models?.length
       ? p.models
       : p.model
@@ -103,6 +106,9 @@ export function buildComposerModelGroups(opts: {
   officialModels: ModelOption[];
   providers: ComposerProviderInput[];
   officialGroupTitle: string;
+  /** Supplying a route limits the composer to that provider's verified models. */
+  activeSource?: string;
+  activeProviderId?: string | null;
 }): ComposerModelGroup[] {
   const groups: ComposerModelGroup[] = [];
   const officialEntries: ComposerModelEntry[] = opts.officialModels.map(
@@ -112,7 +118,7 @@ export function buildComposerModelGroups(opts: {
       title: m.label || m.id,
     }),
   );
-  if (officialEntries.length > 0) {
+  if (opts.activeSource !== "custom" && officialEntries.length > 0) {
     groups.push({
       key: "official",
       title: opts.officialGroupTitle,
@@ -120,7 +126,10 @@ export function buildComposerModelGroups(opts: {
     });
   }
   for (const p of opts.providers) {
-    const models = modelsForProvider(p);
+    if (opts.activeSource != null && (opts.activeSource !== "custom" || p.id !== opts.activeProviderId)) continue;
+    const models = opts.activeSource === "custom"
+      ? modelsForProvider(p).filter((m) => p.verifiedModelIds?.includes(m.id))
+      : modelsForProvider(p);
     if (models.length === 0) continue;
     const groupTitle = p.name?.trim() || p.id;
     groups.push({
