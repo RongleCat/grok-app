@@ -828,7 +828,6 @@ mod tests {
         );
         assert_eq!(clamp_codebase_search_limit(Some(25)), 25);
     }
-
     #[test]
     fn normalize_mode() {
         assert_eq!(normalize_codebase_search_mode(None), "all");
@@ -837,14 +836,12 @@ mod tests {
         assert_eq!(normalize_codebase_search_mode(Some("content")), "content");
         assert_eq!(normalize_codebase_search_mode(Some("weird")), "all");
     }
-
     #[test]
     fn name_matches() {
         assert!(codebase_name_matches("FooBar.ts", "src/FooBar.ts", "foo"));
         assert!(codebase_name_matches("x", "src/lib/utils.ts", "lib/utils"));
         assert!(!codebase_name_matches("a.ts", "src/a.ts", "zzz"));
     }
-
     #[test]
     fn snippet_around_match() {
         let s = "hello world unique_token more text after";
@@ -852,7 +849,6 @@ mod tests {
         let snip = make_codebase_search_snippet(s, idx, "unique_token".len());
         assert!(snip.contains("unique_token"));
     }
-
     #[test]
     fn soft_fail_missing_path() {
         let r =
@@ -862,7 +858,6 @@ mod tests {
         assert_eq!(r.search_kind, "keyword");
         assert!(!r.project_path_exists);
     }
-
     #[test]
     fn soft_fail_empty_project() {
         let r = search_project_codebase("", "foo", None, None, false);
@@ -888,6 +883,7 @@ mod tests {
 
     #[test]
     fn soft_fail_empty_query() {
+        let _guard = crate::path_scope::TEST_LOCK.blocking_lock();
         let dir = make_tmp("emptyq");
         let r = search_project_codebase(dir.to_str().unwrap(), "   ", Some("all"), Some(10), false);
         assert_eq!(r.soft_fail.as_deref(), Some("empty_query"));
@@ -898,6 +894,7 @@ mod tests {
 
     #[test]
     fn empty_name_query_lists_files() {
+        let _guard = crate::path_scope::TEST_LOCK.blocking_lock();
         let dir = make_tmp("list");
         fs::write(dir.join("alpha.txt"), "a").unwrap();
         fs::write(dir.join("beta.txt"), "b").unwrap();
@@ -914,6 +911,7 @@ mod tests {
 
     #[test]
     fn directory_hits_are_opt_in() {
+        let _guard = crate::path_scope::TEST_LOCK.blocking_lock();
         let dir = make_tmp("dirhits");
         fs::create_dir_all(dir.join("components")).unwrap();
         fs::write(dir.join("components/Button.tsx"), "x").unwrap();
@@ -937,6 +935,7 @@ mod tests {
 
     #[test]
     fn finds_name_and_content() {
+        let _guard = crate::path_scope::TEST_LOCK.blocking_lock();
         let dir = make_tmp("find");
         let src = dir.join("src");
         fs::create_dir_all(&src).unwrap();
@@ -986,6 +985,7 @@ mod tests {
 
     #[test]
     fn soft_fail_not_a_dir() {
+        let _guard = crate::path_scope::TEST_LOCK.blocking_lock();
         let dir = make_tmp("notdir");
         let file = dir.join("file.txt");
         fs::write(&file, "x").unwrap();
