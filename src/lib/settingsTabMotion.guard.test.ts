@@ -58,6 +58,9 @@ describe("settings segmented control motion guard", () => {
           return false;
         }
         const source = readFileSync(resolve(componentsRoot, path), "utf8");
+        if (!source.includes("settings-seg")) {
+          return false;
+        }
         const sourceFile = ts.createSourceFile(
           path,
           source,
