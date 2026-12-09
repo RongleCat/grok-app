@@ -733,3 +733,14 @@ describe("sessionToJson", () => {
     expect(() => JSON.parse(JSON.stringify(asArray))).not.toThrow();
   });
 });
+
+it("preserves fenced-code blank lines in copied and exported Markdown", () => {
+  const code = ['```python', 'sample = """first', '', '', 'last"""', '```'].join("\n");
+  const messages = [{ role: "assistant", content: code, thought: code }];
+  for (const md of [
+    messagesToMarkdown(messages),
+    sessionToMarkdown({ title: "Script", messages }),
+  ]) {
+    expect(md.split(code)).toHaveLength(3);
+  }
+});
