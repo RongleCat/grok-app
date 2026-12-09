@@ -51,6 +51,63 @@ export function isChatFindableMessage(m: ChatFindMessage): boolean {
   return m.role === "user" || m.role === "assistant" || m.role === "tool" || m.marker === "tool_step";
 }
 
+function visitChatMatches(
+  text: string,
+  queryLower: string,
+  visit: (start: number, end: number) => void,
+): void {
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) {
+    for (
+      let at = lower.indexOf(queryLower);
+      at >= 0;
+      at = lower.indexOf(queryLower, at + queryLower.length)
+    ) {
+      visit(at, at + queryLower.length);
+    }
+    return;
+  }
+
+  const nonAscii = /[\u0080-\u{10ffff}]/gu;
+  let next = nonAscii.exec(text);
+  let sourceStart = 0;
+  let sourceEnd = 0;
+  let foldedEnd = 0;
+  const advanceTo = (offset: number) => {
+    while (foldedEnd <= offset) {
+      const nextFoldedStart = next ? next.index + foldedEnd - sourceEnd : lower.length;
+      if (!next || offset < nextFoldedStart) {
+        sourceStart = sourceEnd + offset - foldedEnd;
+        sourceEnd = sourceStart + 1;
+        foldedEnd = offset + 1;
+        return;
+      }
+      const character = next[0];
+      sourceStart = next.index;
+      sourceEnd = sourceStart + character.length;
+      foldedEnd = nextFoldedStart + character.toLowerCase().length;
+      next = nonAscii.exec(text);
+    }
+  };
+
+  for (let at = lower.indexOf(queryLower); at >= 0; at = lower.indexOf(queryLower, foldedEnd)) {
+    advanceTo(at);
+    const start = sourceStart;
+    advanceTo(at + queryLower.length - 1);
+    visit(start, sourceEnd);
+  }
+}
+
+export function countChatMatches(text: string, query: string): number {
+  const queryLower = query.trim().toLowerCase();
+  if (!queryLower) return 0;
+  let count = 0;
+  visitChatMatches(text, queryLower, () => {
+    count += 1;
+  });
+  return count;
+}
+
 /**
  * Find all case-insensitive occurrences of `query` across messages
  * in document order. Empty / whitespace-only query → no matches.
@@ -68,24 +125,11 @@ export function findChatMatches(
     if (!isChatFindableMessage(m)) continue;
     const text = searchableTextForMessage(m);
     if (!text) continue;
-    const lower = text.toLowerCase();
-    let from = 0;
     let occurrence = 0;
-    while (from < lower.length) {
-      const at = lower.indexOf(qLower, from);
-      if (at < 0) break;
-      out.push({
-        index: out.length,
-        messageId: m.id,
-        occurrence,
-        start: at,
-        end: at + q.length,
-      });
+    visitChatMatches(text, qLower, (start, end) => {
+      out.push({ index: out.length, messageId: m.id, occurrence, start, end });
       occurrence += 1;
-      // Advance by query length so overlapping runs (e.g. "aa" in "aaa")
-      // still produce stable non-overlapping hits like browsers.
-      from = at + q.length;
-    }
+    });
   }
 
   return out;
@@ -151,26 +195,19 @@ export function splitHighlightParts(text: string, query: string): HighlightPart[
     return text ? [{ text, match: false }] : [];
   }
   const qLower = q.toLowerCase();
-  const lower = text.toLowerCase();
   const parts: HighlightPart[] = [];
   let from = 0;
   let occurrence = 0;
-  while (from < text.length) {
-    const at = lower.indexOf(qLower, from);
-    if (at < 0) {
-      parts.push({ text: text.slice(from), match: false });
-      break;
+  visitChatMatches(text, qLower, (start, end) => {
+    if (start > from) {
+      parts.push({ text: text.slice(from, start), match: false });
     }
-    if (at > from) {
-      parts.push({ text: text.slice(from, at), match: false });
-    }
-    parts.push({
-      text: text.slice(at, at + q.length),
-      match: true,
-      occurrence,
-    });
+    parts.push({ text: text.slice(start, end), match: true, occurrence });
     occurrence += 1;
-    from = at + q.length;
+    from = end;
+  });
+  if (from < text.length) {
+    parts.push({ text: text.slice(from), match: false });
   }
   return parts;
 }
