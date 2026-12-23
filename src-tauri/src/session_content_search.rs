@@ -62,7 +62,9 @@ where
         if let Some(byte_idx) = lower.find(&q_lower) {
             match_count = match_count.saturating_add(1);
             if first_snippet.is_none() {
-                first_snippet = Some(make_snippet(content, byte_idx, q.len()));
+                let (start, end) =
+                    original_match_range(content, byte_idx, byte_idx + q_lower.len());
+                first_snippet = Some(make_snippet(content, start, end - start));
             }
         }
     }
@@ -72,6 +74,24 @@ where
     } else {
         Some((match_count, first_snippet.unwrap_or_default()))
     }
+}
+
+fn original_match_range(content: &str, start: usize, end: usize) -> (usize, usize) {
+    if content.is_ascii() {
+        return (start, end);
+    }
+    let mut folded_end = 0;
+    let mut source_start = None;
+    for (byte_idx, ch) in content.char_indices() {
+        folded_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if folded_end > start {
+            source_start.get_or_insert(byte_idx);
+        }
+        if folded_end >= end {
+            return (source_start.unwrap_or(byte_idx), byte_idx + ch.len_utf8());
+        }
+    }
+    (content.len(), content.len())
 }
 
 /// Build a single-line snippet around a UTF-8 byte offset into `content`.
@@ -250,6 +270,14 @@ mod tests {
         assert!(snip.contains("TARGET"));
         assert!(snip.starts_with('…'));
         assert!(snip.chars().count() <= SNIPPET_MAX + 1);
+    }
+
+    #[test]
+    fn snippet_centers_the_hit_after_length_changing_lowercase() {
+        let content = format!("{} TARGET {}", "İ".repeat(150), "ending ".repeat(30));
+        let (_, snippet) = match_messages("target", [("user", content.as_str())]).unwrap();
+        assert!(snippet.contains("TARGET"), "{snippet}");
+        assert!(match_messages("σως", [("user", "İ ΣΩΣ")]).is_some());
     }
 
     #[test]
