@@ -1,4 +1,5 @@
 import type { RefObject } from "react";
+import { isComposerImeKeydown } from "@/lib/composerSendKey";
 import {
   isComposerModelEntryActive,
   type ComposerModelGroup,
@@ -39,7 +40,7 @@ export function ComposerModelChoices({
     <div
       className="cmm__flyout-stack"
       onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+        if (isComposerImeKeydown(e.nativeEvent) || e.ctrlKey || e.altKey || e.metaKey) return;
         if (e.key === "Enter" && e.target === searchRef.current) {
           e.preventDefault();
           e.stopPropagation();

@@ -33,6 +33,7 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 
+- Escape returns focus to the model picker and respects input method candidates.
 - Starting the app no longer risks losing your custom model settings.
 - Queued prompts wait for reconnection after a sign-in failure.
 - File cards follow the current project and SSH host when a conversation changes.
@@ -52,6 +53,7 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 修复**
 
+- 按 Esc 可逐级退出模型菜单，输入法选词时不会误关菜单或切换模型。
 - 修复了应用启动时偶发的自定义模型配置丢失。
 - 登录失败后，排队消息会等到该会话重新连接成功再发送。
 - 切换项目或 SSH 主机时，文件卡片会跟随当前路径更新。

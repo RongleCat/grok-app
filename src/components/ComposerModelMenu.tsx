@@ -16,6 +16,7 @@ import {
   type ReactNode,
 } from "react";
 import { ComposerModelChoices } from "./ComposerModelChoices";
+import { isComposerImeKeydown } from "@/lib/composerSendKey";
 import { createPortal } from "react-dom";
 import {
   GROK_BUILD_MODELS,
@@ -737,24 +738,36 @@ export function ComposerModelMenu({
   useEffect(() => {
     if (!modelMenu.open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && e.target instanceof Node &&
+          e.target !== document.body && e.target !== modelMenu.triggerRef.current &&
+          !modelMenu.popRef.current?.contains(e.target) && !flyoutRef.current?.contains(e.target)) {
+        return;
+      }
+      if (isComposerImeKeydown(e)) {
+        // Leave cancellation to the candidate window, including WebKit's 229.
+        if (e.key === "Escape") e.stopImmediatePropagation();
+        return;
+      }
       if (e.key === "Escape") {
+        if (modelMenu.exiting) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
         if (hubFlyout) {
-          e.preventDefault();
-          e.stopPropagation();
-          e.stopImmediatePropagation();
+          // Focusing a hub row opens its flyout. Close it after focusing.
+          const row = hubFlyout === "models" ? modelsRowRef
+            : hubFlyout === "effort" ? effortRowRef : windowRowRef;
+          row.current?.focus({ preventScroll: true });
           setHubFlyout(null);
-          return;
-        }
-        if (pane === "advanced") {
-          e.preventDefault();
-          e.stopPropagation();
-          e.stopImmediatePropagation();
+        } else if (pane === "advanced") {
           goPane("simple");
-          return;
+        } else {
+          modelMenu.requestClose();
+          modelMenu.triggerRef.current?.focus({ preventScroll: true });
         }
+        return;
       }
       if (modelMenu.exiting || (pane !== "simple" && hubFlyout !== "models")) return;
-      if (e.isComposing || e.key === " ") return;
+      if (e.key === " ") return;
       if (pane === "simple" && document.activeElement === modelMenu.triggerRef.current &&
           (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
@@ -777,7 +790,7 @@ export function ComposerModelMenu({
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [modelMenu.open, modelMenu.exiting, modelMenu.triggerRef, pane, hubFlyout]);
+  }, [modelMenu.open, modelMenu.exiting, modelMenu.triggerRef, modelMenu.popRef, modelMenu.requestClose, pane, hubFlyout]);
 
   const customRoute =
     activeSource === "custom"
@@ -831,6 +844,13 @@ export function ComposerModelMenu({
   return (
     <MenuShell
       menu={modelMenu}
+      onOpenChange={(opening) => {
+        if (opening && modelMenu.exiting) {
+          setPane("simple");
+          setBodyH(undefined);
+          clearModelQuery();
+        }
+      }}
       className={
         "cmm--model" + (activeStop?.accent === "ultra" ? " cmm--extra" : "")
       }
@@ -1070,7 +1090,7 @@ export function ComposerModelMenu({
                       aria-label={labels.contextWindowCustom}
                       onChange={(e) => setWindowDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") {
+                        if (e.key === "Enter" && !isComposerImeKeydown(e.nativeEvent)) {
                           e.preventDefault();
                           const n = parseInt(windowDraft, 10);
                           if (Number.isFinite(n) && n > 0) {

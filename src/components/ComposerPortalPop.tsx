@@ -57,7 +57,7 @@ export function useComposerPortalMenu(
   } = {},
 ): ComposerPortalMenu {
   const { exitMs = 0, extraRoots = [], ...floatingOpts } = options;
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
   const [exiting, setExiting] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -65,6 +65,14 @@ export function useComposerPortalMenu(
   const popRef = useRef<HTMLDivElement>(null);
   const popId = useId();
   const closeTimer = useRef<number>(0);
+
+  // A keyboard user can reopen the trigger before its exit animation ends.
+  // An old close timer must never dismiss that new interaction.
+  const setOpen = useCallback<Dispatch<SetStateAction<boolean>>>((next) => {
+    window.clearTimeout(closeTimer.current);
+    setExiting(false);
+    setOpenState(next);
+  }, []);
 
   const requestClose = useCallback(() => {
     if (!open || exiting) return;
@@ -74,11 +82,8 @@ export function useComposerPortalMenu(
     }
     setExiting(true);
     window.clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => {
-      setOpen(false);
-      setExiting(false);
-    }, exitMs);
-  }, [open, exiting, exitMs]);
+    closeTimer.current = window.setTimeout(() => setOpen(false), exitMs);
+  }, [open, exiting, exitMs, setOpen]);
 
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
 

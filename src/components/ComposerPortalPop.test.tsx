@@ -478,7 +478,7 @@ describe("composer chip portal pops", () => {
     expect(onModel).toHaveBeenCalledWith("other");
   });
 
-  it("filters and switches models from the first screen with the keyboard", async () => {
+  async function openModelSearch() {
     const user = userEvent.setup();
     const onModel = vi.fn();
     render(
@@ -500,6 +500,35 @@ describe("composer chip portal pops", () => {
     const trigger = screen.getByRole("button", { name: "Model" });
     await user.click(trigger);
     const search = screen.getByRole("searchbox");
+    return { user, onModel, trigger, search };
+  }
+
+  it("returns focus on Escape and supports immediately reopening with Enter", async () => {
+    const { user, onModel, trigger, search } = await openModelSearch();
+    await user.type(search, "4.6{ArrowDown}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /Grok 4\.6/ }));
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await user.keyboard("{Enter}");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("searchbox")));
+    expect(screen.getByRole<HTMLInputElement>("searchbox").value).toBe("");
+    expect(onModel).not.toHaveBeenCalled();
+  });
+
+  it("keeps IME candidate confirmation and cancellation inside model search", async () => {
+    const { onModel, trigger, search } = await openModelSearch();
+    fireEvent.keyDown(search, {key: "Enter", keyCode: 229});
+    expect(onModel).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, {key: "Escape", isComposing: true});
+    fireEvent.keyDown(search, {key: "Escape", keyCode: 229});
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("filters and switches models from the first screen with the keyboard", async () => {
+    const { user, onModel, trigger, search } = await openModelSearch();
     expect(screen.getByRole("button", { name: "Grok 4.7" }).getAttribute("aria-pressed")).toBe("true");
     await user.type(search, "missing{Enter}");
     expect(screen.getByRole("status").textContent).toBe("No models");
@@ -684,6 +713,14 @@ describe("composer chip portal pops", () => {
     expect(
       screen.getByRole("searchbox", { name: "Search models" }),
     ).toBeTruthy();
+    const hubModel = pop!.querySelector(".cmm__row");
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(hubModel);
+    expect(hubModel!.getAttribute("aria-expanded")).toBe("false");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("searchbox")));
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Model" }));
   });
 
   it("pins a left flyout to the hub inner edge on the same z layer", () => {
