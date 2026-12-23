@@ -1,4 +1,4 @@
-# Managed by Grok App. Grok starts this script with PowerShell -File on Windows.
+# Managed by Grok App. -InputFormat None leaves the raw pipe for this script.
 $ErrorActionPreference = 'Stop'
 try {
     # One JSON object per invocation. A launcher can keep its pipe open even

@@ -187,6 +187,14 @@ hooks = false
     shutil.copyfile(HOOKS / ("native_media_hook" + suffix), guard)
     guard.chmod(0o700)
     commands = [{"type": "command", "command": guard.name, "timeout": 2, "failClosed": False}]
+    if os.name == "nt":
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+        if not shell:
+            raise RuntimeError("Missing PowerShell for Windows media hook")
+        commands[0].update(command=shell, args=[
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
+            "-ExecutionPolicy", "Bypass", "-File", str(guard),
+        ])
     if slow:
         sleeper = hooks / ("slow" + suffix)
         sleeper.write_text("Start-Sleep -Seconds 10\n" if os.name == "nt" else

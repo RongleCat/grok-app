@@ -17,15 +17,38 @@ const READ_TOOLS: &str = "read_file|Read|NotebookRead|hashline_read";
 const IMAGINE_REASON: &str = "Use official-aux__image_gen, official-aux__image_edit, official-aux__image_to_video or official-aux__reference_to_video instead. Native Imagine is unavailable on this route.";
 const READ_REASON: &str = "This text-only model cannot accept image_url. Report generated paths directly or use official-aux__vision_describe.";
 
-fn manifest(script: &str, text_only: bool) -> serde_json::Value {
+fn manifest(dir: &Path, windows: bool, text_only: bool) -> serde_json::Value {
     let mut tools = super::native_media_tools_to_disallow_on_custom_main().join("|");
     if text_only {
         tools.push('|');
         tools.push_str(READ_TOOLS);
     }
+    let mut handler = json!({
+        "type": "command", "command": SCRIPT_PY, "timeout": 2, "failClosed": false
+    });
+    if windows {
+        // Windows PowerShell 5.1 can consume redirected pipeline input before
+        // -File starts. Disable that reader so the script owns the raw pipe.
+        // Grok passes args directly, without a shell or path interpolation.
+        let shell = which::which("powershell.exe")
+            .or_else(|_| which::which("pwsh.exe"))
+            .unwrap_or_else(|_| "powershell.exe".into());
+        handler["command"] = json!(shell.to_string_lossy());
+        handler["args"] = json!([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            dir.join(SCRIPT_PS).to_string_lossy()
+        ]);
+    }
     json!({"hooks": {"PreToolUse": [{
         "matcher": format!("^({tools})$"),
-        "hooks": [{"type": "command", "command": script, "timeout": 2, "failClosed": false}]
+        "hooks": [handler]
     }]}})
 }
 
@@ -110,7 +133,7 @@ fn install(home: &Path, text_only: bool, windows: bool) -> io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     fs::File::create_new(dir.join(MANIFEST))?
-        .write_all(manifest(script, text_only).to_string().as_bytes())
+        .write_all(manifest(&dir, windows, text_only).to_string().as_bytes())
 }
 
 pub(super) fn configure(home: &Path, inject: bool, route: &str, model: &str) -> io::Result<()> {
@@ -183,7 +206,12 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
         let group = &doc["hooks"]["PreToolUse"][0];
         let hook = &group["hooks"][0];
-        assert_eq!(hook["command"], SCRIPT_PS);
+        let exe = Path::new(hook["command"].as_str().unwrap());
+        assert!(exe.ends_with("powershell.exe") || exe.ends_with("pwsh.exe"));
+        assert_eq!(hook["args"][3], "-InputFormat");
+        assert_eq!(hook["args"][4], "None");
+        assert_eq!(hook["args"][7], "-File");
+        assert_eq!(hook["args"][8], json!(home.hooks().join(SCRIPT_PS)));
         assert_eq!(hook["failClosed"], false);
         assert_eq!(hook["timeout"], 2);
         assert!(group["matcher"].as_str().unwrap().contains("read_file"));
@@ -195,8 +223,8 @@ mod tests {
 
     #[test]
     fn vision_route_never_starts_a_script_on_read() {
-        for script in [SCRIPT_PS, SCRIPT_PY] {
-            let doc = manifest(script, false);
+        for windows in [true, false] {
+            let doc = manifest(Path::new("hooks"), windows, false);
             let matcher = doc["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
             assert_eq!(
                 matcher,
@@ -245,24 +273,33 @@ mod tests {
 
     #[test]
     fn installed_script_denies_only_media_even_when_stdin_stays_open() {
+        check_open_pipe(cfg!(windows), None);
+    }
+
+    #[test]
+    fn powershell_core_uses_the_same_open_pipe_contract_when_available() {
+        if let Ok(program) = which::which("pwsh") {
+            check_open_pipe(true, Some(&program));
+        }
+    }
+
+    fn check_open_pipe(windows: bool, program: Option<&Path>) {
         let home = Home::fresh();
-        install(&home.0, true, cfg!(windows)).unwrap();
+        install(&home.0, true, windows).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.hooks().join(MANIFEST)).unwrap()).unwrap();
+        let handler = &doc["hooks"]["PreToolUse"][0]["hooks"][0];
+        let command = handler["command"].as_str().unwrap();
+        let installed = if windows {
+            PathBuf::from(command)
+        } else {
+            home.hooks().join(command)
+        };
+        let exe = program.unwrap_or(&installed);
+        let args: Vec<String> = serde_json::from_value(handler["args"].clone()).unwrap_or_default();
         let check = |input: &str, expected: Option<&str>| {
-            #[cfg(windows)]
-            let mut command = Command::new("powershell.exe");
-            #[cfg(windows)]
-            command
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(home.hooks().join(SCRIPT_PS));
-            #[cfg(not(windows))]
-            let mut command = Command::new(home.hooks().join(SCRIPT_PY));
-            let mut child = command
+            let mut child = Command::new(exe)
+                .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -276,7 +313,7 @@ mod tests {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    panic!("media hook blocked on an open stdin");
+                    panic!("media hook {exe:?} blocked on an open stdin for {input:?}");
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
