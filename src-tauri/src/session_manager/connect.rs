@@ -2309,10 +2309,10 @@ async fn apply_connected_model(
                     && crate::models_catalog::model_supports_context_window(model, window)
             });
         if supported {
-            match SessionManager::with_soft_rpc_budget(client.set_context_window_for(
+            match SessionManager::with_soft_rpc_budget(client.set_model_on_connect(
                 agent_sid,
                 session_model,
-                window,
+                Some(window),
             ))
             .await
             {

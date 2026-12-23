@@ -14,7 +14,7 @@ use crate::paths::resolve_agent_grok_home;
 use crate::store;
 
 mod unified;
-pub use unified::{invalidate_unified, list_for_menu, supports_effort};
+pub use unified::{invalidate_unified, list_for_menu};
 
 /// Live per-model context windows reported by the agent during `initialize`
 /// (ClaudeCode `_meta.modelState.availableModels[].totalContextTokens`).

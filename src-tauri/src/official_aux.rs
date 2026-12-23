@@ -528,7 +528,19 @@ No repo edits. Prefer built-in tools. Keep the final answer concise and complete
     )
     .await;
     match open {
-        Ok(Ok((_sid, _))) => {}
+        Ok(Ok((sid, _))) => {
+            if client.needs_session_effort(OFFICIAL_CATALOG_MODEL) {
+                let apply = client.set_model_for(&sid, OFFICIAL_CATALOG_MODEL);
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(5), apply).await,
+                    Ok(Ok(()))
+                ) {
+                    client.kill().await;
+                    let _ = pump.await;
+                    return Err("official ACP could not apply reasoning effort".into());
+                }
+            }
+        }
         Ok(Err(e)) => {
             client.kill().await;
             let _ = pump.await;

@@ -25,8 +25,8 @@ struct Snapshot {
 static LATEST: std::sync::RwLock<Option<Snapshot>> = std::sync::RwLock::new(None);
 static REFRESH: Mutex<()> = Mutex::const_new(());
 
-/// The same snapshot drives draft validation, live window switches, and spawn
-/// flags. Synchronous callers never launch a second process or wait for ACP.
+/// The same snapshot drives draft validation and live window switches.
+/// Synchronous callers never launch a second process or wait for ACP.
 fn cached<T>(read: impl FnOnce(&Snapshot) -> T) -> Option<T> {
     let guard = LATEST.read().ok()?;
     let current = guard
@@ -37,18 +37,6 @@ fn cached<T>(read: impl FnOnce(&Snapshot) -> T) -> Option<T> {
 
 pub(super) fn current_catalog() -> Option<AvailableModelsResult> {
     cached(|s| s.catalog.clone())
-}
-
-pub fn supports_effort(model: &str) -> bool {
-    model != "default"
-        && cached(|s| {
-            s.catalog
-                .models
-                .iter()
-                .find(|m| m.id == model)
-                .is_none_or(|m| !m.reasoning_efforts.is_empty())
-        })
-        .unwrap_or(true)
 }
 
 fn auto_only() -> AvailableModelsResult {

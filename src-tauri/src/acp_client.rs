@@ -469,6 +469,7 @@ pub struct AcpClient {
     custom_route: bool,
     /// `official` or the custom section id this process was spawned for.
     route_provider_id: String,
+    effort: model_config::Effort,
     /// Agent `initialize` advertisement for rewind RPCs.
     /// `None` = unknown (try RPC); `Some(false)` = skip; `Some(true)` = call.
     rewind_supported: ParkingMutex<Option<bool>>,
@@ -573,6 +574,7 @@ impl Default for SpawnOptions {
     }
 }
 
+mod model_config;
 mod spawn_flags;
 mod subagent_activity;
 use spawn_flags::apply_grok_build_proxy_env;
@@ -1121,19 +1123,9 @@ impl AcpClient {
         if !spawn_model.is_empty() {
             cmd.args(["--model", &spawn_model]);
         }
-        if let Some(e) = opts.effort.as_ref().filter(|_| {
-            custom_route
-                || crate::models_catalog::supports_effort(&spawn_model)
-                || !version_raw
-                    .as_deref()
-                    .is_some_and(crate::cli_unified::is_unified)
-        }) {
-            let e = e.trim();
-            // Pass any catalog/channel effort id (low/medium/high, max, …).
-            // Do not hard-allowlist only Grok 3-tier — custom channels use max etc.
-            if is_spawnable_reasoning_effort(e) {
-                cmd.args(["--reasoning-effort", e]);
-            }
+        let effort = model_config::Effort::new(opts.effort.as_deref());
+        if let Some(id) = effort.spawn_flag(version_raw.as_deref(), custom_route) {
+            cmd.args(["--reasoning-effort", id]);
         }
         if should_pass_always_approve(spawn_policy, spawn_product_mode) {
             cmd.arg("--always-approve");
@@ -1385,6 +1377,7 @@ impl AcpClient {
             sandbox_profile: ParkingMutex::new(sandbox.map(|sb| sb.profile.clone())),
             custom_route,
             route_provider_id,
+            effort,
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: ssh_alias.clone(),
             wsl_active: wsl_launch.is_some(),
@@ -1490,6 +1483,7 @@ impl AcpClient {
             sandbox_profile: ParkingMutex::new(None),
             // Remote ACP: treat as official-class for reuse (no local auth strip).
             custom_route: false,
+            effort: model_config::Effort::default(),
             route_provider_id: crate::providers::SESSION_PROVIDER_OFFICIAL.to_string(),
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: None,
@@ -2569,6 +2563,7 @@ impl AcpClient {
             app_session_id: None,
             sandbox_profile: ParkingMutex::new(None),
             custom_route: false,
+            effort: model_config::Effort::default(),
             route_provider_id: crate::providers::SESSION_PROVIDER_OFFICIAL.to_string(),
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: None,
@@ -2651,8 +2646,8 @@ impl AcpClient {
         );
         *self.rewind_supported.lock() = initialize_advertises_rewind(&init);
 
-        // Live per-model context windows (ClaudeCode `_meta.modelState`).
-        // Soft-fail silently when absent — Grok CLI does not expose this yet.
+        self.effort.initialize(acp_agent_version, &init);
+        // Live per-model context windows are optional on older agents.
         let live_windows = parse_model_context_tokens(&init);
         if !self.custom_route
             && self.ssh_alias.is_none()
@@ -3086,7 +3081,27 @@ impl AcpClient {
     /// mean — the process-level "recently bound" id may belong to another
     /// App session on the same process.
     pub async fn set_model_for(&self, session_id: &str, model_id: &str) -> Result<(), String> {
-        self.set_model_for_inner(session_id, model_id, None).await
+        self.set_model_on_connect(session_id, model_id, None).await
+    }
+
+    /// Side jobs skip the chat manager's model alignment step.
+    pub(crate) fn needs_session_effort(&self, model_id: &str) -> bool {
+        self.effort.for_model(model_id).is_some()
+    }
+
+    pub(crate) async fn set_model_on_connect(
+        &self,
+        session_id: &str,
+        model_id: &str,
+        window: Option<u64>,
+    ) -> Result<(), String> {
+        self.set_model_for_inner(
+            session_id,
+            model_id,
+            window,
+            self.effort.for_model(model_id),
+        )
+        .await
     }
 
     /// Same as [`Self::set_model_for`], plus `_meta.contextWindow`.
@@ -3100,7 +3115,7 @@ impl AcpClient {
         if context_window == 0 {
             return Err("context window must be positive".into());
         }
-        self.set_model_for_inner(session_id, model_id, Some(context_window))
+        self.set_model_for_inner(session_id, model_id, Some(context_window), None)
             .await
     }
 
@@ -3109,25 +3124,14 @@ impl AcpClient {
         session_id: &str,
         model_id: &str,
         context_window: Option<u64>,
+        effort: Option<&str>,
     ) -> Result<(), String> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return Err("model id empty".into());
         }
         let sid = session_id.to_string();
-        // ACP SetSessionModelRequest: sessionId + modelId (+ optional meta).
-        // Absent `_meta` preserves effort and the selected window.
-        let params = match context_window {
-            Some(window) => json!({
-                "sessionId": sid,
-                "modelId": model_id,
-                "_meta": { "contextWindow": window },
-            }),
-            None => json!({
-                "sessionId": sid,
-                "modelId": model_id,
-            }),
-        };
+        let params = model_config::params(&sid, model_id, context_window, effort);
         let result = self
             .request("session/set_model", params)
             .await
@@ -3135,6 +3139,7 @@ impl AcpClient {
         // Best-effort: some agents echo currentModelId.
         if let Some(mid) = result
             .pointer("/models/currentModelId")
+            .or_else(|| result.pointer("/_meta/modelState/currentModelId"))
             .or_else(|| result.get("modelId"))
             .and_then(|v| v.as_str())
         {
