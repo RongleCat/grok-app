@@ -25,6 +25,8 @@ use axum::Router;
 use futures_util::StreamExt;
 use tokio::sync::Mutex;
 
+use crate::agent_home_config::{edit_config_file, read_config_file, with_config_write_lock};
+
 /// TOML key for the real upstream base (written next to rewritten localhost base).
 pub const APP_UPSTREAM_BASE_URL_KEY: &str = "app_upstream_base_url";
 
@@ -258,11 +260,12 @@ pub fn effective_upstream_base(fields: &HashMap<String, String>) -> String {
 ///
 /// When sanitizing is needed, `cli_base_url` is loopback and `Some(real)` is the
 /// true OpenCode/Zen endpoint (stored as `app_upstream_base_url`).
-pub fn rewrite_base_for_cli(
+pub(crate) fn rewrite_base_with_port(
     provider_id: &str,
     user_base_url: &str,
     api_backend: &str,
     full_path: bool,
+    port: Option<u16>,
 ) -> Result<(String, Option<String>), String> {
     let real = crate::providers::normalize_openai_base_url(user_base_url, api_backend, full_path);
     if real.is_empty() {
@@ -275,7 +278,7 @@ pub fn rewrite_base_for_cli(
     if !host_needs_stream_sanitize(&real) {
         return Ok((real, None));
     }
-    let port = ensure_started_blocking()?;
+    let port = port.ok_or("stream proxy has not started")?;
     let local = local_proxy_base_url(provider_id, port);
     Ok((local, Some(real)))
 }
@@ -289,13 +292,29 @@ pub fn is_local_sanitize_proxy_url(base_url: &str) -> bool {
 /// Re-write all custom sections that need sanitizing (startup / list repair).
 pub fn repair_sanitize_proxy_bases() -> Result<bool, String> {
     let path = crate::paths::agent_config_toml();
-    if !path.is_file() {
+    // Binding the listener may block on another runtime thread. Drop the
+    // config lock first and re-evaluate the latest sections after binding.
+    let snapshot = with_config_write_lock(|| read_config_file(&path))?;
+    if !crate::providers::parse_model_sections_for_proxy(&snapshot)
+        .iter()
+        .any(|s| host_needs_stream_sanitize(&effective_upstream_base(&s.fields)))
+    {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let sections = crate::providers::parse_model_sections_for_proxy(&text);
-    let mut out = text.clone();
-    let mut changed = false;
+    let port = ensure_started_blocking()?;
+    let changed = edit_config_file(&path, |current| repair_proxy_text(current, port))?;
+    if changed {
+        tracing::info!(
+            target: "relay_stream_proxy",
+            "repaired provider base_url(s) via stream-sanitize proxy"
+        );
+    }
+    Ok(changed)
+}
+
+fn repair_proxy_text(text: &str, port: u16) -> Result<String, String> {
+    let sections = crate::providers::parse_model_sections_for_proxy(text);
+    let mut out = text.to_owned();
     for s in sections {
         let backend = s
             .fields
@@ -308,12 +327,12 @@ pub fn repair_sanitize_proxy_bases() -> Result<bool, String> {
             continue;
         }
         let full_path = crate::providers::base_url_full_path_from_fields(&s.fields);
-        let (cli_base, upstream) = rewrite_base_for_cli(&s.id, &displayed, backend, full_path)?;
+        let (cli_base, upstream) =
+            rewrite_base_with_port(&s.id, &displayed, backend, full_path, Some(port))?;
         let Some(up) = upstream else {
             // Already local — ensure port still matches a live proxy, rebind if needed.
             let cur = s.fields.get("base_url").cloned().unwrap_or_default();
             if is_local_sanitize_proxy_url(&cur) {
-                let port = ensure_started_blocking()?;
                 let want = local_proxy_base_url(&s.id, port);
                 if cur != want {
                     let up_keep = s
@@ -327,7 +346,6 @@ pub fn repair_sanitize_proxy_bases() -> Result<bool, String> {
                         &want,
                         Some(up_keep.as_str()),
                     )?;
-                    changed = true;
                 }
             }
             continue;
@@ -342,16 +360,8 @@ pub fn repair_sanitize_proxy_bases() -> Result<bool, String> {
             continue;
         }
         out = crate::providers::rewrite_section_base_urls(&out, &s.id, &cli_base, Some(&up))?;
-        changed = true;
     }
-    if changed {
-        std::fs::write(&path, out).map_err(|e| e.to_string())?;
-        tracing::info!(
-            target: "relay_stream_proxy",
-            "repaired provider base_url(s) via stream-sanitize proxy"
-        );
-    }
-    Ok(changed)
+    Ok(out)
 }
 
 async fn proxy_fallback(req: Request) -> Response {
@@ -554,7 +564,7 @@ fn filter_request_headers(src: &HeaderMap) -> HeaderMap {
 
 fn lookup_upstream(provider_id: &str) -> Result<String, String> {
     let path = crate::paths::agent_config_toml();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = with_config_write_lock(|| read_config_file(&path))?;
     let sections = crate::providers::parse_model_sections_for_proxy(&text);
     let sec = sections
         .iter()
@@ -634,6 +644,26 @@ mod tests {
         assert!(out.starts_with("event: error\n"));
         assert!(out.contains("upstream broke"));
         assert!(out.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn rebound_proxy_preserves_concurrent_profile_edits() {
+        let latest = r#"[models]
+default = "localtest"
+[model.localtest]
+model = "test"
+base_url = "http://127.0.0.1:54321/r/localtest/v1"
+app_upstream_base_url = "https://opencode.ai/zen/v1"
+[ui]
+yolo = false
+"#;
+        let repaired = repair_proxy_text(latest, 54320).unwrap();
+        assert!(repaired.contains("http://127.0.0.1:54320/r/localtest/v1"));
+        assert!(repaired.contains("yolo = false"));
+        assert!(repaired.contains("default = \"localtest\""));
+        assert_eq!(repair_proxy_text(&repaired, 54320).unwrap(), repaired);
+        let switched = latest.replace("https://opencode.ai/zen/v1", "https://example.com/v1");
+        assert_eq!(repair_proxy_text(&switched, 54320).unwrap(), switched);
     }
 
     #[test]

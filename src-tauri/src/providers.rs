@@ -7,12 +7,16 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_home_config::{read_config_file, with_config_write_lock};
 use crate::paths::{agent_config_toml, agent_home_dir, ensure_app_dirs};
 use crate::provider_headers::{
     decode_extra_headers, encode_extra_headers_toml, normalize_extra_headers, EXTRA_HEADERS_KEY,
 };
 
 pub use crate::provider_headers::ProviderHeaderEntry;
+
+#[cfg(test)]
+mod config_tests;
 
 /// One selectable request model under a custom provider channel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -427,38 +431,10 @@ pub(crate) fn repair_quoted_integer_fields(text: &str) -> String {
     }
 }
 
-/// If agent-home config has string-typed integer fields, rewrite and save.
-/// Returns true when the file was modified.
-pub fn ensure_model_integer_fields() -> Result<bool, String> {
-    let _ = ensure_agent_home()?;
-    let path = agent_config_toml();
-    if !path.exists() {
-        return Ok(false);
-    }
-    let text = read_text(&path);
-    let repaired = repair_quoted_integer_fields(&text);
-    if repaired == text {
-        return Ok(false);
-    }
-    write_text(&path, &repaired)?;
-    tracing::info!(
-        target: "providers",
-        "repaired quoted integer fields (e.g. context_window) in agent-home config.toml"
-    );
-    Ok(true)
-}
-
 /// Enable Grok Build's native effort forwarding for existing custom providers
 /// that already expose effort choices in the App.
-fn ensure_reasoning_effort_support_fields() -> Result<bool, String> {
-    let _ = ensure_agent_home()?;
-    let path = agent_config_toml();
-    if !path.exists() {
-        return Ok(false);
-    }
-
-    let text = read_text(&path);
-    let sections = parse_model_sections(&text);
+fn repair_reasoning_effort_support_fields(text: &mut String) {
+    let sections = parse_model_sections(text);
     let mut insertions = Vec::new();
     for section in sections {
         if !is_custom(&section.fields)
@@ -474,17 +450,17 @@ fn ensure_reasoning_effort_support_fields() -> Result<bool, String> {
             continue;
         }
 
-        let lines = config_lines(&text);
+        let lines = config_lines(text);
         let index = (section.start + 1..section.end)
             .find(|&i| assignment_key_exact(lines[i].trim()) == Some(APP_EFFORTS_KEY))
             .map_or(section.end, |i| i + 1);
         insertions.push(index);
     }
     if insertions.is_empty() {
-        return Ok(false);
+        return;
     }
 
-    let mut lines: Vec<_> = config_lines(&text).into_iter().map(str::to_owned).collect();
+    let mut lines: Vec<_> = config_lines(text).into_iter().map(str::to_owned).collect();
     for index in insertions.into_iter().rev() {
         lines.insert(index, format!("{SUPPORTS_REASONING_EFFORT_KEY} = true"));
     }
@@ -492,12 +468,7 @@ fn ensure_reasoning_effort_support_fields() -> Result<bool, String> {
     if text.ends_with('\n') {
         repaired.push('\n');
     }
-    write_text(&path, &repaired)?;
-    tracing::info!(
-        target: "providers",
-        "enabled reasoning-effort forwarding for existing custom providers"
-    );
-    Ok(true)
+    *text = repaired;
 }
 
 fn sanitize_id(raw: &str) -> Result<String, String> {
@@ -586,12 +557,11 @@ pub fn normalize_openai_base_url(raw: &str, api_backend: &str, full_path: bool) 
 /// When the section is already pointed at the stream-sanitize loopback proxy,
 /// normalize `app_upstream_base_url` instead of the local `base_url`.
 pub fn repair_custom_base_urls() -> Result<bool, String> {
-    let path = agent_config_toml();
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let text = read_text(&path);
-    let sections = parse_model_sections(&text);
+    edit_config(repair_base_urls_in_text).map(|(_, changed)| changed)
+}
+
+fn repair_base_urls_in_text(text: &mut String) -> Result<bool, String> {
+    let sections = parse_model_sections(text);
     let mut changed = false;
     let mut out = text.clone();
     for s in sections {
@@ -640,11 +610,11 @@ pub fn repair_custom_base_urls() -> Result<bool, String> {
     }
     if changed {
         // Preserve [models].default
-        let def = get_models_default(&text);
+        let def = get_models_default(text);
         if let Some(d) = def {
             out = set_models_default(&out, &d);
         }
-        write_text(&path, &out)?;
+        *text = out;
     }
     Ok(changed)
 }
@@ -743,8 +713,26 @@ fn parse_model_header_id(trimmed: &str) -> Option<String> {
     Some(unquote(rest).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn read_text(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default()
+fn read_config() -> Result<String, String> {
+    with_config_write_lock(|| read_config_file(&agent_config_toml()))
+}
+
+/// Serialize the entire read/modify/write with profile settings and sealed
+/// snapshots. The callback edits only the supplied text. Auth, settings and
+/// other config entry points must run after this non-reentrant lock is dropped.
+fn edit_config<T>(
+    edit: impl FnOnce(&mut String) -> Result<T, String>,
+) -> Result<(String, T), String> {
+    let path = agent_config_toml();
+    with_config_write_lock(|| {
+        let before = read_config_file(&path)?;
+        let mut text = before.clone();
+        let result = edit(&mut text)?;
+        if text != before {
+            write_text(&path, &text)?;
+        }
+        Ok((text, result))
+    })
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
@@ -1276,21 +1264,8 @@ pub fn sync_generic_model_sections_in_text(text: &str) -> String {
     drop_orphan_model_sections(&text)
 }
 
-/// Write per-model sections into App agent-home only. Never touches `~/.grok`.
-fn ensure_generic_model_sections() -> Result<(), String> {
-    let path = agent_config_toml();
-    let text = read_text(&path);
-    let next = sync_generic_model_sections_in_text(&text);
-    if next != text {
-        write_text(&path, &next)?;
-        let _ = ensure_custom_ids_in_allowed_models();
-    }
-    Ok(())
-}
-
-fn generic_sections_for_provider(provider_id: &str) -> Vec<GenericSectionBinding> {
-    let text = read_text(&agent_config_toml());
-    parse_model_sections(&text)
+fn generic_sections_for_provider(text: &str, provider_id: &str) -> Vec<GenericSectionBinding> {
+    parse_model_sections(text)
         .into_iter()
         .filter(|s| {
             s.fields
@@ -1442,15 +1417,11 @@ pub fn maybe_migrate_legacy_relay(
     let (Some(base), Some(key)) = (base, key) else {
         return Ok(());
     };
-    let list = list_custom_providers()?;
-    if !list.providers.is_empty() {
-        return Ok(());
-    }
     let model = default_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(OFFICIAL_CATALOG_MODEL);
-    let _ = upsert_custom_provider(UpsertProviderInput {
+    let input = UpsertProviderInput {
         id: "relay".into(),
         model: model.into(),
         base_url: base.into(),
@@ -1467,7 +1438,19 @@ pub fn maybe_migrate_legacy_relay(
         append_prompt: None,
         supports_vision: None,
         extra_headers: None,
+    };
+    let port = prepare_sanitize_port(&input, true)?;
+    let (_, imported) = edit_providers(|text| {
+        if !provider_list_from_config(text).providers.is_empty() {
+            return Ok(false);
+        }
+        upsert_in_text(text, input, port)?;
+        Ok(true)
     })?;
+    if imported {
+        crate::account::clear_agent_home_auth();
+        ensure_independent_for_custom_route();
+    }
     Ok(())
 }
 
@@ -1479,20 +1462,13 @@ pub const PROVIDER_MAX_RETRIES: u32 = 12;
 /// Never *lower* a user-raised value; only bump when missing or too small.
 pub fn ensure_models_retry_cap() -> Result<(), String> {
     let _ = ensure_agent_home()?;
-    let path = agent_config_toml();
-    let text = read_text(&path);
-    let current = read_models_u32_field(&text, "max_retries");
-    if current.is_some_and(|n| n >= PROVIDER_MAX_RETRIES) {
-        return Ok(());
-    }
-    let next = set_models_u32_field(&text, "max_retries", PROVIDER_MAX_RETRIES);
-    if next != text {
-        write_text(&path, &next)?;
-        tracing::info!(
-            target: "providers",
-            "set [models].max_retries = {PROVIDER_MAX_RETRIES}"
-        );
-    }
+    edit_config(|text| {
+        let current = read_models_u32_field(text, "max_retries");
+        if current.is_none_or(|n| n < PROVIDER_MAX_RETRIES) {
+            *text = set_models_u32_field(text, "max_retries", PROVIDER_MAX_RETRIES);
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1567,20 +1543,17 @@ fn set_models_u32_field(text: &str, key: &str, value: u32) -> String {
 /// reads or writes shared `~/.grok` — the path is always App `agent-home`.
 pub fn ensure_custom_ids_in_allowed_models() -> Result<(), String> {
     let _ = ensure_agent_home()?;
-    let path = agent_config_toml();
-    let text = read_text(&path);
-    let ids = custom_section_ids(&text);
-    let Some(next) = union_custom_ids_into_allowed_models(&text, &ids) else {
-        return Ok(());
-    };
-    if next != text {
-        write_text(&path, &next)?;
-        tracing::info!(
-            target: "providers",
-            "added custom section ids to existing [models].allowed_models"
-        );
-    }
+    edit_config(|text| {
+        include_custom_ids(text);
+        Ok(())
+    })?;
     Ok(())
+}
+
+fn include_custom_ids(text: &mut String) {
+    if let Some(next) = union_custom_ids_into_allowed_models(text, &custom_section_ids(text)) {
+        *text = next;
+    }
 }
 
 fn custom_section_ids(text: &str) -> Vec<String> {
@@ -1961,17 +1934,44 @@ pub fn ensure_independent_for_custom_route() -> bool {
     true
 }
 
+/// Publish a provider change and its derived per-model sections together.
+/// Startup listing runs the same migrations without a user edit.
+fn edit_providers<T>(
+    edit: impl FnOnce(&mut String) -> Result<T, String>,
+) -> Result<(String, T), String> {
+    ensure_agent_home()?;
+    edit_config(|text| {
+        let result = edit(text)?;
+        *text = repair_quoted_integer_fields(text);
+        repair_reasoning_effort_support_fields(text);
+        let next = sync_generic_model_sections_in_text(text);
+        if next != *text {
+            *text = next;
+            include_custom_ids(text);
+        }
+        Ok(result)
+    })
+}
+
+/// Snapshot-only parsing for callers that already hold the config lock.
+pub(crate) fn provider_list_from_config(text: &str) -> ProvidersListResult {
+    build_list_result(agent_home_dir(), agent_config_toml(), text)
+}
+
+/// Return the same bytes that were committed, or the original hand-written
+/// sections of a read-only profile. Callers must not hold the config lock.
+pub(crate) fn provider_snapshot() -> Result<String, String> {
+    if agent_config_toml()
+        .metadata()
+        .is_ok_and(|m| m.permissions().readonly())
+    {
+        return read_config();
+    }
+    edit_providers(|_| Ok(())).map(|(text, ())| text)
+}
+
 pub fn list_custom_providers() -> Result<ProvidersListResult, String> {
-    let home = ensure_agent_home()?;
-    let path = agent_config_toml();
-    // Heal legacy App writes that stringified context_window (#538).
-    let _ = ensure_model_integer_fields();
-    // Existing App-only effort choices need the native Grok Build capability gate.
-    let _ = ensure_reasoning_effort_support_fields();
-    // One TOML section per generic catalog row, so a menu pick can be sent (#1394).
-    let _ = ensure_generic_model_sections();
-    let text = read_text(&path);
-    Ok(build_list_result(home, path, &text))
+    provider_snapshot().map(|text| provider_list_from_config(&text))
 }
 
 /// Current channel from `[models].default` vs custom provider sections.
@@ -2248,9 +2248,14 @@ pub fn session_set_model_id_for(provider_id: &str, composer_model: &str) -> Stri
         return m.into();
     }
     let id = provider_id.trim();
-    let found = list_custom_providers()
-        .ok()
-        .and_then(|list| list.providers.into_iter().find(|p| p.id == id));
+    // Resolve the channel and its per-model sections from the same version.
+    let Ok(text) = provider_snapshot() else {
+        return id.to_string();
+    };
+    let found = provider_list_from_config(&text)
+        .providers
+        .into_iter()
+        .find(|p| p.id == id);
     let (models, allow_catalog_id) = match found {
         Some(p) => {
             let allow = p.provider_mode == PROVIDER_MODE_GROK_BUILD_PROXY;
@@ -2266,7 +2271,7 @@ pub fn session_set_model_id_for(provider_id: &str, composer_model: &str) -> Stri
     let sections = if allow_catalog_id {
         Vec::new()
     } else {
-        generic_sections_for_provider(id)
+        generic_sections_for_provider(&text, id)
     };
     resolve_session_set_model_id(
         Some(id),
@@ -2421,7 +2426,7 @@ fn grok_build_proxy_spawn_for_provider_text(
 /// Resolve the active explicit Grok Build-compatible relay for one ACP spawn.
 /// The key is returned only to the spawn caller and must never be logged.
 pub fn active_grok_build_proxy_spawn(composer_model: &str) -> Option<GrokBuildProxySpawn> {
-    let text = read_text(&agent_config_toml());
+    let text = read_config().ok()?;
     grok_build_proxy_spawn_from_text(&text, composer_model)
 }
 
@@ -2430,7 +2435,7 @@ pub fn session_grok_build_proxy_spawn(
     provider_id: &str,
     composer_model: &str,
 ) -> Option<GrokBuildProxySpawn> {
-    let text = read_text(&agent_config_toml());
+    let text = read_config().ok()?;
     grok_build_proxy_spawn_for_provider_text(&text, provider_id, composer_model)
 }
 
@@ -2515,11 +2520,7 @@ pub fn activate_provider(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "providerId is required for custom source".to_string())?;
-            let list = list_custom_providers()?;
-            if !list.providers.iter().any(|p| p.id == id) {
-                return Err(format!("unknown provider `{id}`"));
-            }
-            let mut result = set_default_model_id(id)?;
+            let mut result = set_default_checked(id, true)?;
             // Critical: remove OIDC so Grok Build uses [model.<id>].api_key.
             crate::account::clear_agent_home_auth();
             if let Some(p) = result.providers.iter().find(|p| p.id == id) {
@@ -2559,7 +2560,59 @@ pub fn provider_mutation_needs_agent_reload(
     result.active_source == "custom" && result.active_provider_id.as_deref() == Some(id)
 }
 
+/// Starting the local listener can wait on Tokio. Resolve its port before the
+/// transaction. The edit still rechecks the actual channel on its fresh text.
+fn prepare_sanitize_port(
+    input: &UpsertProviderInput,
+    legacy_import: bool,
+) -> Result<Option<u16>, String> {
+    use crate::relay_stream_proxy::{
+        ensure_started_blocking, host_needs_stream_sanitize, is_local_sanitize_proxy_url,
+    };
+
+    let base = input.base_url.trim();
+    if !host_needs_stream_sanitize(base)
+        || is_local_sanitize_proxy_url(base)
+        || !(base.starts_with("http://") || base.starts_with("https://"))
+    {
+        return Ok(None);
+    }
+    let id = sanitize_id(&input.id)?;
+    let current = provider_list_from_config(&read_config()?);
+    let existing = current.providers.iter().find(|p| p.id == id);
+    if (legacy_import && !current.providers.is_empty())
+        || (input.create_only.unwrap_or(false) && existing.is_some())
+    {
+        return Ok(None);
+    }
+    let mode = input
+        .provider_mode
+        .as_deref()
+        .or_else(|| existing.map(|p| p.provider_mode.as_str()));
+    if normalize_provider_mode(mode) == PROVIDER_MODE_GROK_BUILD_PROXY {
+        return Ok(None);
+    }
+    ensure_started_blocking().map(Some)
+}
+
 pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersListResult, String> {
+    let activate = input.set_as_default.unwrap_or(false);
+    let port = prepare_sanitize_port(&input, false)?;
+    let (text, ()) = edit_providers(|text| upsert_in_text(text, input, port))?;
+    let mut result = provider_list_from_config(&text);
+    if activate {
+        // Auth and settings can consult the route. Never hold the config lock here.
+        crate::account::clear_agent_home_auth();
+        result.switched_to_independent = ensure_independent_for_custom_route();
+    }
+    Ok(result)
+}
+
+fn upsert_in_text(
+    text: &mut String,
+    input: UpsertProviderInput,
+    port: Option<u16>,
+) -> Result<(), String> {
     let id = sanitize_id(&input.id)?;
     let model = {
         let m = input.model.trim();
@@ -2571,10 +2624,7 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
     };
     let api_backend = normalize_backend(input.api_backend.as_deref());
 
-    let _ = ensure_agent_home()?;
-    let path = agent_config_toml();
-    let mut text = read_text(&path);
-    let sections = parse_model_sections(&text);
+    let sections = parse_model_sections(text);
     let existing = sections.iter().find(|s| s.id == id);
     let provider_mode = match input.provider_mode.as_deref() {
         Some(raw) => normalize_provider_mode(Some(raw)),
@@ -2599,6 +2649,10 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
     if !(user_base.starts_with("http://") || user_base.starts_with("https://")) {
         return Err("base_url must start with http:// or https://".into());
     }
+    let create_only = input.create_only.unwrap_or(false);
+    if create_only && existing.is_some() {
+        return Err(format!("provider id `{id}` already exists"));
+    }
     // OpenCode Zen Go etc.: CLI talks to loopback sanitize proxy; real host in
     // app_upstream_base_url (ignored by Grok Build).
     let (base_url, app_upstream) = if provider_mode == PROVIDER_MODE_GROK_BUILD_PROXY {
@@ -2606,12 +2660,14 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
         // the generic SSE sanitizer is a different provider contract.
         (user_base.clone(), None)
     } else {
-        crate::relay_stream_proxy::rewrite_base_for_cli(&id, &user_base, &api_backend, full_path)?
+        crate::relay_stream_proxy::rewrite_base_with_port(
+            &id,
+            &user_base,
+            &api_backend,
+            full_path,
+            port,
+        )?
     };
-    let create_only = input.create_only.unwrap_or(false);
-    if create_only && existing.is_some() {
-        return Err(format!("provider id `{id}` already exists"));
-    }
     if is_reserved_custom_provider_id(&id) && existing.is_none() {
         return Err(format!(
             "provider id `{id}` is reserved for Official Grok — pick another id"
@@ -2722,7 +2778,7 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
         ),
     };
 
-    text = remove_section(&text, &id);
+    *text = remove_section(text, &id);
     let mut fields: Vec<(String, String)> = vec![
         ("model".into(), model),
         ("base_url".into(), base_url.clone()),
@@ -2792,46 +2848,34 @@ pub fn upsert_custom_provider(input: UpsertProviderInput) -> Result<ProvidersLis
             }
         }
     }
-    text = append_section(&text, &id, &fields);
+    *text = append_section(text, &id, &fields);
 
     if input.set_as_default.unwrap_or(false) {
-        text = set_models_default(&text, &id);
+        *text = set_models_default(text, &id);
     }
 
-    write_text(&path, &text)?;
-    let _ = ensure_custom_ids_in_allowed_models();
-    let mut result = list_custom_providers()?;
-    if input.set_as_default.unwrap_or(false) {
-        // Newly defaulted custom channel must not inherit OIDC.
-        crate::account::clear_agent_home_auth();
-        // #557: keep GROK_HOME on agent-home when this becomes the live route.
-        result.switched_to_independent = ensure_independent_for_custom_route();
-    }
-    Ok(result)
+    include_custom_ids(text);
+    Ok(())
 }
 
 pub fn remove_custom_provider(id: &str) -> Result<ProvidersListResult, String> {
     let id = sanitize_id(id)?;
-    let path = agent_config_toml();
-    let mut text = read_text(&path);
-    let sections = parse_model_sections(&text);
-    if !sections.iter().any(|s| s.id == id) {
-        // Fail loudly so the UI cannot think a delete succeeded when the
-        // section was already gone or the id did not match (re-add ghosts).
-        return Err(format!("provider `{id}` not found"));
-    }
-    let def = get_models_default(&text);
-    text = remove_section(&text, &id);
-    // Verify the section is actually gone before reporting success.
-    if parse_model_sections(&text).iter().any(|s| s.id == id) {
-        return Err(format!("failed to remove provider `{id}` from config"));
-    }
-    let fell_back_official = def.as_deref() == Some(id.as_str());
-    if fell_back_official {
-        text = set_models_default(&text, OFFICIAL_DEFAULT_MODEL);
-    }
-    write_text(&path, &text)?;
-    let result = list_custom_providers()?;
+    let (text, fell_back_official) = edit_providers(|text| {
+        if !parse_model_sections(text).iter().any(|s| s.id == id) {
+            return Err(format!("provider `{id}` not found"));
+        }
+        let fallback = get_models_default(text).as_deref() == Some(id.as_str());
+        *text = remove_section(text, &id);
+        // Verify the section is actually gone before reporting success.
+        if parse_model_sections(text).iter().any(|s| s.id == id) {
+            return Err(format!("failed to remove provider `{id}` from config"));
+        }
+        if fallback {
+            *text = set_models_default(text, OFFICIAL_DEFAULT_MODEL);
+        }
+        Ok(fallback)
+    })?;
+    let result = provider_list_from_config(&text);
     if fell_back_official {
         prepare_route_auth_for_agent();
     }
@@ -2839,15 +2883,30 @@ pub fn remove_custom_provider(id: &str) -> Result<ProvidersListResult, String> {
 }
 
 pub fn set_default_model_id(model_id: &str) -> Result<ProvidersListResult, String> {
+    set_default_checked(model_id, false)
+}
+
+fn set_default_checked(
+    model_id: &str,
+    require_custom: bool,
+) -> Result<ProvidersListResult, String> {
     let id = model_id.trim();
     if id.is_empty() {
         return Err("modelId is required".into());
     }
-    let path = agent_config_toml();
-    let mut text = read_text(&path);
-    text = set_models_default(&text, id);
-    write_text(&path, &text)?;
-    let mut result = list_custom_providers()?;
+    let (text, ()) = edit_providers(|text| {
+        if require_custom
+            && !provider_list_from_config(text)
+                .providers
+                .iter()
+                .any(|p| p.id == id)
+        {
+            return Err(format!("unknown provider `{id}`"));
+        }
+        *text = set_models_default(text, id);
+        Ok(())
+    })?;
+    let mut result = provider_list_from_config(&text);
     // #557: custom default must run under agent-home GROK_HOME.
     if result.active_source == "custom" {
         result.switched_to_independent = ensure_independent_for_custom_route();
@@ -2862,7 +2921,9 @@ fn resolve_stored_key(provider_id: Option<&str>) -> String {
     let Ok(sid) = sanitize_id(pid) else {
         return String::new();
     };
-    let text = read_text(&agent_config_toml());
+    let Ok(text) = read_config() else {
+        return String::new();
+    };
     parse_model_sections(&text)
         .into_iter()
         .find(|s| s.id == sid)
@@ -2877,7 +2938,9 @@ fn resolve_stored_base(provider_id: Option<&str>) -> String {
     let Ok(sid) = sanitize_id(pid) else {
         return String::new();
     };
-    let text = read_text(&agent_config_toml());
+    let Ok(text) = read_config() else {
+        return String::new();
+    };
     parse_model_sections(&text)
         .into_iter()
         .find(|s| s.id == sid)
@@ -3569,7 +3632,7 @@ fn resolve_provider_fields(
 ) -> Option<std::collections::HashMap<String, String>> {
     let pid = provider_id.map(str::trim).filter(|s| !s.is_empty())?;
     let sid = sanitize_id(pid).ok()?;
-    let text = read_text(&agent_config_toml());
+    let text = read_config().ok()?;
     parse_model_sections(&text)
         .into_iter()
         .find(|s| s.id == sid)

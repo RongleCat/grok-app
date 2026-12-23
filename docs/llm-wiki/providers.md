@@ -24,6 +24,12 @@ Desktop never reimplements tools/sampling. It is an ACP client + UI shell.
 
 Custom providers are written to **`$GROK_HOME/config.toml`** as `[model.<id>]` sections so the agent can use `base_url` + `api_key` without OAuth fallback.
 
+### Concurrent profile updates
+
+Startup migrations, model routing, auxiliary slots, MCP and preference saves share the process snapshot lock in `agent_home_config`. Resolve the authorized path first. Use `edit_config_file` for a read, transform and write in one transaction. Only a missing file starts empty. Read errors stop the update, and unchanged content keeps its inode and modification time.
+
+Keep callbacks synchronous and local. The mutex is non-reentrant. Start listeners, access the keychain, resolve settings and fetch credentials outside it. Re-evaluate the latest profile inside the transaction. The lock protects App threads within one process. It cannot coordinate independent changes from other programs.
+
 ## Provider model (L2)
 
 | Field | Role |

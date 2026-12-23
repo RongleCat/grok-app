@@ -433,13 +433,10 @@ pub fn save_permission_rules(rules: &PermissionRules) -> Result<PermissionRulesR
     let settings = store::load_settings();
     let mode = settings.session_data_mode.clone();
     let path = permission_config_path(&mode);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-    }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
     let normalized = normalize_rules(rules);
-    let next = set_permission_rules_in_toml(&existing, &normalized);
-    fs::write(&path, &next).map_err(|e| format!("write config: {e}"))?;
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        Ok(set_permission_rules_in_toml(existing, &normalized))
+    })?;
 
     // Never log rule text (may include private paths). Counts + path only.
     tracing::info!(

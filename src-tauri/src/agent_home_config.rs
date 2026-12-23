@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -590,31 +590,50 @@ pub fn ensure_agent_home_config_sane(session_data_mode: &str) -> Result<ConfigHe
     })
 }
 
+/// Treat only a genuinely missing file as empty. In particular a dangling
+/// symlink or invalid UTF-8 must never cause a write of defaults over a profile.
+/// Callers doing their own transactions must already hold CONFIG_WRITE_LOCK.
+pub(crate) fn read_config_file(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(String::new())
+        }
+        Err(e) => Err(format!("read config: {e}")),
+    }
+}
+
+/// Call only after resolving an authorized target. Keep callbacks pure:
+/// CONFIG_WRITE_LOCK is non-reentrant and shared with process snapshots.
+/// Returns true only when this transaction wrote a changed file.
+pub(crate) fn edit_config_file(
+    path: &Path,
+    transform: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<bool, String> {
+    with_config_write_lock(|| {
+        let existing = read_config_file(path)?;
+        let next = transform(&existing)?;
+        if existing == next {
+            return Ok(false);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
+        }
+        // Keep the inode, permissions and symlinks on real changes.
+        fs::write(path, next).map_err(|e| format!("write config: {e}"))?;
+        Ok(true)
+    })
+}
+
 /// Strict write: read → transform → write agent-home config.toml.
 /// Shared mode → `Err` via [`resolve_writable_config_path`].
 pub fn update_config_toml(
     session_data_mode: &str,
     transform: impl FnOnce(&str) -> String,
 ) -> Result<PathBuf, String> {
-    with_config_write_lock(|| {
-        let path = resolve_writable_config_path(session_data_mode)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
-        }
-        let existing = match fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
-            Err(e) => return Err(format!("read config: {e}")),
-        };
-        let next = transform(existing.as_deref().unwrap_or_default());
-        // Foreground connects also sync prefs while prewarm is sealing a home.
-        // Skip redundant truncations. Keep the inode, permissions and symlinks
-        // on real changes; the snapshot reader holds this same lock.
-        if existing.as_ref() != Some(&next) {
-            fs::write(&path, next).map_err(|e| format!("write config: {e}"))?;
-        }
-        Ok(path)
-    })
+    let path = resolve_writable_config_path(session_data_mode)?;
+    edit_config_file(&path, |existing| Ok(transform(existing)))?;
+    Ok(path)
 }
 
 /// Soft-skip shared: `Ok(None)` without touching disk.
@@ -906,6 +925,26 @@ command = \"y\"
 
         std::env::remove_var("GROK_APP_HOME");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn failed_edit_never_clobbers_or_creates_a_file() {
+        let dir = temp_app_home("aborted");
+        let path = dir.join("config.toml");
+        assert!(!edit_config_file(&path, |s| Ok(s.to_owned())).unwrap());
+        assert!(!path.exists());
+        let initial = "[models]\ndefault = \"localtest\"\n";
+        fs::write(&path, initial).unwrap();
+        assert!(edit_config_file(&path, |_| Err("invalid".to_owned())).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        #[cfg(unix)]
+        {
+            let broken = dir.join("broken");
+            std::os::unix::fs::symlink(dir.join("unknown"), &broken).unwrap();
+            assert!(edit_config_file(&broken, |_| Ok("data".into())).is_err());
+            assert!(!dir.join("unknown").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

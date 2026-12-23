@@ -7,14 +7,16 @@
 //! `[models].default`, never activates provider routes, never rewrites auth.json.
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::agent_home_config::{
-    get_table_string, normalize_mode, resolve_writable_config_path, set_table_string,
-    SHARED_MODE_REFUSED,
+    edit_config_file, get_table_string, normalize_mode, read_config_file,
+    resolve_writable_config_path, set_table_string, with_config_write_lock, SHARED_MODE_REFUSED,
 };
 use crate::paths::agent_config_toml;
 use crate::providers::{
-    is_custom_provider_id, is_official_catalog_model, list_custom_providers, OFFICIAL_CATALOG_MODEL,
+    is_official_catalog_model, provider_list_from_config, provider_snapshot, ProvidersListResult,
+    OFFICIAL_CATALOG_MODEL,
 };
 use crate::secrets;
 use crate::store;
@@ -292,11 +294,13 @@ fn load_official_api_key() -> Option<String> {
 
 /// After writing aux slots that target `grok-4.5`, ensure the model section is
 /// routable. Returns error when on custom main route without any credential.
-pub fn ensure_official_reachable(text: &str, active_source: &str) -> Result<String, String> {
-    let key = load_official_api_key();
-    let has_key = key.is_some();
+fn ensure_official_reachable(
+    text: &str,
+    active_source: &str,
+    key: Option<&str>,
+) -> Result<String, String> {
     // Official main route can use auth.json / OIDC without a pasted API key.
-    if active_source != "official" && !has_key {
+    if active_source != "official" && key.is_none() {
         return Err(
             "image/search aux points at official Grok but no official API key is configured, \
              and the main route is a custom relay (auth.json cleared). \
@@ -305,12 +309,20 @@ pub fn ensure_official_reachable(text: &str, active_source: &str) -> Result<Stri
                 .into(),
         );
     }
-    Ok(ensure_official_aux_model_section(text, key.as_deref()))
+    Ok(ensure_official_aux_model_section(text, key))
 }
 
 fn read_config_text() -> String {
     let path = agent_config_toml();
-    std::fs::read_to_string(&path).unwrap_or_default()
+    with_config_write_lock(|| read_config_file(&path)).unwrap_or_default()
+}
+
+/// Slot values, endpoints and their provider metadata must all refer to the
+/// same revision, even if another writer switches channels during rendering.
+fn config_with_providers() -> Result<(String, ProvidersListResult), String> {
+    let text = provider_snapshot()?;
+    let list = provider_list_from_config(&text);
+    Ok((text, list))
 }
 
 fn main_default_from_text(text: &str) -> String {
@@ -351,17 +363,6 @@ pub fn build_options(list: &crate::providers::ProvidersListResult) -> Vec<Models
             source: "custom".into(),
             hint: p.base_url.clone(),
         });
-        // Also offer upstream model id if distinct and looks like a catalog model
-        // so users can point slots at a multi-model channel's specific id when
-        // that id is itself a [model.*] section — only if different from provider id.
-        if !model.is_empty()
-            && model != p.id
-            && !opts.iter().any(|o| o.id == model)
-            && !is_custom_provider_id(model)
-        {
-            // Skip bare upstream ids that aren't configured sections — picker
-            // still has provider id which is what spawn/config resolves.
-        }
     }
     opts
 }
@@ -442,12 +443,16 @@ pub fn resolve_save_grok_target(
 pub fn get_state() -> Result<ModelsAuxState, String> {
     // Best-effort: heal image_description=grok-4.5 without official base_url.
     let _ = repair_orphaned_official_aux();
+    read_state()
+}
 
+// Edits already validated any official slots in their transaction. Reading
+// back the panel should not trigger another repair or credential lookup.
+fn read_state() -> Result<ModelsAuxState, String> {
     let settings = store::load_settings();
     let mode = normalize_mode(&settings.session_data_mode).to_string();
     let writable = mode == "independent";
-    let list = list_custom_providers()?;
-    let text = read_config_text();
+    let (text, list) = config_with_providers()?;
     let slots = read_slots(&text);
     let main_default = main_default_from_text(&text);
     // Disk-only presence: do not unlock Keychain just to paint settings.
@@ -504,54 +509,112 @@ fn refuse_if_shared(mode: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AuxEdit<'a> {
+    Set(&'a ModelsAuxSetInput),
+    SaveGrok,
+    Repair,
+}
+
+/// Compute the proposed slots and whether they need an official section.
+/// Parse this exact snapshot: list_custom_providers also writes migrations
+/// and cannot be called under the config lock.
+fn plan_aux_edit(text: &str, edit: AuxEdit<'_>, has_key: bool) -> Result<(String, bool), String> {
+    match edit {
+        AuxEdit::Set(input) => {
+            let next = apply_set_input(text, input);
+            let official =
+                input_references_official(input) || slots_reference_official(&read_slots(&next));
+            Ok((next, official))
+        }
+        AuxEdit::SaveGrok => {
+            let list = provider_list_from_config(text);
+            let (target, _, reason) = resolve_save_grok_target(&list, has_key);
+            let target = target.ok_or_else(|| {
+                format!(
+                    "no multimodal target for Save Grok (reason={reason}): add an official API key or a Grok-capable custom provider"
+                )
+            })?;
+            Ok((
+                apply_all_slots(text, &target),
+                is_official_catalog_model(&target),
+            ))
+        }
+        AuxEdit::Repair => Ok((text.to_owned(), slots_reference_official(&read_slots(text)))),
+    }
+}
+
+/// Non-official edits finish in one transaction. When an official key may be
+/// needed, leave the file untouched while unlocking the keychain, then re-plan
+/// against the latest slots and main route before committing.
+fn edit_aux_file(
+    path: &Path,
+    edit: AuxEdit<'_>,
+    has_key: bool,
+    load_key: impl FnOnce() -> Option<String>,
+) -> Result<bool, String> {
+    if has_key {
+        let mut needs_key = false;
+        let changed = edit_config_file(path, |text| {
+            let (next, official) = plan_aux_edit(text, edit, has_key)?;
+            needs_key = official;
+            Ok(if official { text.to_owned() } else { next })
+        })?;
+        if !needs_key {
+            return Ok(changed);
+        }
+    }
+
+    let key = has_key.then(load_key).flatten();
+    edit_config_file(path, |text| {
+        let (next, official) = plan_aux_edit(text, edit, has_key)?;
+        if !official {
+            return Ok(next);
+        }
+        if matches!(edit, AuxEdit::Repair) {
+            let base =
+                get_table_string(text, &format!("model.{OFFICIAL_CATALOG_MODEL}"), "base_url")
+                    .unwrap_or_default();
+            if base.contains("cli-chat-proxy.grok.com") || base.contains("api.x.ai") {
+                return Ok(match key.as_deref() {
+                    Some(key) => ensure_official_aux_model_section(text, Some(key)),
+                    None => next,
+                });
+            }
+        }
+
+        let source = provider_list_from_config(text).active_source;
+        match ensure_official_reachable(&next, &source, key.as_deref()) {
+            Err(e) if matches!(edit, AuxEdit::Repair) => {
+                tracing::warn!(target: "models_aux", "repair_orphaned_official_aux: {e}");
+                Ok(text.to_owned())
+            }
+            result => result,
+        }
+    })
+}
+
+fn edit_aux(path: &Path, edit: AuxEdit<'_>) -> Result<bool, String> {
+    let has_key = secrets::has_official_key_configured(&secrets::load_secrets_disk_only());
+    edit_aux_file(path, edit, has_key, load_official_api_key)
+}
+
 /// Write partial slot updates; returns new state.
 pub fn set_slots(input: ModelsAuxSetInput) -> Result<ModelsAuxState, String> {
     let settings = store::load_settings();
     refuse_if_shared(&settings.session_data_mode)?;
     let path = resolve_writable_config_path(&settings.session_data_mode)?;
-    let list = list_custom_providers()?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut next = apply_set_input(&existing, &input);
-    let after = read_slots(&next);
-    if slots_reference_official(&after) || input_references_official(&input) {
-        next = ensure_official_reachable(&next, &list.active_source)?;
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, next).map_err(|e| e.to_string())?;
-    get_state()
+    edit_aux(&path, AuxEdit::Set(&input))?;
+    read_state()
 }
 
 /// Apply Save Grok preset (all four → resolved target).
 pub fn apply_save_grok() -> Result<ModelsAuxState, String> {
     let settings = store::load_settings();
     refuse_if_shared(&settings.session_data_mode)?;
-    let list = list_custom_providers()?;
-    let disk = secrets::load_secrets_disk_only();
-    let has_key = secrets::has_official_key_configured(&disk);
-    let (target, _label, reason) = resolve_save_grok_target(&list, has_key);
-    let target = target.ok_or_else(|| {
-        format!(
-            "no multimodal target for Save Grok (reason={reason}): add an official API key or a Grok-capable custom provider"
-        )
-    })?;
-
     let path = resolve_writable_config_path(&settings.session_data_mode)?;
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-
-    // Official catalog id as aux requires a full [model.grok-4.7] section with
-    // the Grok base_url — never inherit DeepSeek/Amux/etc. base_url.
-    if is_official_catalog_model(&target) {
-        existing = ensure_official_reachable(&existing, &list.active_source)?;
-    }
-
-    let next = apply_all_slots(&existing, &target);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, next).map_err(|e| e.to_string())?;
-    get_state()
+    edit_aux(&path, AuxEdit::SaveGrok)?;
+    read_state()
 }
 
 /// Image file extensions that Grok Build may attach as multimodal `image_url`.
@@ -830,10 +893,8 @@ pub fn rewrite_prompt_guard_text_only(
 /// Prefer [`prepare_agent_prompt_for_main`] which also Host-describes images.
 #[allow(dead_code)]
 pub fn maybe_rewrite_agent_prompt(prompt: &str) -> String {
-    let text = read_config_text();
-    let list = match list_custom_providers() {
-        Ok(l) => l,
-        Err(_) => return prompt.to_string(),
+    let Ok((text, list)) = config_with_providers() else {
+        return prompt.to_string();
     };
     let text_only = main_is_text_only(&text, &list);
     rewrite_prompt_guard_text_only(prompt, text_only, false)
@@ -950,8 +1011,8 @@ pub fn run_aux_headless(
 }
 
 /// Resolve the model id currently configured for web_search (or None = auto).
-pub fn web_search_model_id() -> Option<String> {
-    normalize_slot_value(&get_slot(&read_config_text(), "web_search"))
+fn web_search_model_id(text: &str) -> Option<String> {
+    normalize_slot_value(&get_slot(text, "web_search"))
 }
 
 /// Host-side web search via independent `grok -p -m <aux>`.
@@ -961,11 +1022,11 @@ pub fn headless_web_search(query: &str) -> Result<String, String> {
     if q.is_empty() {
         return Err("query is empty".into());
     }
-    let model = web_search_model_id()
+    let text = provider_snapshot()?;
+    let model = web_search_model_id(&text)
         .or_else(|| {
             // Prefer multimodal custom channel if web_search is auto
-            let list = list_custom_providers().ok()?;
-            find_custom_multimodal(&list).map(|(id, _)| id)
+            find_custom_multimodal(&provider_list_from_config(&text)).map(|(id, _)| id)
         })
         .ok_or_else(|| {
             "no web_search aux model configured — set Model layers → Web search to Amux/Yun/official"
@@ -1181,15 +1242,7 @@ fn extract_vision_reply(raw: &str, api_backend: &str) -> Result<String, String> 
 ///
 /// Official Grok subscription route: always false (native multimodal).
 pub fn host_vision_will_run(prompt: &str) -> bool {
-    // Hard gate: never Host-describe on official main (avoid double vision).
-    if list_custom_providers()
-        .map(|l| l.active_source == "official")
-        .unwrap_or(true)
-    {
-        return false;
-    }
-    let config = read_config_text();
-    let Ok(list) = list_custom_providers() else {
+    let Ok((config, list)) = config_with_providers() else {
         return false;
     };
     if !main_is_text_only(&config, &list) {
@@ -1233,9 +1286,8 @@ pub async fn prepare_agent_prompt_for_main_detailed(
     prompt: &str,
     progress: Option<crate::official_aux::OfficialProgressCb>,
 ) -> HostVisionPrep {
-    let config = read_config_text();
-    let list = match list_custom_providers() {
-        Ok(l) => l,
+    let (config, list) = match config_with_providers() {
+        Ok(snapshot) => snapshot,
         Err(_) => {
             return HostVisionPrep {
                 prompt: prompt.to_string(),
@@ -1416,44 +1468,7 @@ pub fn repair_orphaned_official_aux() -> Result<bool, String> {
         return Ok(false);
     }
     let path = resolve_writable_config_path(&settings.session_data_mode)?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let slots = read_slots(&existing);
-    if !slots_reference_official(&slots) {
-        return Ok(false);
-    }
-    let base = get_table_string(
-        &existing,
-        &format!("model.{OFFICIAL_CATALOG_MODEL}"),
-        "base_url",
-    )
-    .unwrap_or_default();
-    if base.contains("cli-chat-proxy.grok.com") || base.contains("api.x.ai") {
-        // Section already points at official; ensure api_key if we have one.
-        let key = load_official_api_key();
-        if key.is_none() {
-            return Ok(false);
-        }
-        let next = ensure_official_aux_model_section(&existing, key.as_deref());
-        if next == existing {
-            return Ok(false);
-        }
-        std::fs::write(&path, next).map_err(|e| e.to_string())?;
-        return Ok(true);
-    }
-    let list = list_custom_providers()?;
-    match ensure_official_reachable(&existing, &list.active_source) {
-        Ok(next) => {
-            if next == existing {
-                return Ok(false);
-            }
-            std::fs::write(&path, next).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
-        Err(e) => {
-            tracing::warn!(target: "models_aux", "repair_orphaned_official_aux: {e}");
-            Ok(false)
-        }
-    }
+    edit_aux(&path, AuxEdit::Repair)
 }
 
 /// Restore CLI defaults: drop the four override keys only.
@@ -1461,13 +1476,8 @@ pub fn reset_defaults() -> Result<ModelsAuxState, String> {
     let settings = store::load_settings();
     refuse_if_shared(&settings.session_data_mode)?;
     let path = resolve_writable_config_path(&settings.session_data_mode)?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let next = reset_all_slots(&existing);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, next).map_err(|e| e.to_string())?;
-    get_state()
+    edit_config_file(&path, |text| Ok(reset_all_slots(text)))?;
+    read_state()
 }
 
 #[cfg(test)]
@@ -1494,6 +1504,124 @@ api_key = "sk-amux"
 [ui]
 yolo = false
 "#;
+
+    fn with_config(contents: impl AsRef<[u8]>, test: impl FnOnce(&Path)) {
+        let path = std::env::temp_dir().join(format!("grok-aux-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).unwrap();
+        test(&path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn no_key_access() -> Option<String> {
+        panic!("unexpected keychain lookup");
+    }
+
+    #[test]
+    fn custom_slots_and_preset_skip_keychain_even_with_a_saved_key() {
+        with_config(SAMPLE, |path| {
+            let input = ModelsAuxSetInput {
+                image_description: Some("auto".into()),
+                ..Default::default()
+            };
+            assert!(edit_aux_file(path, AuxEdit::Set(&input), true, no_key_access).unwrap());
+            assert!(!edit_aux_file(path, AuxEdit::Repair, true, no_key_access).unwrap());
+            assert!(edit_aux_file(path, AuxEdit::SaveGrok, true, no_key_access).unwrap());
+            let text = std::fs::read_to_string(path).unwrap();
+            assert_eq!(
+                text,
+                apply_all_slots(&apply_set_input(SAMPLE, &input), "amux")
+            );
+            assert!(!edit_aux_file(path, AuxEdit::SaveGrok, true, no_key_access).unwrap());
+        });
+    }
+
+    #[test]
+    fn partial_edit_preserves_other_changes_made_while_fetching_key() {
+        with_config(SAMPLE, |path| {
+            let input = ModelsAuxSetInput {
+                session_summary: Some("amux".into()),
+                ..Default::default()
+            };
+            let changed = edit_aux_file(path, AuxEdit::Set(&input), true, || {
+                // The key lookup must run outside the non-reentrant config lock.
+                edit_config_file(path, |text| {
+                    assert_eq!(text, SAMPLE);
+                    Ok(apply_slot(text, "prompt_suggestion", Some("deepseek")))
+                })
+                .unwrap();
+                Some("test-key".into())
+            })
+            .unwrap();
+            assert!(changed);
+            let text = std::fs::read_to_string(path).unwrap();
+            assert_eq!(get_slot(&text, "prompt_suggestion"), "deepseek");
+            assert_eq!(get_slot(&text, "session_summary"), "amux");
+            assert!(text.contains("api_key = \"test-key\""));
+        });
+    }
+
+    #[test]
+    fn repair_does_not_restore_slots_reset_while_unlocking() {
+        with_config(SAMPLE, |path| {
+            let changed = edit_aux_file(path, AuxEdit::Repair, true, || {
+                edit_config_file(path, |text| Ok(reset_all_slots(text))).unwrap();
+                Some("test-key".into())
+            })
+            .unwrap();
+            assert!(!changed);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                reset_all_slots(SAMPLE)
+            );
+        });
+    }
+
+    #[test]
+    fn save_grok_rechecks_main_route_after_unlocking() {
+        with_config("[models]\ndefault = \"grok\"\n", |path| {
+            let changed = edit_aux_file(path, AuxEdit::SaveGrok, true, || {
+                edit_config_file(path, |_| Ok(SAMPLE.to_string())).unwrap();
+                Some("test-key".into())
+            })
+            .unwrap();
+            assert!(changed);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                apply_all_slots(SAMPLE, "amux")
+            );
+        });
+    }
+
+    #[test]
+    fn missing_key_is_fatal_only_for_explicit_official_slots_on_a_custom_route() {
+        with_config(SAMPLE, |path| {
+            let input = ModelsAuxSetInput {
+                web_search: Some(OFFICIAL_CATALOG_MODEL.into()),
+                ..Default::default()
+            };
+            assert!(edit_aux_file(path, AuxEdit::Set(&input), false, no_key_access).is_err());
+            assert!(!edit_aux_file(path, AuxEdit::Repair, false, no_key_access).unwrap());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), SAMPLE);
+        });
+        with_config(
+            "[models]\ndefault = \"grok\"\nweb_search = \"grok-4.5\"\n",
+            |path| {
+                assert!(edit_aux_file(path, AuxEdit::Repair, false, no_key_access).unwrap());
+                assert!(!edit_aux_file(path, AuxEdit::Repair, false, no_key_access).unwrap());
+                assert!(std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains(OFFICIAL_GROK_BASE_URL));
+            },
+        );
+    }
+
+    #[test]
+    fn unreadable_config_is_not_replaced_with_aux_defaults() {
+        with_config([0xff], |path| {
+            assert!(edit_aux_file(path, AuxEdit::SaveGrok, true, no_key_access).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+        });
+    }
 
     #[test]
     fn read_slots_only_aux_keys() {

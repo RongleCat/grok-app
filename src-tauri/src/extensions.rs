@@ -747,14 +747,18 @@ fn load_mcp_defs_from_configs(session_data_mode: &str) -> Vec<McpServerDef> {
     let user_cfg = crate::process_util::user_home()
         .join(".grok")
         .join("config.toml");
-    if let Ok(raw) = fs::read_to_string(&user_cfg) {
+    if let Ok(raw) =
+        crate::agent_home_config::with_config_write_lock(|| fs::read_to_string(&user_cfg))
+    {
         for d in parse_mcp_servers_from_toml(&raw) {
             by_name.insert(d.name.clone(), d);
         }
     }
     let agent_cfg = resolve_agent_grok_home(session_data_mode).join("config.toml");
     if agent_cfg != user_cfg {
-        if let Ok(raw) = fs::read_to_string(&agent_cfg) {
+        if let Ok(raw) =
+            crate::agent_home_config::with_config_write_lock(|| fs::read_to_string(&agent_cfg))
+        {
             for d in parse_mcp_servers_from_toml(&raw) {
                 by_name.insert(d.name.clone(), d);
             }
@@ -1675,53 +1679,55 @@ pub fn mirror_user_http_mcp_into_agent_home(session_data_mode: &str) -> usize {
     if agent_path == user_cfg {
         return 0;
     }
-    let user_raw = match fs::read_to_string(&user_cfg) {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
+    let user_raw =
+        match crate::agent_home_config::with_config_write_lock(|| fs::read_to_string(&user_cfg)) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
     let user_defs = parse_mcp_servers_from_toml(&user_raw);
     if user_defs.is_empty() {
         return 0;
     }
-    let agent_raw = fs::read_to_string(&agent_path).unwrap_or_default();
-    let agent_defs = parse_mcp_servers_from_toml(&agent_raw);
-    let agent_names: std::collections::HashSet<String> =
-        agent_defs.iter().map(|d| d.name.clone()).collect();
-
-    let mut next = agent_raw;
     let mut mirrored = 0usize;
-    for d in user_defs {
-        if agent_names.contains(&d.name) {
-            continue;
+    let result = crate::agent_home_config::edit_config_file(&agent_path, |agent_raw| {
+        let agent_defs = parse_mcp_servers_from_toml(agent_raw);
+        let agent_names: std::collections::HashSet<String> =
+            agent_defs.iter().map(|d| d.name.clone()).collect();
+
+        let mut next = agent_raw.to_owned();
+        for d in user_defs {
+            if agent_names.contains(&d.name) {
+                continue;
+            }
+            let Some(url) = d.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue; // only mirror remote HTTP/SSE; stdio stays explicit
+            };
+            next = upsert_mcp_http_in_toml(
+                &next,
+                &d.name,
+                url,
+                d.headers.as_ref(),
+                d.transport.as_deref(),
+            );
+            mirrored += 1;
         }
-        let Some(url) = d.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue; // only mirror remote HTTP/SSE; stdio stays explicit
-        };
-        next = upsert_mcp_http_in_toml(
-            &next,
-            &d.name,
-            url,
-            d.headers.as_ref(),
-            d.transport.as_deref(),
-        );
-        mirrored += 1;
-        tracing::info!(
-            "extensions: mirrored user MCP {} → {}",
-            d.name,
-            agent_path.display()
-        );
-    }
-    if mirrored > 0 {
-        if let Some(parent) = agent_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(&agent_path, next).is_ok() {
+        Ok(next)
+    });
+    match result {
+        Ok(true) => {
             invalidate_mcp_cache();
-        } else {
-            return 0;
+            tracing::info!(
+                mirrored,
+                "extensions: mirrored HTTP servers into agent-home"
+            );
+            mirrored
+        }
+        Ok(false) => 0,
+        Err(error) => {
+            tracing::warn!(%error, "extensions: could not mirror HTTP servers");
+            0
         }
     }
-    mirrored
 }
 
 /// Persist a stdio MCP server into the agent GROK_HOME config (session_data_mode).
@@ -1739,12 +1745,11 @@ pub fn add_mcp_stdio(
     }
     let settings = store::load_settings();
     let path = mcp_agent_config_path(&settings.session_data_mode);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let next = upsert_mcp_stdio_in_toml(&existing, &name, command, args, env);
-    fs::write(&path, next).map_err(|e| e.to_string())?;
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        Ok(upsert_mcp_stdio_in_toml(
+            existing, &name, command, args, env,
+        ))
+    })?;
     invalidate_mcp_cache();
 
     // Default the new server to enabled in App prefs + agent config flag.
@@ -1774,13 +1779,9 @@ fn strip_mcp_server_file(path: &Path, name: &str) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false);
     }
-    let existing = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let next = remove_mcp_server_from_toml(&existing, name);
-    if next == existing {
-        return Ok(false);
-    }
-    fs::write(path, next).map_err(|e| e.to_string())?;
-    Ok(true)
+    crate::agent_home_config::edit_config_file(path, |existing| {
+        Ok(remove_mcp_server_from_toml(existing, name))
+    })
 }
 
 /// Remove an MCP server section from agent GROK_HOME config (and user
@@ -2101,13 +2102,12 @@ pub fn sync_proc_mcp_for_official_aux(home: &Path, solo: bool) -> Result<(), Str
 
 fn sync_mcp_for_official_aux(path: &Path, solo: bool) -> Result<(), String> {
     let prefs = load_prefs();
-    let existing = fs::read_to_string(path).unwrap_or_default();
-    if existing.trim().is_empty() {
-        return Ok(());
-    }
-    let next = apply_inject_mcp_enabled_in_toml(&existing, solo, &prefs);
-    if next != existing {
-        fs::write(path, next).map_err(|e| e.to_string())?;
+    if crate::agent_home_config::edit_config_file(path, |existing| {
+        if existing.trim().is_empty() {
+            return Ok(existing.to_owned());
+        }
+        Ok(apply_inject_mcp_enabled_in_toml(existing, solo, &prefs))
+    })? {
         tracing::info!(
             target: "official_aux",
             solo_inject = solo,
@@ -2130,17 +2130,13 @@ pub fn sync_mcp_enabled_to_agent_config(
         let _ = ensure_app_dirs();
         agent_config_toml()
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let mut next = existing.clone();
-    // Apply every known pref key.
-    for (name, enabled) in &prefs.mcp {
-        next = set_mcp_enabled_in_toml(&next, name, *enabled);
-    }
-    if next != existing {
-        fs::write(&path, next).map_err(|e| e.to_string())?;
+    if crate::agent_home_config::edit_config_file(&path, |existing| {
+        let mut next = existing.to_owned();
+        for (name, enabled) in &prefs.mcp {
+            next = set_mcp_enabled_in_toml(&next, name, *enabled);
+        }
+        Ok(next)
+    })? {
         tracing::info!("extensions: synced mcp enabled flags → {}", path.display());
     }
     invalidate_mcp_cache();

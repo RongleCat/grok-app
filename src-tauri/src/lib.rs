@@ -868,18 +868,6 @@ pub fn run() {
                             );
                         }
                     }
-                    match session_api::start(handle.clone(), session_mgr).await {
-                        Ok(h) => {
-                            tracing::info!(url = %h.url, "session api ready");
-                            handle.manage(h);
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                "session api failed to start — external list/send is unavailable"
-                            );
-                        }
-                    }
                     if let Err(e) = relay_stream_proxy::ensure_started().await {
                         tracing::warn!(error = %e, "relay stream proxy failed to start");
                     }
@@ -903,6 +891,21 @@ pub fn run() {
                             tracing::warn!(
                                 error = %e,
                                 "relay stream proxy base_url repair join failed"
+                            );
+                        }
+                    }
+                    // Starting the API also drains persisted prompts. Finish
+                    // rebinding any local relay first so the CLI cannot seal
+                    // the previous process's ephemeral port into a new home.
+                    match session_api::start(handle.clone(), session_mgr).await {
+                        Ok(h) => {
+                            tracing::info!(url = %h.url, "session api ready");
+                            handle.manage(h);
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "session api failed to start — external list/send is unavailable"
                             );
                         }
                     }

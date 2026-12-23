@@ -28,7 +28,7 @@ use crate::agent_config_edit::{
     set_table_key,
 };
 use crate::agent_config_view::{config_toml_path, normalize_mode};
-use crate::agent_home_config::{parse_table_header, with_config_write_lock};
+use crate::agent_home_config::parse_table_header;
 use crate::paths::{agent_config_toml, agent_home_dir, ensure_app_dirs, resolve_agent_grok_home};
 use crate::store;
 
@@ -714,16 +714,8 @@ pub fn save_memory_embed_config(
         ));
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
-    }
-
-    // Hold the same lock as heal / provider writes so a concurrent rewrite
-    // cannot drop the keys this save just added.
-    with_config_write_lock(|| {
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        let next = apply_memory_embed_patch(&existing, patch);
-        fs::write(&path, &next).map_err(|e| format!("write config: {e}"))
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        Ok(apply_memory_embed_patch(existing, patch))
     })?;
 
     tracing::info!(

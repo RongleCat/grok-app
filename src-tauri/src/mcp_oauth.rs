@@ -757,18 +757,15 @@ fn persist_oauth_tokens(
     };
 
     for path in paths {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let next = upsert_mcp_http_in_toml(
-            &existing,
-            server,
-            url,
-            Some(&headers),
-            def.transport.as_deref().or(Some("http")),
-        );
-        std::fs::write(&path, next).map_err(|e| e.to_string())?;
+        crate::agent_home_config::edit_config_file(&path, |existing| {
+            Ok(upsert_mcp_http_in_toml(
+                existing,
+                server,
+                url,
+                Some(&headers),
+                def.transport.as_deref().or(Some("http")),
+            ))
+        })?;
         tracing::info!("mcp oauth: wrote Bearer for {server} → {}", path.display());
     }
 

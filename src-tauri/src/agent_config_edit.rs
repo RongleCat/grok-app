@@ -588,20 +588,14 @@ pub fn save_agent_config_edit(
     let path = agent_config_toml();
     require_agent_home_config_path(&path)?;
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
-    }
-
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    // Never write redacted markers back — apply patch to raw disk text only.
-    if existing.contains("[REDACTED]") {
-        // Defensive: refuse if disk already looks redacted (should not happen).
-        tracing::warn!(
-            "agent_config_edit: on-disk config contains [REDACTED]; writing patch carefully"
-        );
-    }
-    let next = apply_patch_to_toml(&existing, patch)?;
-    fs::write(&path, &next).map_err(|e| format!("write config: {e}"))?;
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        if existing.contains("[REDACTED]") {
+            tracing::warn!(
+                "agent_config_edit: on-disk config contains [REDACTED]; writing patch carefully"
+            );
+        }
+        apply_patch_to_toml(existing, patch)
+    })?;
 
     // Mirror App settings so spawn flags / UI toggles stay aligned.
     // Only the original four keys have AppSettings counterparts.

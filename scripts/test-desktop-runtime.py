@@ -112,6 +112,15 @@ hooks = false
     return env
 
 
+def check_profile(app):
+    # Only check our synthetic routing markers. Never log configuration contents.
+    profile = (app / "agent-home" / "config.toml").read_text(encoding="utf-8").replace(" ", "")
+    if not all(marker in profile for marker in (
+        'default="localtest"', '[model.localtest]', 'http://127.0.0.1:',
+    )):
+        raise RuntimeError("Desktop lost its synthetic provider configuration")
+
+
 def check_alive(child):
     if child.poll() is not None:
         raise RuntimeError(f"Desktop exited early ({child.returncode})")
@@ -151,6 +160,7 @@ def exercise(child, app, sid, project, model, turns):
                 raise RuntimeError(f"Desktop HTTP {exc.code} {code[0] if code else 'unknown'}") from None
 
     time.sleep(25 if os.name == "nt" else 5)
+    check_profile(app)
     start = time.monotonic()
     for turn in range(1, turns + 1):
         check_alive(child)
@@ -235,6 +245,7 @@ def run(args, root):
                                                 "-AppPid", str(child.pid), "-DurationSeconds", "1800",
                                                 "-IntervalSeconds", "3"], cwd=root)
                 exercise(child, app, sid, project, model, args.turns)
+                check_profile(app)
             finally:
                 server.shutdown()
                 if os.name == "nt" and child.poll() is None:

@@ -285,18 +285,12 @@ pub fn save_codebase_indexing(
         ));
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
-    }
-
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.contains("[REDACTED]") {
-        tracing::warn!(
-            "agent_codebase_indexing: on-disk config contains [REDACTED]; writing patch carefully"
-        );
-    }
-    let next = apply_codebase_indexing_patch(&existing, patch);
-    fs::write(&path, &next).map_err(|e| format!("write config: {e}"))?;
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        if existing.contains("[REDACTED]") {
+            tracing::warn!("agent_codebase_indexing: on-disk config contains [REDACTED]; writing patch carefully");
+        }
+        Ok(apply_codebase_indexing_patch(existing, patch))
+    })?;
 
     tracing::info!(
         path = %path.display(),
