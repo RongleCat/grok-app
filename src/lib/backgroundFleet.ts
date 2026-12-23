@@ -9,6 +9,7 @@
  *
  * Counts, phases, models, and tokens are copied only when a field is present.
  */
+import { durationFromMeta, hintText, mergeFleetHint, subagentMeta } from "./session/fleetHint";
 import type { ChatMessage, FleetToolHint, MessageToolSegment } from "./session/types";
 
 export type FleetKind = "workflow" | "agent" | "shell";
@@ -65,7 +66,6 @@ export interface BackgroundFleet {
 const UUID_RE =
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const SUBAGENT_ID_RE = new RegExp(`subagent_id:\\s*(${UUID_RE.source})`, "i");
-const META_RE = /<subagent_meta>([^<]*)<\/subagent_meta>/i;
 const RESULT_RE = /<subagent_result>([\s\S]*?)<\/subagent_result>/i;
 const MIRROR_RE =
   /^\[subagent:([^\]]+)\]\s*(.*?)\s*\(([0-9a-f]{6,})\)\s*$/i;
@@ -179,15 +179,14 @@ function parseSubagent(output: string | undefined): {
 } {
   if (!output) return {};
   const id = SUBAGENT_ID_RE.exec(output)?.[1];
-  const meta = META_RE.exec(output)?.[1] ?? "";
+  const meta = subagentMeta(output);
   const toolCalls = /tool_calls=(\d+)/.exec(meta);
-  const duration = /duration_ms=(\d+)/.exec(meta);
   const metaId = new RegExp(`\\bid=(${UUID_RE.source})`, "i").exec(meta)?.[1];
   const completion = RESULT_RE.exec(output)?.[1]?.trim();
   return {
     id: id || metaId,
     toolCalls: toolCalls ? Number(toolCalls[1]) : undefined,
-    durationMs: duration ? Number(duration[1]) : undefined,
+    durationMs: durationFromMeta(meta),
     completion: completion || undefined,
   };
 }
@@ -282,40 +281,8 @@ function mergeRec(prev: FleetToolInput, next: FleetToolInput): FleetToolInput {
     output: (next.output || "").length >= (prev.output || "").length ? next.output || prev.output : prev.output,
     createdAt: prev.createdAt || next.createdAt,
     streaming: next.streaming ?? prev.streaming,
-    hint: { ...prev.hint, ...stripEmptyHint(next.hint) },
+    hint: mergeFleetHint(prev.hint, next.hint),
   };
-}
-
-/** Runtime JSON is not a TypeScript type. Only real strings reach `trim`. */
-function hintText(value: unknown, storeTrimmed: boolean): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return storeTrimmed ? trimmed : value;
-}
-
-function stripEmptyHint(hint: FleetToolHint | undefined): FleetToolHint {
-  const record = asRecord(hint);
-  if (!record) return {};
-  const out: FleetToolHint = {};
-  const model = hintText(record.model, true);
-  if (model) out.model = model;
-  if (record.background === true) out.background = true;
-  if (typeof record.blockUntilMs === "number") out.blockUntilMs = record.blockUntilMs;
-  const prompt = hintText(record.prompt, false);
-  if (prompt) out.prompt = prompt;
-  const argsLine = hintText(record.argsLine, true);
-  if (argsLine) out.argsLine = argsLine;
-  const sourceName = hintText(record.sourceName, true);
-  if (sourceName) out.sourceName = sourceName;
-  if (typeof record.agentBudget === "number") out.agentBudget = record.agentBudget;
-  if (typeof record.phaseIndex === "number") out.phaseIndex = record.phaseIndex;
-  if (typeof record.phaseTotal === "number") out.phaseTotal = record.phaseTotal;
-  if (typeof record.agentCount === "number") out.agentCount = record.agentCount;
-  if (typeof record.tokens === "number") out.tokens = record.tokens;
-  const isolation = hintText(record.isolation, true);
-  if (isolation) out.isolation = isolation;
-  return out;
 }
 
 /** Run id carried on a workflow tool result. A display name is not an id. */
@@ -435,14 +402,15 @@ export function buildBackgroundFleet(input: {
   };
 
   for (const tool of tools) {
-    const hint = stripEmptyHint(tool.hint);
+    const hint = mergeFleetHint(undefined, tool.hint) ?? {};
     const started = tool.createdAt ? Date.parse(tool.createdAt) : undefined;
     const startedAtMs = started != null && Number.isFinite(started) ? started : undefined;
     if (isSpawnName(tool.name) || /subagent started in background/i.test(tool.output || "")) {
       const parsed = parseSubagent(tool.output);
-      const childDone = parsed.durationMs != null || Boolean(parsed.completion);
+      const durationMs = hint.durationMs ?? parsed.durationMs;
+      const childDone = durationMs != null || Boolean(parsed.completion);
       // The spawn call completes when it returns the start ack. That is not
-      // the child finishing. Only subagent_meta duration or a result is.
+      // the child finishing. Only measured runtime or a result is.
       const backgroundHandoff =
         hint.background === true ||
         /subagent started in background/i.test(tool.output || "");
@@ -464,7 +432,7 @@ export function buildBackgroundFleet(input: {
         toolCallId: tool.id,
         childSessionId: parsed.id,
         completion: parsed.completion,
-        durationMs: parsed.durationMs,
+        durationMs,
         toolCount: parsed.toolCalls,
         toolCountFromMeta: parsed.toolCalls != null,
       });
@@ -688,6 +656,7 @@ export function fleetInheritsParentModel(row: FleetRow): boolean {
 }
 
 export function fleetElapsedMs(row: FleetRow, nowMs: number): number | undefined {
+  if (!row.running && row.durationMs != null) return row.durationMs;
   if (row.startedAtMs != null) {
     const end = row.endedAtMs ?? (row.running ? nowMs : undefined);
     if (end == null) {

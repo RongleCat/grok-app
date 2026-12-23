@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::paths::resolve_agent_grok_home;
 use crate::session_manager::{
-    extract_tool_input, tool_journal_richer, TOOL_OUTPUT_MAX_PUB, TOOL_OUTPUT_SENTINEL,
+    extract_tool_input, merge_tool_journal, TOOL_OUTPUT_MAX_PUB, TOOL_OUTPUT_SENTINEL,
 };
 use crate::store::{self, ChatMessageStored, MessageAttachmentStored, SessionMeta};
 
@@ -1573,6 +1573,7 @@ struct ToolCallRecord {
     #[allow(dead_code)]
     kind: String,
     input: Option<String>,
+    duration_ms: Option<u64>,
 }
 
 /// Map tool call id → { name, label, kind, input } from `updates.jsonl`.
@@ -1592,16 +1593,9 @@ fn load_tool_calls_from_updates(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let params = v.get("params").and_then(|x| x.as_object());
-        let Some(up) = params
-            .and_then(|p| p.get("update"))
-            .and_then(|x| x.as_object())
-        else {
+        let Some(up) = v.pointer("/params/update") else {
             continue;
         };
-        if up.get("sessionUpdate").and_then(|x| x.as_str()) != Some("tool_call") {
-            continue;
-        }
         let Some(cid) = up
             .get("toolCallId")
             .and_then(|x| x.as_str())
@@ -1610,6 +1604,19 @@ fn load_tool_calls_from_updates(
         else {
             continue;
         };
+        let duration_ms = crate::acp_client::completed_subagent_duration_ms(up);
+        match up.get("sessionUpdate").and_then(|v| v.as_str()) {
+            Some("tool_call") => {}
+            Some("tool_call_update") if duration_ms.is_some() => {
+                // Terminal updates can omit the identity and input. Keep the
+                // start record and enrich it without an extra journal write.
+                if let Some(rec) = out.get_mut(cid) {
+                    rec.duration_ms = rec.duration_ms.or(duration_ms);
+                    continue;
+                }
+            }
+            _ => continue,
+        }
         let meta = up
             .get("_meta")
             .and_then(|m| m.get("x.ai/tool"))
@@ -1638,7 +1645,7 @@ fn load_tool_calls_from_updates(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_default();
-        let input = extract_tool_input(&Value::Object(up.clone()));
+        let input = extract_tool_input(up);
         out.insert(
             cid.to_string(),
             ToolCallRecord {
@@ -1646,6 +1653,7 @@ fn load_tool_calls_from_updates(
                 label,
                 kind,
                 input,
+                duration_ms,
             },
         );
     }
@@ -1660,6 +1668,7 @@ fn load_tool_calls_from_updates(
                     name,
                     kind: String::new(),
                     input: None,
+                    duration_ms: None,
                 },
             );
         }
@@ -1875,6 +1884,9 @@ fn reconcile_history_rows(
             row_content.push_str("input:");
             row_content.push_str(&inp.chars().take(400).collect::<String>());
         }
+        if let Some(ms) = rec.and_then(|r| r.duration_ms) {
+            row_content.push_str(&format!("\nfleet:{{\"durationMs\":{ms}}}"));
+        }
         if !detail_clean.is_empty() {
             row_content.push('\n');
             row_content.push_str(&detail_clean.chars().take(400).collect::<String>());
@@ -1894,10 +1906,8 @@ fn reconcile_history_rows(
             }
         }
         if let Some(slot) = journal.iter_mut().find(|m| m.id == mid) {
-            // Upgrade sparse rows (tool_step|…|tool|tool) to named rows; never
-            // downgrade richer rows (tool_journal_richer guard).
-            if tool_journal_richer(&slot.content, &row_content) {
-                slot.content = row_content;
+            // Upgrade sparse rows without dropping measured child runtime.
+            if merge_tool_journal(&mut slot.content, row_content) {
                 slot.marker = Some("tool_step".into());
                 changed += 1;
             }
@@ -2484,6 +2494,45 @@ mod tests {
     }
 
     #[test]
+    fn subagent_duration_uses_the_matched_terminal_update_once_on_import() {
+        let dir = std::env::temp_dir().join(format!("cli-duration-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("updates.jsonl");
+        fs::write(&path, r#"{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call","title":"spawn_subagent","rawInput":{"description":"Audit"}}}}
+{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","rawOutput":{"type":"SubagentCompleted","duration_ms":30003}}}}
+{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}}}
+{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"other","status":"completed","rawOutput":{"type":"SubagentCompleted","duration_ms":13000}}}}
+"#).unwrap();
+        let updates = load_tool_calls_from_updates(&path, &dir.join("events.jsonl"));
+        fs::remove_dir_all(&dir).unwrap();
+        let mut journal = vec![ChatMessageStored {
+            id: "prompt".into(),
+            role: "user".into(),
+            content: "go".into(),
+            thought: None,
+            created_at: Utc::now(),
+            is_error: false,
+            attachments: None,
+            marker: None,
+        }];
+        let rows = [
+            ("user".into(), "go".into(), None),
+            ("tool".into(), "ok".into(), Some("call".into())),
+        ];
+        let fence = rewind_fence::RewindFence::default();
+        assert_eq!(
+            reconcile_history_rows(&mut journal, &rows, &updates, &fence),
+            1
+        );
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[1].content, "tool_step|completed|spawn_subagent|spawn_subagent\ninput:Audit\nfleet:{\"durationMs\":30003}\nok");
+        assert_eq!(
+            reconcile_history_rows(&mut journal, &rows, &updates, &fence),
+            0
+        );
+    }
+
+    #[test]
     fn reconcile_rebuilds_sparse_tool_rows_with_names_in_order() {
         let dir = std::env::temp_dir().join(format!("cli-rec-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -2647,9 +2696,7 @@ mod tests {
                 row_content.push_str(&detail_clean.chars().take(400).collect::<String>());
             }
             if let Some(slot) = journal.iter_mut().find(|m| m.id == mid) {
-                if tool_journal_richer(&slot.content, &row_content) {
-                    slot.content = row_content;
-                }
+                merge_tool_journal(&mut slot.content, row_content);
             } else {
                 let row = ChatMessageStored {
                     id: mid,

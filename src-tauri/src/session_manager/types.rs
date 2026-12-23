@@ -1044,38 +1044,32 @@ pub(super) fn persist_completed_tool_journal_job(job: PendingCompletedToolJourna
         content,
         is_error,
     } = job;
-    let mut msgs = store::load_messages(&app_sid);
-    if let Some(slot) = msgs.iter_mut().find(|m| m.id == mid) {
-        if tool_journal_richer(&slot.content, &content) {
-            slot.content = content;
-            slot.marker = Some("tool_step".into());
-            if let Err(e) = store::save_messages(&app_sid, &msgs) {
-                tracing::error!(
-                    session = %app_sid,
-                    tool = %tool_call_id,
-                    "tool journal update failed: {e}"
-                );
+    // Concurrent terminal updates must see each other's metadata. A load
+    // followed by append/save can replace a timed result with a sparse one.
+    if let Err(e) = store::update_messages(&app_sid, |msgs| {
+        if let Some(slot) = msgs.iter_mut().find(|m| m.id == mid) {
+            if !merge_tool_journal(&mut slot.content, content) {
+                return 0;
             }
+            slot.marker = Some("tool_step".into());
+        } else {
+            msgs.push(ChatMessageStored {
+                id: mid,
+                role: "tool".into(),
+                content,
+                thought: None,
+                created_at: chrono::Utc::now(),
+                is_error,
+                attachments: None,
+                marker: Some("tool_step".into()),
+            });
         }
-        return;
-    }
-    if let Err(e) = store::append_message(
-        &app_sid,
-        ChatMessageStored {
-            id: mid,
-            role: "tool".into(),
-            content,
-            thought: None,
-            created_at: chrono::Utc::now(),
-            is_error,
-            attachments: None,
-            marker: Some("tool_step".into()),
-        },
-    ) {
+        1
+    }) {
         tracing::error!(
             session = %app_sid,
             tool = %tool_call_id,
-            "tool journal append failed: {e}"
+            "tool journal upsert failed: {e}"
         );
     }
 }
@@ -1145,8 +1139,68 @@ pub(super) fn tool_journal_label(
     "tool".into()
 }
 
+/// Keep the richer body and the first reported child duration independently.
+/// A duplicate can have more text but no timing, or only a final duration.
+pub(crate) fn merge_tool_journal(prev: &mut String, mut next: String) -> bool {
+    if *prev == next {
+        return false;
+    }
+    let mut enriched = false;
+    if prev.contains("\"durationMs\"") || next.contains("\"durationMs\"") {
+        let first = journal_fleet_hint(prev);
+        let second = journal_fleet_hint(&next);
+        let duration = [&first, &second].into_iter().find_map(|hint| {
+            hint.as_ref()?
+                .1
+                .get("durationMs")?
+                .as_u64()
+                .filter(|n| *n < (1_u64 << 53))
+        });
+        if let Some(ms) = duration {
+            enriched = put_journal_duration(prev, first, ms);
+            put_journal_duration(&mut next, second, ms);
+        }
+    }
+    if tool_journal_richer(prev, &next) {
+        *prev = next;
+        return true;
+    }
+    enriched
+}
+
+type JournalFleetHint = (
+    std::ops::Range<usize>,
+    serde_json::Map<String, serde_json::Value>,
+);
+
+fn journal_fleet_hint(content: &str) -> Option<JournalFleetHint> {
+    let head = content
+        .split_once(TOOL_OUTPUT_SENTINEL)
+        .map_or(content, |(head, _)| head);
+    let start = head.find("\nfleet:")? + "\nfleet:".len();
+    let line = head[start..].lines().next()?;
+    Some((start..start + line.len(), serde_json::from_str(line).ok()?))
+}
+
+fn put_journal_duration(content: &mut String, hint: Option<JournalFleetHint>, ms: u64) -> bool {
+    if let Some((range, mut fields)) = hint {
+        if fields.get("durationMs").and_then(|v| v.as_u64()) == Some(ms) {
+            return false;
+        }
+        fields.insert("durationMs".into(), ms.into());
+        content.replace_range(range, &serde_json::Value::Object(fields).to_string());
+    } else {
+        // Never read a fleet-like line from stdout or append metadata to it.
+        let at = content
+            .find(&format!("\n{TOOL_OUTPUT_SENTINEL}\n"))
+            .unwrap_or(content.len());
+        content.insert_str(at, &format!("\nfleet:{{\"durationMs\":{ms}}}"));
+    }
+    true
+}
+
 /// True if `next` journal body is richer than `prev` (do not downgrade on upsert).
-pub(crate) fn tool_journal_richer(prev: &str, next: &str) -> bool {
+fn tool_journal_richer(prev: &str, next: &str) -> bool {
     if prev == next {
         return false;
     }
@@ -2310,6 +2364,52 @@ mod journal_attach_tests {
         let twice = append_journal_attachment_refs(once.clone(), &[att("C:/Users/me/paste.png")]);
         assert_eq!(once, twice);
         assert_eq!(once.matches("paste.png").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod subagent_duration_tests {
+    use super::*;
+
+    #[test]
+    fn subagent_duration_survives_a_richer_replay_and_sparse_duplicates_in_either_order() {
+        let header = "tool_step|completed|spawn_subagent|Audit";
+        let raw = serde_json::json!({
+            "status":"completed","rawOutput":{"type":"SubagentCompleted","duration_ms":30123}
+        });
+        let timed = format!(
+            "{header}\n{}",
+            crate::acp_client::fleet_hint_journal_line(&raw).unwrap()
+        );
+        let full =
+            format!("{header}\nfleet:{{\"model\":\"test\"}}\n{TOOL_OUTPUT_SENTINEL}\nFinished");
+        for (mut first, second) in [(timed.clone(), full.clone()), (full.clone(), timed.clone())] {
+            assert!(merge_tool_journal(&mut first, second));
+            let (_, hint) = journal_fleet_hint(&first).unwrap();
+            assert_eq!(hint["durationMs"], 30123);
+            assert_eq!(hint["model"], "test");
+            assert!(first.ends_with(&format!("\n{TOOL_OUTPUT_SENTINEL}\nFinished")));
+            assert_eq!(first.matches("\nfleet:").count(), 1);
+            assert!(!merge_tool_journal(&mut first, full.clone()));
+            assert!(!merge_tool_journal(&mut first, timed.clone()));
+            assert!(!merge_tool_journal(&mut first, timed.replace("30123", "2")));
+        }
+    }
+
+    #[test]
+    fn subagent_duration_ignores_fleet_text_in_stdout() {
+        let stdout = format!("\n{TOOL_OUTPUT_SENTINEL}\nfleet:{{\"durationMs\":900000}}");
+        let header = "tool_step|completed|spawn_subagent|Audit";
+        let mut first = format!("{header}{stdout}");
+        assert!(journal_fleet_hint(&first).is_none());
+        assert!(merge_tool_journal(
+            &mut first,
+            format!("{header}\nfleet:{{\"durationMs\":30000}}")
+        ));
+        assert_eq!(
+            first,
+            format!("{header}\nfleet:{{\"durationMs\":30000}}{stdout}")
+        );
     }
 }
 

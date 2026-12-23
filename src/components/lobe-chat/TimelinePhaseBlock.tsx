@@ -41,8 +41,7 @@ import {
   TOOL_STEPS_AUTO_COLLAPSE_CHANGE_EVENT,
 } from "@/lib/toolStepsAutoCollapsePref";
 import {
-  earliestTimestampMs,
-  estimateDurationSecFromTimestamps,
+  workTiming,
   formatWorkDuration,
   resolveWorkDurationSec,
 } from "@/lib/formatWorkDuration";
@@ -691,7 +690,6 @@ export const TimelinePhaseBlock = memo(function TimelinePhaseBlock({
   messageStreaming,
   autoCollapse: autoCollapseProp,
   durationSec: durationSecProp,
-  historyTimestamps,
   findQuery,
   findActiveOccurrence,
   messageContent,
@@ -703,7 +701,6 @@ export const TimelinePhaseBlock = memo(function TimelinePhaseBlock({
   messageStreaming?: boolean;
   autoCollapse?: boolean;
   durationSec?: number | null;
-  historyTimestamps?: Array<string | undefined | null>;
   findQuery?: string;
   findActiveOccurrence?: number | null;
   messageContent?: string;
@@ -814,29 +811,22 @@ export const TimelinePhaseBlock = memo(function TimelinePhaseBlock({
   const startRef = useRef<number | null>(null);
   const [liveSec, setLiveSec] = useState<number | null>(null);
 
-  const stampPool = useMemo(
-    () => [
-      ...(historyTimestamps ?? []),
-      ...phase.tools.map((t) => t.createdAt),
-    ],
-    [historyTimestamps, phase.tools],
+  const { earliestMs, durationSec: estimatedSec } = useMemo(
+    () => workTiming(phase.tools),
+    [phase.tools],
   );
-
-  const historySec = useMemo(() => {
-    if (durationSecProp != null && durationSecProp > 0) return durationSecProp;
-    return estimateDurationSecFromTimestamps(stampPool);
-  }, [durationSecProp, stampPool]);
+  const historySec =
+    durationSecProp != null && durationSecProp > 0 ? durationSecProp : estimatedSec;
 
   useEffect(() => {
     // Seed / rewind the live timer from the earliest known work timestamp so a
     // remounted or trailing phase (after content split / segment reorder) does
     // not restart at "1s" and freeze a bogus short "Worked for …".
-    const earliest = earliestTimestampMs(stampPool);
     if (phaseRunning) {
       if (startRef.current == null) {
-        startRef.current = earliest ?? Date.now();
-      } else if (earliest != null && earliest < startRef.current) {
-        startRef.current = earliest;
+        startRef.current = earliestMs ?? Date.now();
+      } else if (earliestMs != null && earliestMs < startRef.current) {
+        startRef.current = earliestMs;
       }
       const tick = () => {
         if (startRef.current != null) {
@@ -855,7 +845,7 @@ export const TimelinePhaseBlock = memo(function TimelinePhaseBlock({
       );
       startRef.current = null;
     }
-  }, [phaseRunning, phase.id, stampPool]);
+  }, [phaseRunning, phase.id, earliestMs]);
 
   const phaseItems = useMemo((): GrokPhaseItem[] => {
     if (phase.items?.length) return phase.items;

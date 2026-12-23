@@ -68,8 +68,10 @@ export interface MessageToolSegment {
   isError?: boolean;
   /** ISO time when the tool row was created (history duration). */
   createdAt?: string;
+  /** Live rows keep their first-seen createdAt, unlike persisted terminal rows. */
+  completedAt?: string;
   /**
-   * Spawn / workflow / background-shell fields the host copied off `rawInput`.
+   * Spawn / workflow / background-shell fields from the host.
    * Absent keys stay absent — the fleet drawer must not invent a model or a phase.
    */
   fleetHint?: FleetToolHint;
@@ -122,6 +124,7 @@ export interface ChatMessage {
   leadFragments?: string[];
   streaming?: boolean;
   toolStatus?: string;
+  toolCompletedAt?: string;
   /** Turn failed (retries exhausted / provider error) — show as chat error record. */
   isError?: boolean;
   /** Local file/folder refs shown as cards (also embedded as @path for agent). */
@@ -180,6 +183,8 @@ export interface ToolEventPayload {
  * Every property is optional. A missing model is not a model name.
  */
 export interface FleetToolHint {
+  /** Measured child runtime, only available on completion. */
+  durationMs?: number;
   model?: string;
   background?: boolean;
   blockUntilMs?: number;

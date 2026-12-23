@@ -61,6 +61,18 @@ function phaseWith(
 }
 
 describe("TimelinePhaseBlock history excerpt", () => {
+  it("shows one wall-clock interval for children finishing together", () => {
+    const tools = ["a", "b"].map((id) =>
+      tool(id, "Inspect", "completed", {
+        toolKind: "spawn_subagent",
+        createdAt: "2026-12-23T22:16:31Z",
+        fleetHint: { durationMs: 30_172 },
+      }),
+    );
+    render(<TimelinePhaseBlock phase={phaseWith(tools)} locale="zh" autoCollapse />);
+    expect(screen.getByTestId("timeline-phase").textContent).toContain("工作了 30秒");
+  });
+
   it("folds a finished phase and shows only failed leaves", () => {
     render(
       <TimelinePhaseBlock

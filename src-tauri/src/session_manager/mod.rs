@@ -67,7 +67,7 @@ use crate::session_fsm::SessionState;
 use types::*;
 
 pub(crate) use types::{
-    extract_tool_input, tool_journal_richer, ExternalSessionSignals, RewindExecuteResult,
+    extract_tool_input, merge_tool_journal, ExternalSessionSignals, RewindExecuteResult,
     RewindPointDto, SessionSnapshot, StopReport, UiAskUserRequest, UiPermissionRequest,
     TOOL_OUTPUT_MAX_PUB, TOOL_OUTPUT_SENTINEL,
 };

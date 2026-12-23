@@ -1,3 +1,4 @@
+import { mergeFleetHint, withChildDuration } from "./fleetHint";
 import { currentTurnHasEndMarker } from "../endOfTurn";
 import { bashArgFromToolTitle, inferKindFromToolCallId } from "../toolDisplay";
 import {
@@ -159,6 +160,7 @@ export function toolSegmentFromFields(fields: {
   streaming?: boolean;
   isError?: boolean;
   createdAt?: string;
+  completedAt?: string;
   fleetHint?: FleetToolHint;
 }): MessageToolSegment {
   return {
@@ -175,49 +177,9 @@ export function toolSegmentFromFields(fields: {
     streaming: !!fields.streaming,
     isError: !!fields.isError,
     createdAt: fields.createdAt,
+    completedAt: fields.completedAt,
     fleetHint: fields.fleetHint,
   };
-}
-
-/** Persisted and IPC hints are untyped. Only real strings reach `trim`. */
-function hintText(value: unknown, storeTrimmed: boolean): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return storeTrimmed ? trimmed : value;
-}
-
-function asHintRecord(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
-}
-
-function mergeFleetHint(
-  prev?: FleetToolHint,
-  next?: unknown,
-): FleetToolHint | undefined {
-  const out: FleetToolHint = { ...(prev ?? {}) };
-  const record = asHintRecord(next);
-  if (record) {
-    const model = hintText(record.model, true);
-    if (model) out.model = model;
-    if (record.background === true) out.background = true;
-    if (typeof record.blockUntilMs === "number") out.blockUntilMs = record.blockUntilMs;
-    const prompt = hintText(record.prompt, false);
-    if (prompt) out.prompt = prompt;
-    const argsLine = hintText(record.argsLine, true);
-    if (argsLine) out.argsLine = argsLine;
-    const sourceName = hintText(record.sourceName, true);
-    if (sourceName) out.sourceName = sourceName;
-    if (typeof record.agentBudget === "number") out.agentBudget = record.agentBudget;
-    if (typeof record.phaseIndex === "number") out.phaseIndex = record.phaseIndex;
-    if (typeof record.phaseTotal === "number") out.phaseTotal = record.phaseTotal;
-    if (typeof record.agentCount === "number") out.agentCount = record.agentCount;
-    if (typeof record.tokens === "number") out.tokens = record.tokens;
-    const isolation = hintText(record.isolation, true);
-    if (isolation) out.isolation = isolation;
-  }
-  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -403,6 +365,8 @@ function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null 
     streaming: false,
     isError: !!row.isError || status === "failed" || status === "error",
     createdAt: row.createdAt,
+    completedAt: row.toolCompletedAt,
+    fleetHint: mergeFleetHint(row.fleetHint, parsed?.fleetHint),
   });
 }
 
@@ -931,6 +895,7 @@ export function syncTurnToolsIntoAssistant(
       streaming: !!m.streaming,
       isError: !!m.isError || status === "failed" || status === "error",
       createdAt: m.createdAt,
+      completedAt: m.toolCompletedAt,
       fleetHint: m.fleetHint,
     });
     have.add(tcid);
@@ -1014,7 +979,9 @@ export function applyToolEvent(
   // Explicit Host presentation meta wins; otherwise keep the previous row's
   // meta so a later sparse tick never wipes the typed card.
   const toolMeta = payload.meta || prev?.toolMeta || undefined;
-  const fleetHint = mergeFleetHint(prev?.fleetHint, payload.fleetHint);
+  const fleetHint = withChildDuration(
+    mergeFleetHint(prev?.fleetHint, payload.fleetHint), toolKind, status, mergedRawOutput, mergedDetail,
+  );
 
   // Host vision / X: **only** live on the assistant timeline. A separate
   // tool_step row + inlined segment was painting "搜索 X 信息" twice.
@@ -1088,6 +1055,7 @@ export function applyToolEvent(
     toolCallId: tcid,
     toolKind,
     toolStatus: status || "in_progress",
+    toolCompletedAt: running ? undefined : prev?.toolCompletedAt ?? now,
     toolDetail: mergedDetail,
     toolPath,
     toolInput,
@@ -1140,6 +1108,7 @@ export function applyToolEvent(
     streaming: running,
     isError: !!row.isError,
     createdAt: row.createdAt || prev?.createdAt || now,
+    completedAt: row.toolCompletedAt,
     fleetHint: row.fleetHint,
   });
   const segs = compactMessageSegments(
@@ -1457,7 +1426,7 @@ export function parseToolStepContent(content: string): {
     path,
     input,
     output,
-    fleetHint,
+    fleetHint: withChildDuration(fleetHint, kind, status, output, detail),
   };
 }
 

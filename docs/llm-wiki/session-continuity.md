@@ -545,6 +545,7 @@ Presentation rules (non-intrusive, audited 2026-07; timeline 2026-07-26):
 7. **Thinking labels**: content gist or duration — **never** 「思考 1 / 思考 2」 numbering.
 8. **End of turn**: stop / stall / agent exit / permission deny / error → one **EndOfTurnChip** family. User Stop arms a **2s latch**.
 9. Quiet “thinking” only when busy with no running tool and no streaming assistant.
+10. **Subagent timing**. A completed Build child reports `rawOutput.duration_ms`. Keep this as `fleetHint.durationMs` on IPC and in the journal's `fleet:` line, even when a sparse update arrives later. Older journals can recover the value from `<subagent_meta>` before output compaction. Live tools retain their first-seen time and a separate completion stamp. History rows use the terminal stamp. Compute a single wall-clock span across overlapping intervals for the phase and the turn. Never add parallel runtimes or use the preceding user message as a start time.
 
 | Piece | Behavior |
 |-------|----------|

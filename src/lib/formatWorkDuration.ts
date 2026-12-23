@@ -6,6 +6,7 @@
  * zh / zh-TW: 38秒 · 1分2秒 · 1小时3分
  */
 
+import type { MessageToolSegment } from "./session/types";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
 
@@ -36,42 +37,48 @@ export function formatWorkDuration(
   return t(locale, "chat.duration.minutesSeconds", { m, s: sec });
 }
 
-/**
- * Estimate phase work duration from ISO timestamps (history reload).
- * Prefer tool span; fall back to assistant createdAt − earliest tool.
- * Returns null when timestamps are missing or inverted.
- */
-export function estimateDurationSecFromTimestamps(
-  times: Array<string | undefined | null>,
-): number | null {
-  const ms = times
-    .map((t) => (t ? Date.parse(t) : NaN))
-    .filter((n) => Number.isFinite(n)) as number[];
-  if (ms.length < 2) {
-    // Single timestamp is not enough for a span.
-    return null;
-  }
-  const min = Math.min(...ms);
-  const max = Math.max(...ms);
-  const sec = Math.floor((max - min) / 1000);
-  if (sec < 1) return 1;
-  // Guard absurd journal clock skew.
-  if (sec > 24 * 3600) return null;
-  return sec;
-}
+type TimedTool = Pick<MessageToolSegment, "createdAt" | "completedAt" | "fleetHint">;
 
-/** Earliest parseable ISO time in ms, or null. */
-export function earliestTimestampMs(
-  times: Array<string | undefined | null>,
-): number | null {
-  let min: number | null = null;
-  for (const t of times) {
-    if (!t) continue;
-    const n = Date.parse(t);
-    if (!Number.isFinite(n)) continue;
-    if (min == null || n < min) min = n;
+/**
+ * A journal tool is stamped at completion. A live tool keeps its original
+ * start stamp and a separate completion time. Reconstruct measured intervals
+ * before taking the span, so simultaneous children count once. Include the
+ * assistant stamp only in the whole-turn summary, never in each phase.
+ */
+export function workTiming(
+  tools: readonly TimedTool[],
+  assistantAt?: string,
+): { earliestMs: number | null; durationSec: number | null } {
+  let earliest = Infinity;
+  let latest = -Infinity;
+  let count = 0;
+  let measured = 0;
+  function include(ms: number) {
+    if (!Number.isFinite(ms)) return;
+    earliest = Math.min(earliest, ms);
+    latest = Math.max(latest, ms);
+    count++;
   }
-  return min;
+  if (assistantAt) include(Date.parse(assistantAt));
+  for (const tool of tools) {
+    const stamp = tool.createdAt ? Date.parse(tool.createdAt) : NaN;
+    include(stamp);
+    const end = tool.completedAt ? Date.parse(tool.completedAt) : stamp;
+    if (tool.completedAt) include(end);
+    const duration = tool.fleetHint?.durationMs;
+    if (duration == null || !Number.isSafeInteger(duration) || duration <= 0) continue;
+    measured = Math.max(measured, duration);
+    include(end - duration);
+  }
+  // Ignore clock skew in reconstructed spans. Even when journal stamps
+  // are missing or unusable, the longest measured child is a lower bound.
+  const span = latest - earliest;
+  const validSpan = count >= 2 && span <= 86_400_000;
+  const ms = Math.max(measured, validSpan ? span : 0);
+  return {
+    earliestMs: count ? earliest : null,
+    durationSec: validSpan || measured > 0 ? Math.max(1, Math.floor(ms / 1000)) : null,
+  };
 }
 
 /**

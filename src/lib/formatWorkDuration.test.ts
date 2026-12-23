@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  earliestTimestampMs,
-  estimateDurationSecFromTimestamps,
+  workTiming,
   formatWorkDuration,
   resolveWorkDurationSec,
 } from "./formatWorkDuration";
@@ -37,21 +36,43 @@ describe("formatWorkDuration", () => {
   });
 });
 
-describe("estimateDurationSecFromTimestamps", () => {
-  it("returns span between earliest and latest", () => {
-    expect(
-      estimateDurationSecFromTimestamps([
-        "2026-07-26T01:10:00Z",
-        "2026-07-26T01:10:38Z",
-      ]),
-    ).toBe(38);
+describe("workTiming", () => {
+  const at = (sec: number) => new Date(1_800_000_000_000 + sec * 1000).toISOString();
+  const child = (end: number, durationMs: number) => ({
+    createdAt: at(end),
+    fleetHint: { durationMs },
   });
 
-  it("returns null without enough points", () => {
-    expect(estimateDurationSecFromTimestamps([])).toBeNull();
-    expect(
-      estimateDurationSecFromTimestamps(["2026-07-26T01:10:00Z"]),
-    ).toBeNull();
+  it("orders tool timestamps and only includes the assistant in the turn span", () => {
+    const tools = [{ createdAt: at(38) }, {}, { createdAt: at(0) }];
+    expect(workTiming(tools)).toEqual({ earliestMs: Date.parse(at(0)), durationSec: 38 });
+    expect(workTiming(tools, at(40)).durationSec).toBe(40);
+  });
+
+  it("does not invent a duration from a single stamp or clock skew", () => {
+    expect(workTiming([])).toEqual({ earliestMs: null, durationSec: null });
+    expect(workTiming([{ createdAt: at(0) }]).durationSec).toBeNull();
+    expect(workTiming([{ createdAt: at(0) }], at(90_000)).durationSec).toBeNull();
+  });
+
+  it("spans parallel, overlapping and sequential children without adding overlaps", () => {
+    const pair = [child(30.281, 30_172), child(30.271, 30_160)];
+    expect(workTiming(pair).durationSec).toBe(30);
+    expect(workTiming(pair, at(30.29)).durationSec).toBe(30);
+    expect(workTiming([child(30, 30_000), child(45, 30_000)]).durationSec).toBe(45);
+    expect(workTiming([child(60, 30_000), child(30, 30_000)]).durationSec).toBe(60);
+  });
+
+  it("does not subtract the runtime from a live start timestamp", () => {
+    const live = { ...child(0, 30_000), completedAt: at(30) };
+    expect(workTiming([live], at(30))).toEqual({ earliestMs: Date.parse(at(0)), durationSec: 30 });
+  });
+
+  it("preserves measured durations even with missing or implausible dates", () => {
+    expect(workTiming([{ fleetHint: { durationMs: 31_500 } }]).durationSec).toBe(31);
+    expect(workTiming([child(31, 31_500)], at(99_000)).durationSec).toBe(31);
+    expect(workTiming([child(10, Number.NaN)]).durationSec).toBeNull();
+    expect(workTiming([child(10, -3)]).durationSec).toBeNull();
   });
 });
 
@@ -69,17 +90,5 @@ describe("resolveWorkDurationSec", () => {
     expect(resolveWorkDurationSec({ liveSec: null, historySec: null })).toBe(
       null,
     );
-  });
-});
-
-describe("earliestTimestampMs", () => {
-  it("returns the earliest parseable stamp", () => {
-    expect(
-      earliestTimestampMs([
-        "2026-08-06T14:35:39.834020Z",
-        "2026-08-06T14:34:54.038995Z",
-        null,
-      ]),
-    ).toBe(Date.parse("2026-08-06T14:34:54.038995Z"));
   });
 });

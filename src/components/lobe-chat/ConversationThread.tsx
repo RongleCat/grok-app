@@ -173,7 +173,7 @@ import {
 } from "@/lib/timelinePhases";
 import type { SessionFileChange } from "@/lib/sessionChanges";
 import { collectTurnModifiedPaths } from "@/lib/turnChangedFiles";
-import { estimateDurationSecFromTimestamps } from "@/lib/formatWorkDuration";
+import { workTiming } from "@/lib/formatWorkDuration";
 import { resolveChatTranscriptEmptyState } from "@/lib/chatTranscriptEmpty";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -1376,7 +1376,6 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
                     sessionId={sessionId}
                     messageStreaming={!!m.streaming}
                     autoCollapse={toolStepsAutoCollapse}
-                    historyTimestamps={unit.tools.map((t) => t.createdAt)}
                     findQuery={findQuery}
                     findActiveOccurrence={
                       isFindCurrent
@@ -1583,15 +1582,15 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
           })()}
           {(() => {
             if (m.streaming) return null;
-            const stamps: Array<string | undefined | null> = [m.createdAt];
+            const tools: MessageToolSegment[] = [];
             for (const u of timelineUnits) {
               if (u.kind === "phase") {
-                for (const t of u.tools) stamps.push(t.createdAt);
+                for (const tool of u.tools) tools.push(tool);
               } else if (u.kind === "tool") {
-                stamps.push(u.tool.createdAt);
+                tools.push(u.tool);
               }
             }
-            const durationSec = estimateDurationSecFromTimestamps(stamps);
+            const { durationSec } = workTiming(tools, m.createdAt);
             const modifiedPaths = collectTurnModifiedPaths(timelineUnits);
             return (
               <>

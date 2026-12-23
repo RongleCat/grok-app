@@ -4233,11 +4233,30 @@ fn fleet_pick_number(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Opt
     None
 }
 
-/// Copy spawn / workflow / background-shell fields that `rawInput` actually has.
-/// Missing keys stay missing. A model the caller did not set is not invented.
+/// Build 2.x reports actual child runtime on the completed spawn. A
+/// turnStartMs, a caller-supplied timeout or an unrelated tool's output
+/// cannot measure how long the child ran. Keep milliseconds exact in JS.
+pub(crate) fn completed_subagent_duration_ms(raw: &Value) -> Option<u64> {
+    let output = raw.get("rawOutput")?;
+    if raw.get("status")? != "completed" || output.get("type")? != "SubagentCompleted" {
+        return None;
+    }
+    output
+        .get("duration_ms")?
+        .as_u64()
+        .filter(|&ms| ms < (1_u64 << 53))
+}
+
+/// Copy supplied spawn / workflow / background-shell fields. Terminal
+/// updates can carry a result without repeating the original rawInput.
 pub fn fleet_tool_hint(raw: &Value) -> Option<Value> {
-    let obj = fleet_raw_input(raw)?;
     let mut out = serde_json::Map::new();
+    if let Some(ms) = completed_subagent_duration_ms(raw) {
+        out.insert("durationMs".into(), Value::from(ms));
+    }
+    let Some(obj) = fleet_raw_input(raw) else {
+        return (!out.is_empty()).then_some(Value::Object(out));
+    };
     if let Some(model) = obj.get("model").and_then(fleet_owned_string) {
         out.insert("model".into(), Value::String(model));
     }
@@ -7683,6 +7702,51 @@ mod workflow_followup_host_tests {
 mod fleet_hint_tests {
     use super::{fleet_hint_journal_line, fleet_tool_hint};
     use serde_json::json;
+
+    #[test]
+    fn subagent_duration_survives_without_input_or_stdout() {
+        let mut raw = json!({
+            "sessionUpdate": "tool_call_update", "status": "completed",
+            "rawOutput": {"type": "SubagentCompleted", "duration_ms": 30123}
+        });
+        assert_eq!(fleet_tool_hint(&raw), Some(json!({"durationMs": 30123})));
+        assert_eq!(
+            fleet_hint_journal_line(&raw).as_deref(),
+            Some(r#"fleet:{"durationMs":30123}"#)
+        );
+        raw["rawInput"] = json!({"model":"local", "duration_ms":900000});
+        assert_eq!(
+            fleet_tool_hint(&raw),
+            Some(json!({"durationMs": 30123, "model":"local"}))
+        );
+    }
+
+    #[test]
+    fn subagent_duration_rejects_non_terminal_unrelated_and_invalid_values() {
+        let mut raw = json!({
+            "status":"completed",
+            "rawInput":{"duration_ms":123},
+            "rawOutput":{"type":"SubagentCompleted"}
+        });
+        assert_eq!(fleet_tool_hint(&raw), None);
+        for invalid in [
+            json!(null),
+            json!("30000"),
+            json!(-1),
+            json!(1.5),
+            json!(u64::MAX),
+        ] {
+            raw["rawOutput"]["duration_ms"] = invalid;
+            assert_eq!(fleet_hint_journal_line(&raw), None);
+        }
+        raw["rawOutput"]["duration_ms"] = json!(0);
+        assert_eq!(fleet_tool_hint(&raw), Some(json!({"durationMs":0})));
+        raw["status"] = json!("in_progress");
+        assert_eq!(fleet_tool_hint(&raw), None);
+        raw["status"] = json!("completed");
+        raw["rawOutput"]["type"] = json!("CommandCompleted");
+        assert_eq!(fleet_tool_hint(&raw), None);
+    }
 
     #[test]
     fn copies_model_prompt_and_budget_without_inventing_counts() {
