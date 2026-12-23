@@ -11,6 +11,33 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
+/// One replaceable job owned by the main window. Dropping a Tauri join
+/// handle detaches the task, so explicitly cancel before releasing it.
+#[cfg(any(windows, test))]
+pub(crate) struct MemoryTask(std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+#[cfg(any(windows, test))]
+impl MemoryTask {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    pub(crate) fn start(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+        *slot = Some(tauri::async_runtime::spawn(task));
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+    }
+}
+
 /// A child webview may close without destroying its parent HWND. Its COM
 /// callback owns the only strong token so a recycled address can be hooked
 /// again, even when the new view has the same label.
@@ -294,6 +321,42 @@ fn kind_code(kind: ProcessFailedKind) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_focus_work_and_destroying_the_window_release_sleeping_tasks() {
+        use std::sync::mpsc::{channel, RecvTimeoutError, Sender, TryRecvError};
+        use std::time::Duration;
+
+        async fn hold(resource: Sender<()>) {
+            std::future::pending::<()>().await;
+            drop(resource);
+        }
+
+        let focus = MemoryTask::new();
+        let browser = MemoryTask::new();
+        let (process, process_released) = channel();
+        browser.start(hold(process));
+
+        // Like AppHandle clones in the ten-second blur delay, each sender
+        // stays alive until the runtime drops its future. No timer is advanced.
+        let (app, old_released) = channel();
+        for _ in 0..1000 {
+            focus.start(hold(app.clone()));
+        }
+        drop(app);
+        let (current, current_released) = channel();
+        focus.start(hold(current));
+        let released = Err(RecvTimeoutError::Disconnected);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(old_released.recv_timeout(timeout), released);
+        assert_eq!(current_released.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(process_released.try_recv(), Err(TryRecvError::Empty));
+
+        focus.cancel();
+        browser.cancel();
+        assert_eq!(current_released.recv_timeout(timeout), released);
+        assert_eq!(process_released.recv_timeout(timeout), released);
+    }
 
     #[test]
     fn hooks_follow_live_controls_including_child_close_and_reused_pointers() {

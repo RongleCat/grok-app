@@ -93,7 +93,7 @@ pub fn install(webview: &tauri::Webview) {
 pub fn on_window_destroyed(app: &AppHandle, label: &str) {
     INSTALLED.with(|hooks| hooks.borrow_mut().forget_window(label));
     if label == "main" {
-        memory::invalidate_focus();
+        memory::on_main_destroyed();
     }
     if !is_pending(label) {
         if let Some(budgets) = BUDGETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -400,7 +400,6 @@ fn rebuild_main(app: &AppHandle, snap: Option<&WindowSnapshot>) -> Result<(), St
         .map_err(|error| error.to_string())?;
     paint_boot_chrome(&window);
     crate::win_shell::ensure_main_window_shell_integration(&window);
-    crate::win_shell::attach_webview_keyboard_focus(&window);
     if snap.maximized {
         let _ = window.maximize();
     }

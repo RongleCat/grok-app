@@ -21,10 +21,18 @@ use windows::Win32::{
     },
 };
 
-static FOCUS_EPOCH: AtomicUsize = AtomicUsize::new(0);
+use crate::webview_recovery::MemoryTask;
 
-pub(super) fn invalidate_focus() {
+static FOCUS_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static FOCUS_TASK: MemoryTask = MemoryTask::new();
+static BROWSER_TASK: MemoryTask = MemoryTask::new();
+
+pub(super) fn on_main_destroyed() {
+    // Abort sleepers before the replacement window can start its own jobs.
+    // A COM callback already posted to the UI thread still needs the epoch.
     FOCUS_EPOCH.fetch_add(1, Ordering::SeqCst);
+    FOCUS_TASK.cancel();
+    BROWSER_TASK.cancel();
 }
 
 pub fn on_main_focus(app: &AppHandle, focused: bool) {
@@ -32,7 +40,7 @@ pub fn on_main_focus(app: &AppHandle, focused: bool) {
     let app = app.clone();
     // Dispatch outside the window callback to avoid re-entering wry. Check
     // twice: focus can change while the COM call waits in the UI queue.
-    tauri::async_runtime::spawn(async move {
+    FOCUS_TASK.start(async move {
         if !focused {
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -68,17 +76,16 @@ pub fn on_main_focus(app: &AppHandle, focused: bool) {
 /// Retain a query-only OS handle so a recycled PID cannot redirect samples.
 /// The weak callback token lets an old sampler stop after a rebuild.
 pub(super) fn observe_browser(core: &ICoreWebView2, lifetime: Weak<()>) {
+    // Stop the old sampler even if the new PID or process handle is unavailable.
+    BROWSER_TASK.cancel();
     let mut browser_pid = 0;
     if unsafe { core.BrowserProcessId(&mut browser_pid) }.is_err() || browser_pid == 0 {
         return;
     }
-    let Ok(raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, browser_pid) })
-    else {
+    let Some(process) = query_handle(browser_pid) else {
         return;
     };
-    // SAFETY: OpenProcess returned a new, owned, non-null handle.
-    let process = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-    tauri::async_runtime::spawn(async move {
+    BROWSER_TASK.start(async move {
         let mut last_band = None;
         while lifetime.strong_count() > 0 {
             let Some(private_bytes) = private_usage(&process) else {
@@ -96,6 +103,12 @@ pub(super) fn observe_browser(core: &ICoreWebView2, lifetime: Weak<()>) {
     });
 }
 
+fn query_handle(pid: u32) -> Option<OwnedHandle> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: OpenProcess returned a new, owned, non-null handle.
+    Some(unsafe { OwnedHandle::from_raw_handle(raw.0) })
+}
+
 fn private_usage(process: &OwnedHandle) -> Option<usize> {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = std::mem::size_of_val(&counters) as u32;
@@ -110,4 +123,35 @@ fn private_usage(process: &OwnedHandle) -> Option<usize> {
     }
     .ok()?;
     Some(counters.PrivateUsage)
+}
+
+#[cfg(test)]
+#[test]
+fn destroying_main_cancels_both_jobs_and_invalidates_posted_focus() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::sync::Arc;
+
+    // Query only this test runner. No WebView, desktop, or user process.
+    let process = Arc::new(query_handle(std::process::id()).unwrap());
+    let handle = Arc::downgrade(&process);
+    let (focus, released) = channel::<()>();
+    // Drop the owned handle before signaling that the browser job is gone.
+    let browser = (process, focus.clone());
+    let epoch = FOCUS_EPOCH.load(Ordering::SeqCst);
+    FOCUS_TASK.start(async move {
+        std::future::pending::<()>().await;
+        drop(focus);
+    });
+    BROWSER_TASK.start(async move {
+        std::future::pending::<()>().await;
+        drop(browser);
+    });
+
+    on_main_destroyed();
+    assert_ne!(epoch, FOCUS_EPOCH.load(Ordering::SeqCst));
+    assert_eq!(
+        released.recv_timeout(Duration::from_secs(5)),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert!(handle.upgrade().is_none());
 }

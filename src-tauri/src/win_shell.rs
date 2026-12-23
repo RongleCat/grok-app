@@ -388,26 +388,30 @@ pub fn attach_webview_keyboard_focus(window: &WebviewWindow) {
                 None
             }
         };
-        FOCUS_CONTROLLERS.with(|controllers| {
-            let mut controllers = controllers.borrow_mut();
-            controllers.insert(key, controller.clone());
-            if let Some(child) = webview_hwnd {
-                controllers.insert(child.0 as isize, controller);
-            }
-        });
-        attach_hwnd_webview_keyboard_focus(HWND(key as *mut std::ffi::c_void));
+        // Each HWND has its own WM_NCDESTROY. Never retain a controller for
+        // a parent or child whose cleanup hook could not be installed.
+        let attach = |hwnd: HWND| {
+            attach_hwnd_webview_keyboard_focus(hwnd, || {
+                FOCUS_CONTROLLERS.with(|controllers| {
+                    controllers
+                        .borrow_mut()
+                        .insert(hwnd.0 as isize, controller.clone())
+                });
+            });
+        };
+        attach(HWND(key as *mut std::ffi::c_void));
         if let Some(child) = webview_hwnd {
-            attach_hwnd_webview_keyboard_focus(child);
+            attach(child);
         }
     }) {
         tracing::warn!(%error, "win_shell: attach WebView2 focus controller");
     }
 }
 
-fn attach_hwnd_webview_keyboard_focus(hwnd: HWND) {
+fn attach_hwnd_webview_keyboard_focus(hwnd: HWND, register: impl FnOnce()) {
     unsafe {
         if !GetPropW(hwnd, ORIG_PROC_PROP).0.is_null() {
-            return;
+            return register();
         }
         let prev = SetWindowLongPtrW(
             hwnd,
@@ -425,8 +429,10 @@ fn attach_hwnd_webview_keyboard_focus(hwnd: HWND) {
         .is_err()
         {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+            return;
         }
     }
+    register();
 }
 
 unsafe extern "system" fn keyboard_focus_wndproc(
@@ -438,9 +444,9 @@ unsafe extern "system" fn keyboard_focus_wndproc(
     let orig = GetPropW(hwnd, ORIG_PROC_PROP);
     if msg == WM_NCDESTROY {
         let _ = RemovePropW(hwnd, ORIG_PROC_PROP);
-        FOCUS_CONTROLLERS.with(|controllers| {
-            controllers.borrow_mut().remove(&(hwnd.0 as isize));
-        });
+        // Release the COM reference after dropping the map borrow. Release
+        // can dispatch another window message synchronously.
+        FOCUS_CONTROLLERS.with(|controllers| controllers.borrow_mut().remove(&(hwnd.0 as isize)));
     }
     type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
     let prev: WNDPROC = if orig.0.is_null() {
@@ -537,6 +543,14 @@ pub fn is_shell_significant_for_tests(style: u32, ex: u32, has_owner: bool) -> b
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATEAPP;
+
+    #[test]
+    fn failed_focus_subclass_does_not_retain_a_controller() {
+        let mut registered = false;
+        // A missing HWND cannot send WM_NCDESTROY and needs no GUI fixture.
+        attach_hwnd_webview_keyboard_focus(HWND::default(), || registered = true);
+        assert!(!registered);
+    }
 
     #[test]
     fn overlay_skip_taskbar_clears_appwindow() {
