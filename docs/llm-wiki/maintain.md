@@ -307,6 +307,12 @@ Look for these when correlating freezes:
 - Host tracing: `kill_process_tree:*`, `acp kill timeout: fallback process-tree kill`
 - Host: stream emit / tool journal persist must not hold `inner` / `background` (regression tests in `session_manager`)
 
+### Desktop runtime integration
+
+Close other copies of Grok App. Run `python3 scripts/test-desktop-runtime.py --app <desktop-executable> --cli <grok-executable> --turns 350` against a build with the UI embedded. Use a unified CLI with local provider support. The harness uses a fresh temporary home and loopback model, verifies one real file edit and readback, then checks the session API, idempotency and journal. It terminates only the test instance and removes its temporary data. This measures completed turns. Check the visible transcript separately.
+
+On Windows, `scripts/Sample-GrokWebView2.ps1` samples the test instance and WebView2 descendants by process role. The manual Windows runtime workflow also exercises a fresh install, hook, permission, resume and parallel child scenarios. Treat a stable short run as a sample for that runtime version. A browser-process OOM report requires matching OS, runtime and workload evidence.
+
 ### Windows smoke matrix (before shipping freeze fixes)
 
 Run on a real Windows build (or CI Windows job) after lock/IPC+timeout stage, then again after process-tree+PTY stage:

@@ -158,6 +158,16 @@ def relay(project, responder):
         def log_message(self, *_):
             pass
 
+        def handle_one_request(self):
+            # A cancelled CLI may close an unused preconnected socket on
+            # Windows. Resets after a request has started must stay visible.
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if hasattr(self, "raw_requestline"):
+                    raise
+                self.close_connection = True
+
         def do_POST(self):
             if not self.path.endswith("/chat/completions"):
                 self.send_error(404)

@@ -1,0 +1,94 @@
+name: Windows runtime checks
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 42
+    env:
+      PYTHONUTF8: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      GROK_APP_HOME: ${{ github.workspace }}\.test-runtime
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: windows-runtime-smoke-v1
+          cache-on-failure: true
+      - name: Verify the official Windows CLI and runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP "grok.exe"
+          $uri = "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-2.0.25-windows-x86_64.exe"
+          curl.exe -fsSL --retry 3 --max-time 240 $uri -o $file
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne 'a9dbc7d1083fac53dae9d4d9f3601b1622290fb2b86ef4468add647ac8bdf1d3') { throw 'CLI digest mismatch' }
+          $sig = Get-AuthenticodeSignature $file
+          if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch '(^|, )CN=X Corp\.(,|$)') { throw 'Unexpected CLI signature' }
+          & $file --version
+          if ($LASTEXITCODE -ne 0) { throw "CLI did not start" }
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application"
+          Get-ChildItem $runtime -Filter 'msedgewebview2.exe' -Recurse | ForEach-Object { $_.VersionInfo.FileVersion }
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+      - run: pnpm install --frozen-lockfile
+      - name: Build desktop with embedded UI
+        run: pnpm tauri build --debug --no-bundle --ci
+      - name: Verify fresh CLI installation and WebView2 lifecycle
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @()
+          cargo test --locked --lib --no-run --message-format=json | ForEach-Object {
+            $item = $_ | ConvertFrom-Json
+            if ($item.reason -eq 'compiler-message' -and $item.message.rendered) {
+              [Console]::Error.Write($item.message.rendered)
+            }
+            if ($item.reason -eq 'compiler-artifact' -and $item.profile.test -and $item.executable) {
+              $tests += $item.executable
+            }
+          }
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 1) { throw 'Missing library test harness' }
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+          if (!$mt) { throw 'Windows SDK manifest tool missing' }
+          $test = $tests[0]
+          & $mt.FullName -nologo -manifest windows-test-manifest.xml -outputresource:"${test};#1"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not embed manifest' }
+          & $test 'webview_recovery::' 'win_shell::' 'cli_install::' 'cli_update::'
+          if ($LASTEXITCODE -ne 0) { throw 'Lifecycle or installer tests failed' }
+          & $test --ignored --nocapture 'real_unified_install'
+          if ($LASTEXITCODE -ne 0) { throw 'Fresh installation failed' }
+      - name: Check desktop writes, long sessions and WebView2 private memory
+        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -File scripts/Sample-GrokWebView2.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'Sampler self-test failed' }
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350
+      - name: Run Windows native and real CLI integration tests
+        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($test in 'pipe','allow','deny','timeout','resume','parallel','cancel') {
+            Write-Host "=== $test ==="
+            python scripts/test-provider-acp.py --case $test --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe"
+            if ($LASTEXITCODE -ne 0) { $failed += $test }
+          }
+          if ($failed) { throw "Failed cases: $failed" }
