@@ -75,7 +75,7 @@
     "docx-preview": "^0.4.0",
     "highlight.js": "^11.11.1",
     "html-to-image": "^1.11.13",
-    "katex": "^0.16.47",
+    "katex": "^0.19.1",
     "mermaid": "^11",
     "pdfjs-dist": "^5.4.296",
     "plyr": "^3.8.4",
@@ -118,7 +118,10 @@
   "pnpm": {
     "overrides": {
       "markdown-it": "14.3.3",
-      "dompurify": "^3.5.1"
+      "dompurify": "^3.5.1",
+      "parse5": "^8.1.1",
+      "es-toolkit": "^1.53.1",
+      "katex": "$katex"
     },
     "patchedDependencies": {
       "mdast-util-gfm-autolink-literal@2.0.1": "patches/mdast-util-gfm-autolink-literal@2.0.1.patch"
