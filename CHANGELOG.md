@@ -54,6 +54,7 @@ See `docs/llm-wiki/release.md`.
 - Model refusals leave the conversation ready for another message.
 - Session history survives app restarts and rejects unsafe rewinds.
 - Journal repairs no longer overwrite an active streamed reply.
+- Long-chat navigation stays on the selected message after virtual scrolling.
 - Clicking the title bar after restoring a Mac window keeps it in place.
 - Markdown exports preserve blank lines and search highlights align with Unicode text.
 - Files dropped from Windows network shares keep their original paths.
@@ -69,6 +70,7 @@ See `docs/llm-wiki/release.md`.
 - 模型拒绝请求后可以继续对话，界面不再误报崩溃。
 - 重启应用后会话历史仍可继续使用，并会拒绝不安全的回退。
 - 修复会话记录补偿覆盖正在流式生成回复的问题。
+- 修复长对话虚拟滚动后跳转消息错位的问题。
 - 修复 Mac 窗口恢复后点击标题栏发生偏移的问题。
 - 导出 Markdown 时保留空行，搜索高亮能对齐 Unicode 文本。
 - 从 Windows 网络共享拖入的文件保留完整路径。
