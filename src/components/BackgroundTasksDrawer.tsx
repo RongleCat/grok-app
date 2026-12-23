@@ -256,6 +256,7 @@ function FleetRowView({
         (focused ? " session-row--active" : "")
       }
       data-fleet-row={row.id}
+      data-owns-escape={showTranscript ? "true" : undefined}
       data-testid={`fleet-row-${row.id}`}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || !showTranscript) return;
@@ -328,7 +329,11 @@ function FleetRowView({
           className="chat-fleet__text-btn"
           aria-expanded={showTranscript}
           aria-controls={showTranscript ? transcriptId : undefined}
-          onClick={() => onView(row)}
+          onClick={(event) => {
+            // WebKit doesn't focus a button on pointer activation by default.
+            event.currentTarget.focus({ preventScroll: true });
+            onView(row);
+          }}
         >
           {tr(showTranscript ? "tasks.collapse" : "fleet.view")}
         </button>

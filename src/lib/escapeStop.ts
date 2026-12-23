@@ -68,9 +68,21 @@ function escapeOwnedByOverlay(
 }
 
 /** Stop the turn only when busy and nothing else owns Escape. */
-export function shouldEscapeStopGeneration(opts: EscapeStopOpts): boolean {
+export function shouldEscapeStopGeneration(
+  opts: EscapeStopOpts,
+  target?: EventTarget | null,
+): boolean {
   if (!opts.streamingOrBusy) return false;
   if (opts.settingsOpen) return false;
+  // The document listener runs in capture, before the focused control can
+  // stop propagation. Let its own Escape handler dismiss the local detail.
+  if (
+    typeof Element !== "undefined" &&
+    target instanceof Element &&
+    target.closest('[data-owns-escape="true"]')
+  ) {
+    return false;
+  }
   return !escapeOwnedByOverlay(opts);
 }
 

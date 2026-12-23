@@ -1442,10 +1442,7 @@ export function AppWorkbench() {
           return;
         }
         if (
-          shouldEscapeStopGeneration({
-            ...gate,
-            voiceStealsEscape: voiceSteals,
-          })
+          shouldEscapeStopGeneration({ ...gate, voiceStealsEscape: voiceSteals }, e.target)
         ) {
           e.preventDefault();
           e.stopPropagation();

@@ -33,6 +33,7 @@ See `docs/llm-wiki/release.md`.
 - New background replies keep your current search result in view.
 - Retrying the same session API request no longer duplicates queued messages.
 - New agents wait for permission settings to finish saving before loading them.
+- Escape closes a focused task detail without stopping the current reply.
 - Updating a manually selected CLI no longer falls back to another installation.
 - Windows setup verifies the CLI signature even when PowerShell versions coexist.
 
@@ -42,6 +43,7 @@ See `docs/llm-wiki/release.md`.
 - 后台回复到达时，当前搜索结果仍停留在视野内。
 - 同一条会话请求并发重试时，消息只排队一次。
 - 新启动的代理会等权限设置保存完成再读取配置。
+- 焦点在任务详情内时，按 Esc 只收起详情，不会中断当前回复。
 - 更新手动指定的 CLI 失败时，不会改为更新另一份安装。
 - 在 Windows 上同时安装多个 PowerShell 版本时也能正常验证 CLI 签名。
 

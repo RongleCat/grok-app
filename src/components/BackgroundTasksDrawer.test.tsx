@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createT } from "@/i18n";
 import * as api from "@/lib/api";
 import type { FleetRow } from "@/lib/backgroundFleet";
+import { shouldEscapeStopGeneration } from "@/lib/escapeStop";
 import {
   focusFleetRow,
   forgetFleetAutoOpen,
@@ -340,6 +341,51 @@ describe("BackgroundTasksPane workflow file poll", () => {
     setBackgroundTasksOpen(false);
     setFleetChatContext(null, false);
     vi.restoreAllMocks();
+  });
+
+  it("closes the focused task detail without cancelling a different active turn", () => {
+    vi.spyOn(api, "isTauri").mockReturnValue(false);
+    const sid = "detail-escape";
+    setFleetChatContext(sid, false);
+    setBackgroundTasksOpen(true);
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "running" });
+    const view = render(<BackgroundTasksPane locale="en" tr={tr} />);
+    const stop = vi.fn();
+    const capture = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && shouldEscapeStopGeneration({
+        streamingOrBusy: true,
+        overlayOpen: false,
+        permOpen: false,
+        askUserOpen: false,
+        chatFindOpen: false,
+        slashOrMenuOpen: false,
+      }, event.target)) {
+        event.stopPropagation();
+        stop();
+      }
+    };
+    document.addEventListener("keydown", capture, true);
+    try {
+      const toggle = screen.getByText(tr("fleet.view"));
+      for (const target of ["button", "transcript"]) {
+        fireEvent.click(toggle);
+        expect(document.activeElement).toBe(toggle);
+        const detail = screen.getByTestId("fleet-transcript-running");
+        if (target === "transcript") detail.focus();
+        fireEvent.keyDown(target === "transcript" ? detail : toggle, { key: "Escape" });
+        expect(stop).not.toHaveBeenCalled();
+        expect(screen.queryByTestId("fleet-transcript-running")).toBeNull();
+        expect(document.activeElement).toBe(toggle);
+      }
+      fireEvent.keyDown(toggle, { key: "Escape" });
+      expect(stop).toHaveBeenCalledTimes(1);
+      fireEvent.click(toggle);
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      document.removeEventListener("keydown", capture, true);
+      view.unmount();
+    }
   });
 
   it("keeps an open transcript visible when a long-running task finishes", () => {
