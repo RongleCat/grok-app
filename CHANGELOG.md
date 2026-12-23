@@ -17,6 +17,7 @@ See `docs/llm-wiki/release.md`.
 
 - Setup installs a verified build of Grok Build 2 by default.
 - Model menus distinguish matching names from different providers.
+- Settings search puts matching names and shortcuts ahead of mentions in help text.
 - Advanced agent options stay folded until you open or search for them.
 - The task panel leaves more room for chat and keeps your place when you close details.
 
@@ -24,6 +25,7 @@ See `docs/llm-wiki/release.md`.
 
 - 首次设置默认安装经过验证的 Grok Build 2。
 - 模型菜单会标明同名模型各自的提供商。
+- 搜索设置时，名称和别名匹配的选项排在仅说明文字匹配的选项前面。
 - 代理的高级选项默认收起，搜索命中时自动展开。
 - 后台任务面板为对话留出更多空间，收起详情后仍可操作原来的任务。
 

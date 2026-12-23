@@ -104,18 +104,25 @@ export function searchSettingsEntries(
   const q = query.trim().toLowerCase();
   if (!q) return [];
   const en = translateEn ?? translate;
-  const hits: SettingsSearchHit[] = [];
+  // Enter opens the first result, and only twelve are shown. Keep catalog
+  // order within a tier but don't let a passing mention outrank a control.
+  const exact: SettingsSearchHit[] = [];
+  const aliases: SettingsSearchHit[] = [];
+  const labels: SettingsSearchHit[] = [];
+  const keywords: SettingsSearchHit[] = [];
+  const descriptions: SettingsSearchHit[] = [];
+  const includes = (value: string) => value.toLowerCase().includes(q);
+  const isExact = (value: string) => value.toLowerCase() === q;
   for (const entry of SETTINGS_ENTRIES) {
-    const hay: string[] = [
-      entry.id,
-      translate(entry.labelKey),
-      en(entry.labelKey),
-      ...(entry.keywords ?? []),
-    ];
-    for (const k of entry.descKeys ?? []) {
-      hay.push(translate(k), en(k));
-    }
-    if (!hay.some((h) => h.toLowerCase().includes(q))) continue;
+    const names = [translate(entry.labelKey), en(entry.labelKey)];
+    let hits: SettingsSearchHit[];
+    if (names.some(isExact) || isExact(entry.id)) hits = exact;
+    else if (entry.keywords?.some(isExact)) hits = aliases;
+    else if (names.some(includes)) hits = labels;
+    else if (entry.keywords?.some(includes) || includes(entry.id)) hits = keywords;
+    else if (entry.descKeys?.some((k) => includes(translate(k)) || includes(en(k)))) {
+      hits = descriptions;
+    } else continue;
     const nav = getNavDef(entry.section);
     const tabDef = entry.tab
       ? nav?.tabs.find((t) => t.id === entry.tab)
@@ -126,7 +133,7 @@ export function searchSettingsEntries(
       tabLabelKey: tabDef?.labelKey,
     });
   }
-  return hits;
+  return [...exact, ...aliases, ...labels, ...keywords, ...descriptions];
 }
 
 /** Invariant checks used by unit tests. */

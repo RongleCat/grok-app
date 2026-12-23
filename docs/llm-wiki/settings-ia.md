@@ -62,7 +62,7 @@ Agent / 贡献者维护设置 UI 时**必读**。目标：层次清晰、可搜�
 
 常规 → Agent 中的配置文件和 Agents JSON 编辑器分别折叠。摘要仅显示文件名、子代理数量或编辑状态。搜索 `--agent-profile` 或 `--agents` 会展开对应编辑器，搜索高亮消失后仍可继续编辑。键盘聚焦标题后按回车或空格切换。路径编辑在失焦时提交，JSON 须点击「应用」并通过校验，折叠时保留草稿。
 
-1. 用户输入 → `searchSettingsEntries` 匹配 label/desc/keywords（中英）。
+1. 用户输入 → `searchSettingsEntries` 同时匹配当前语言和英文。完整名称或 ID、完整别名、名称片段、关键字或 ID 片段、说明文字依次排序，同一档保留登记顺序。比如输入“子代理”回车跳到开关，输入“子代理定义”回车打开 JSON 编辑器。
 2. 左栏筛 section + 展示命中列表（路径：`扩展 · MCP`）。
 3. 点击命中 → `section + tab` + `scrollIntoView(anchorId)` + 短暂 `is-search-hit`。
 

@@ -138,6 +138,27 @@ describe("settingsCatalog", () => {
     expect(find("后台等待")).toContain("settings-anchor-backgroundWait");
   });
 
+  it("puts the named setting before related help text when pressing Enter", () => {
+    for (const [query, id] of [
+      ["子代理", "general.subagents"],
+      ["  SuBaGeNtS ", "general.subagents"],
+      ["--no-subagents", "general.subagents"],
+      ["子代理定义", "general.agentsJson"],
+      ["子代理工作树快照", "general.subagentWorktreeSnapshot"],
+      ["--background-wait-timeout", "general.backgroundWaitPolicy"],
+    ] as const) {
+      const hits = searchSettingsEntries(query, createT("zh"), createT("en"));
+      expect(hits[0]?.entry.id, query).toBe(id);
+      expect(new Set(hits.map(({ entry }) => entry.id)).size).toBe(hits.length);
+    }
+    const ids = searchSettingsEntries("子代理", createT("zh"), createT("en"))
+      .map(({ entry }) => entry.id);
+    expect(ids).toContain("general.backgroundWaitPolicy");
+    expect(ids).toContain("general.agentsJson");
+    expect(ids.indexOf("general.agentsJson"))
+      .toBeLessThan(ids.indexOf("general.backgroundWaitPolicy"));
+  });
+
   it("finds the matching folded agent editor by CLI flag or Chinese alias", () => {
     for (const [name, queries] of [
       ["agentProfilePath", ["--agent-profile", "代理配置文件", "代理設定檔"]],
