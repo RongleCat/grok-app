@@ -98,6 +98,7 @@ export const ruSettings = {
   "settings.cliPath": "Путь к CLI",
   "settings.cliPathDesc": "Путь к бинарному файлу Grok Build CLI",
   "settings.cliNotFound": "(не найден)",
+  "settings.wsl.manageCli": "Установите или обновите Grok Build в выбранном дистрибутиве WSL.",
   "settings.wsl.title": "Среда WSL",
   "settings.wsl.desc": "Запускать Grok Build CLI внутри Windows Subsystem for Linux, если CLI установлен только в WSL.",
   "settings.wsl.loading": "Проверка WSL…",

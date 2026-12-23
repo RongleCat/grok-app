@@ -97,3 +97,8 @@ export function formatCliUpdateStatus(input: {
   const updateAvailable = Boolean(input.updateAvailable);
   return { current, latest, channel, updateAvailable };
 }
+
+/** Missing wsl.exe also belongs to the WSL backend. Never offer native repair there. */
+export function isWslCliSource(source?: string | null): boolean {
+  return source === "wsl" || !!source?.startsWith("wsl_");
+}

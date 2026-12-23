@@ -16,6 +16,7 @@ import { CliWorktreeDbPanel } from "@/components/CliWorktreeDbPanel";
 import { SdkConnectWizard } from "@/components/SdkConnectWizard";
 import { SessionApiPanel } from "@/components/SessionApiPanel";
 import { CliUpdateRow } from "@/components/CliUpdateRow";
+import { isWslCliSource } from "@/lib/cliUpdateChannel";
 import { CliRepairPanel } from "@/components/CliRepairPanel";
 import { CostRollupPanel } from "@/components/CostRollupPanel";
 import { StreamingMessagesJsonPanel } from "@/components/StreamingMessagesJsonPanel";
@@ -232,7 +233,7 @@ export function RuntimeSection() {
                     </div>
                   ) : null}
                 </div>
-                {!cliInfo.found ? (
+                {!cliInfo.found && !isWslCliSource(cliInfo.source) ? (
                   <CliRepairPanel
                     onCliInfoRefresh={onCliInfoRefresh}
                     showSettingsToast={showSettingsToast}
@@ -274,6 +275,7 @@ export function RuntimeSection() {
                 >
                   <CliUpdateRow
                     searchHit={!!rowHighlight("settings-anchor-cliUpdate")}
+                    cliSource={cliInfo.source}
                     t={t}
                     cliFound={cliInfo.found}
                     autoCheck

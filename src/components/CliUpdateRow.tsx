@@ -13,6 +13,7 @@ import {
   cliChannelLabelKey,
   formatCliUpdateStatus,
   isValidCliVersionPin,
+  isWslCliSource,
   normalizeCliChannel,
   type CliSwitchableChannel,
 } from "@/lib/cliUpdateChannel";
@@ -23,6 +24,15 @@ import {
 } from "@/lib/cliUpdateAppBehind";
 import { IconChevronDown } from "@/components/icons";
 import { GlassModal } from "@/components/GlassModal";
+
+export function CliUpdateRow(props: Parameters<typeof NativeCliUpdateRow>[0] & {
+  cliSource?: string | null;
+}) {
+  if (isWslCliSource(props.cliSource)) {
+    return <div className="settings-row__desc">{props.t("settings.wsl.manageCli")}</div>;
+  }
+  return <NativeCliUpdateRow {...props} />;
+}
 
 type BusyKind =
   | "check"
@@ -41,7 +51,7 @@ type ConfirmAction =
       busyKind: BusyKind;
     };
 
-export function CliUpdateRow({
+function NativeCliUpdateRow({
   t,
   cliFound,
   onAfterInstall,

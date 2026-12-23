@@ -98,6 +98,7 @@ export const koSettings = {
   "settings.cliPath": "CLI 경로",
   "settings.cliPathDesc": "Grok Build CLI 바이너리 경로",
   "settings.cliNotFound": "(찾을 수 없음)",
+  "settings.wsl.manageCli": "선택한 WSL 배포판에서 Grok Build를 설치하거나 업데이트하세요.",
   "settings.wsl.title": "WSL 백엔드",
   "settings.wsl.desc": "바이너리가 Windows PATH가 아니라 WSL에만 설치되어 있을 때 Windows Subsystem for Linux 안에서 Grok Build CLI를 실행합니다.",
   "settings.wsl.loading": "WSL 확인 중…",

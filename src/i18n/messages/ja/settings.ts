@@ -98,6 +98,7 @@ export const jaSettings = {
   "settings.cliPath": "CLI パス",
   "settings.cliPathDesc": "Grok Build CLI バイナリへのパス",
   "settings.cliNotFound": "（見つかりません）",
+  "settings.wsl.manageCli": "選択した WSL ディストリビューションで Grok Build をインストールまたは更新してください。",
   "settings.wsl.title": "WSL バックエンド",
   "settings.wsl.desc": "バイナリが WSL にだけ入っていて Windows PATH にないとき、Windows Subsystem for Linux 内で Grok Build CLI を実行します。",
   "settings.wsl.loading": "WSL を確認中…",

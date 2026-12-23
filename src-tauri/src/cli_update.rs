@@ -411,6 +411,28 @@ enum InstallerFallback {
     Legacy,
 }
 
+/// Both direct installers write ~/.grok/bin. A failed command against a
+/// separate CLI (manual, package manager, another home) must not change it.
+fn installer_targets_default(
+    home: &Path,
+    path: Option<&Path>,
+    manual: Option<&str>,
+    env_home: Option<&Path>,
+    env_channel: bool,
+) -> bool {
+    if !home.is_absolute()
+        || env_channel
+        || manual.is_some_and(|p| !p.trim().is_empty())
+        || env_home.is_some_and(|p| !p.as_os_str().is_empty() && p != home)
+    {
+        return false;
+    }
+    // Compare the launcher, not its canonicalized target: the official Unix
+    // launcher is a symlink to a versioned executable in downloads/.
+    let name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    path.is_none_or(|p| p == home.join("bin").join(name))
+}
+
 fn installer_fallback(
     found: bool,
     banner: Option<&str>,
@@ -443,16 +465,51 @@ fn verify_switch(channel: Option<&str>, banner: Option<&str>) -> Result<(), Stri
     ))
 }
 
+pub(crate) fn ensure_native_cli_backend(
+    settings: &crate::store::AppSettings,
+) -> Result<(), String> {
+    if crate::wsl_backend::wsl_backend_active(settings) {
+        return Err(
+            "WSL backend is active — manage Grok Build inside WSL or switch CLI backend to native"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn matches_manual_path(manual: Option<&str>, found: Option<&str>) -> bool {
+    let Some(manual) = manual.filter(|p| !p.trim().is_empty()) else {
+        return true;
+    };
+    let expected = cli_probe::expand_user_path(manual);
+    found.map(Path::new).is_some_and(|path| {
+        path == expected
+            || (cfg!(windows)
+                && expected.extension().is_none()
+                && path == expected.with_extension("exe"))
+    })
+}
+
 async fn probe_for_update(
     manual_path: Option<String>,
 ) -> Result<cli_probe::CliProbeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || cli_probe::probe_cli(manual_path.as_deref()))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let probe = cli_probe::probe_cli(manual_path.as_deref());
+        // General detection can fall through to another installation. An update
+        // must operate on the configured binary, including its post-update check.
+        if !matches_manual_path(manual_path.as_deref(), probe.path.as_deref()) {
+            return Err("Grok Build CLI not found — install or set the path under Runtime".into());
+        }
+        Ok(probe)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Resolve CLI binary and run `update --check --json`.
 pub async fn check_cli_update(manual_path: Option<String>) -> Result<CliUpdateCheck, String> {
+    #[cfg(windows)]
+    ensure_native_cli_backend(&crate::store::load_settings_async().await)?;
     let probe = probe_for_update(manual_path).await?;
     let path = probe.path.filter(|_| probe.found).ok_or_else(|| {
         "Grok Build CLI not found — install or set the path under Runtime".to_string()
@@ -481,6 +538,8 @@ pub async fn install_cli_update(
     app: tauri::AppHandle,
     opts: CliUpdateInstallOpts,
 ) -> Result<CliInstallResult, String> {
+    let settings = crate::store::load_settings_async().await;
+    ensure_native_cli_backend(&settings)?;
     let app_ver = env!("CARGO_PKG_VERSION");
     if !opts.acknowledge_app_behind {
         let mut behind = app_version_below_cli_upgrade_floor(app_ver);
@@ -501,17 +560,16 @@ pub async fn install_cli_update(
         }
     }
 
-    let manual = crate::store::load_settings().manual_cli_path;
+    let manual = settings.manual_cli_path;
     let args = build_update_args(&opts)?;
     let probe = probe_for_update(manual.clone()).await?;
-    let fallback = installer_fallback(probe.found, probe.version.as_deref(), &opts);
     let args_label = args.join(" ");
 
-    if let Some(path) = probe.path.filter(|_| probe.found) {
+    let failure = if let Some(path) = probe.path.as_deref().filter(|_| probe.found) {
         info!("cli_update_install: running `{path} {args_label}`");
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match run_cli_with_timeout(
-            Path::new(&path),
+            Path::new(path),
             &arg_refs,
             UPDATE_TIMEOUT,
             probe.version.as_deref(),
@@ -530,7 +588,7 @@ pub async fn install_cli_update(
                     .or_else(|| extract_version_hint(&stdout));
                 return Ok(CliInstallResult {
                     ok: true,
-                    path: after.path.or(Some(path)),
+                    path: after.path.or_else(|| Some(path.to_owned())),
                     version,
                     mirror_used: Some("grok-update".into()),
                     message: format!("Updated via `grok {args_label}`"),
@@ -538,15 +596,29 @@ pub async fn install_cli_update(
                     checksum_verified: None,
                 });
             }
-            Err(e) if fallback.is_none() => return Err(format!("grok {args_label} failed: {e}")),
-            Err(e) => warn!("cli_update_install: legacy update failed ({e}), using installer"),
+            Err(e) => format!("grok {args_label} failed: {e}"),
         }
-    }
-
-    let fallback = fallback.ok_or_else(|| {
+    } else {
         "Grok Build CLI not found — install or set the path under Runtime".to_string()
-    })?;
-    info!("cli_update_install: using cli_install trust-chain");
+    };
+
+    let Some(fallback) = installer_fallback(probe.found, probe.version.as_deref(), &opts) else {
+        return Err(failure);
+    };
+    let home = process_util::user_home().join(".grok");
+    if !installer_targets_default(
+        &home,
+        probe.path.as_deref().map(Path::new),
+        manual.as_deref(),
+        std::env::var_os("GROK_HOME").as_deref().map(Path::new),
+        std::env::var_os(CHANNEL_ENV).is_some(),
+    ) || !tokio::task::spawn_blocking(move || channel_unspecified(&home))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(failure);
+    }
+    info!("cli_update_install: using cli_install trust-chain ({fallback:?})");
     let result = match fallback {
         InstallerFallback::Fresh => cli_install::install_cli_latest(app).await?,
         InstallerFallback::Legacy => cli_install::install_legacy_cli(app).await?,
@@ -582,7 +654,7 @@ fn extract_version_hint(stdout: &str) -> Option<String> {
 fn config_selects_channel(text: &str) -> bool {
     use crate::agent_home_config::{assignment_key, parse_table_header};
     let mut section = None;
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         if let Some((_, name)) = parse_table_header(line) {
             section = Some(name.trim_matches(['"', '\'']));
         } else if let Some(key) = assignment_key(line) {

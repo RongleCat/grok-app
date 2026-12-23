@@ -36,6 +36,7 @@ import {
   resolveCliTrustBanner,
   type ChecksumTrustGrade,
 } from "@/lib/cliTrustSupplyChain";
+import { isWslCliSource } from "@/lib/cliUpdateChannel";
 
 type Tr = ReturnType<typeof createT>;
 
@@ -71,6 +72,7 @@ export function SetupWizard({
     resolveInitialWizardStep(initialCli.found),
   );
   const [cli, setCli] = useState<SetupCliInfo>(initialCli);
+  const wsl = isWslCliSource(cli.source);
   const [probing, setProbing] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<api.CliInstallProgress | null>(null);
@@ -589,7 +591,7 @@ export function SetupWizard({
               )}
 
               {!cli.found && !installing && (
-                <p className="setup-hint">{tr("setup.manualHint")}</p>
+                <p className="setup-hint">{tr(wsl ? "settings.wsl.manageCli" : "setup.manualHint")}</p>
               )}
 
               <div className="setup-actions">
@@ -601,7 +603,7 @@ export function SetupWizard({
                   >
                     {tr("setup.continue")}
                   </button>
-                ) : (
+                ) : wsl ? null : (
                   <button
                     type="button"
                     className="btn btn--primary setup-btn-primary"
@@ -628,14 +630,14 @@ export function SetupWizard({
                     {probing ? <Spinner className="size-3.5" /> : null}
                     {tr("setup.recheck")}
                   </button>
-                  <button
+                  {!wsl && <button
                     type="button"
                     className="btn btn--ghost"
                     disabled={installing}
                     onClick={() => void pickBinary()}
                   >
                     {tr("setup.pickBinary")}
-                  </button>
+                  </button>}
                 </div>
                 <div className="setup-actions__row">
                   <button

@@ -98,6 +98,7 @@ export const taSettings = {
   "settings.cliPath": "CLI பாதை",
   "settings.cliPathDesc": "Grok Build CLI பைனரிக்கான பாதை",
   "settings.cliNotFound": "(காணப்படவில்லை)",
+  "settings.wsl.manageCli": "தேர்ந்தெடுத்த WSL விநியோகத்தில் Grok Build ஐ நிறுவவும் அல்லது புதுப்பிக்கவும்.",
   "settings.wsl.title": "WSL பின்தளம்",
   "settings.wsl.desc": "பைனரி WSL இல் மட்டுமே நிறுவப்பட்டிருக்கும் போது (Windows PATH இல் இல்லை) Linux க்கான Windows துணை அமைப்பினுள் Grok Build CLI ஐ இயக்கவும்.",
   "settings.wsl.loading": "WSL ஐச் சரிபார்க்கிறது…",

@@ -368,8 +368,10 @@ pub async fn wsl_status() -> Result<crate::wsl_backend::WslStatus, String> {
 pub async fn cli_repair_agent_sidecar(
     grok_path: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let settings = store::load_settings_async().await;
+    crate::cli_update::ensure_native_cli_backend(&settings)?;
     let path = grok_path
-        .or_else(|| store::load_settings().manual_cli_path)
+        .or(settings.manual_cli_path)
         .filter(|s| !s.trim().is_empty());
     let path_for_probe = path.clone();
     let repaired =
@@ -420,6 +422,7 @@ pub async fn acp_server_probe(
 pub async fn cli_install_latest(
     app: tauri::AppHandle,
 ) -> Result<crate::cli_install::CliInstallResult, String> {
+    crate::cli_update::ensure_native_cli_backend(&store::load_settings_async().await)?;
     let result = crate::cli_install::install_cli_latest(app).await?;
     // Remember last install verification for Doctor.
     let mut s = store::load_settings_async().await;
@@ -431,7 +434,8 @@ pub async fn cli_install_latest(
 /// Platform install command + docs URL for manual fallback.
 #[tauri::command]
 pub async fn cli_install_commands() -> Result<serde_json::Value, String> {
-    Ok(crate::cli_install::install_commands())
+    let wsl = crate::wsl_backend::wsl_backend_active(&store::load_settings_async().await);
+    Ok(crate::cli_install::install_commands(cfg!(windows) && !wsl))
 }
 
 /// Native file picker for a Grok Build binary (manual path).

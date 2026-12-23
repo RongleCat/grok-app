@@ -765,18 +765,15 @@ async fn install(
 }
 
 /// Install command strings for copy-paste fallback (platform-specific).
-pub fn install_commands() -> serde_json::Value {
-    #[cfg(target_os = "windows")]
-    {
+pub fn install_commands(native_windows: bool) -> serde_json::Value {
+    if native_windows {
         serde_json::json!({
             "primary": "irm https://x.ai/cli/unified/install.ps1 | iex",
             "shell": "powershell",
             "docsUrl": "https://docs.grok.com/build/overview",
             "mirrors": MIRROR_BASES,
         })
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
+    } else {
         serde_json::json!({
             "primary": "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
             "shell": "bash",
@@ -789,6 +786,16 @@ pub fn install_commands() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_commands_match_the_selected_cli_environment() {
+        assert_eq!(install_commands(true)["shell"], "powershell");
+        assert_eq!(install_commands(false)["shell"], "bash");
+        assert!(install_commands(false)["primary"]
+            .as_str()
+            .unwrap()
+            .ends_with("install.sh | bash"));
+    }
 
     #[test]
     fn allowlist_accepts_official_mirrors_only() {

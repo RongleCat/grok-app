@@ -120,6 +120,7 @@ export const zhSettings = {
   "settings.cliChecksumUnverified": "上次安装未校验",
   "settings.cliPath": "CLI 路径",
   "settings.cliPathDesc": "Grok Build CLI 可执行文件路径",
+  "settings.wsl.manageCli": "请在所选的 WSL 发行版中安装或更新 Grok Build。",
   "settings.wsl.title": "WSL 后端",
   "settings.wsl.desc": "当 Grok Build 只安装在 WSL（未出现在 Windows PATH）时，通过子系统启动 CLI。",
   "settings.wsl.loading": "正在检查 WSL…",

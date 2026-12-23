@@ -27,6 +27,12 @@ External apps on this machine that need to **list chats and continue one by id**
 
 New chats in a project inherit that project's multi-root workspace so extra-root write is not bound only to the session that opened the modal (#1233).
 
+## Reopening and navigating a live conversation
+
+Wait for window role, settings and the session index before making the one-time restore decision. A selection or draft that the user started during boot wins. Avoid saving the temporary empty composer before hydration.
+
+An automatic turn must respect a reader who jumped away from the tail. A repeated find action can reselect even a single hit. A manual send or the return-to-latest action restores following.
+
 ## Markdown chat export
 
 Copying chat messages as Markdown and exporting a session as Markdown preserve blank lines inside message bodies and thinking blocks, including fenced code.

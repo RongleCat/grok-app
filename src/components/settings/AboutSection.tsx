@@ -43,6 +43,7 @@ export function AboutSection() {
           id="settings-anchor-aboutCli"
         >
           <CliUpdateRow
+            cliSource={cliInfo.source}
             t={t}
             cliFound={cliInfo.found}
             searchHit={!!rowHighlight("settings-anchor-aboutCli")}

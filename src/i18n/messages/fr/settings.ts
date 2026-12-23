@@ -98,6 +98,7 @@ export const frSettings = {
   "settings.cliPath": "Chemin CLI",
   "settings.cliPathDesc": "Chemin du binaire Grok Build CLI",
   "settings.cliNotFound": "(introuvable)",
+  "settings.wsl.manageCli": "Installez ou mettez à jour Grok Build dans la distribution WSL sélectionnée.",
   "settings.wsl.title": "Backend WSL",
   "settings.wsl.desc": "Exécuter Grok Build CLI dans Windows Subsystem for Linux lorsque le binaire n’est installé que dans WSL (pas dans le PATH Windows).",
   "settings.wsl.loading": "Vérification de WSL…",

@@ -121,6 +121,7 @@ export const trSettings = {
   "settings.cliPath": "CLI yolu",
   "settings.cliPathDesc": "Grok Build CLI programının yolu",
   "settings.cliNotFound": "(bulunamadı)",
+  "settings.wsl.manageCli": "Grok Build’i seçtiğiniz WSL dağıtımında kurun veya güncelleyin.",
   "settings.wsl.title": "WSL altyapısı",
   "settings.wsl.desc": "Program yalnızca WSL'de kuruluysa (Windows PATH'te değilse) Grok Build CLI'yi Linux için Windows Alt Sistemi içinde çalıştırın.",
   "settings.wsl.loading": "WSL kontrol ediliyor…",

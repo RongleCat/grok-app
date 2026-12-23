@@ -23,6 +23,15 @@ afterEach(() => {
 });
 
 describe("CliUpdateRow", () => {
+  it.each(["wsl", "wsl_exe_missing"])("keeps native update controls out of %s", (source) => {
+    const { rerender } = render(<CliUpdateRow t={t} cliSource={source} cliFound autoCheck />);
+    expect(screen.getByText(t("settings.wsl.manageCli"))).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(api.cliUpdateCheck).not.toHaveBeenCalled();
+    rerender(<CliUpdateRow t={t} cliSource="PATH" cliFound autoCheck />);
+    expect(api.cliUpdateCheck).toHaveBeenCalledOnce();
+  });
+
   it("shows the exact 2.x command, confirms the switch, refreshes and offers a restart", async () => {
     vi.mocked(api.cliUpdateCheck).mockResolvedValueOnce(legacy);
     const recycle = vi.spyOn(api, "agentsRecycleAll").mockResolvedValue(undefined);

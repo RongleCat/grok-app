@@ -99,6 +99,14 @@ impl Distribution {
     ) -> Result<PathBuf, String> {
         let downloads = grok_home.join("downloads");
         let bin = grok_home.join("bin");
+        // Windows resolves an existing grok.exe before our forwarding .cmd.
+        // Installing beside it would report success until the next probe.
+        if cfg!(windows) && self == Self::Unified && bin.join("grok.exe").exists() {
+            return Err(
+                "Existing grok.exe takes precedence. Switch channels using the installed CLI."
+                    .into(),
+            );
+        }
         fs::create_dir_all(&bin).map_err(|e| format!("create CLI bin: {e}"))?;
         let artifact = downloads.join(name);
         // The staging file is in this directory. A failed replace leaves
@@ -282,6 +290,25 @@ mod tests {
                 version
             );
         }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unified_does_not_claim_to_activate_over_an_existing_exe() {
+        let home = std::env::temp_dir().join(format!("Grok CLI {}", uuid::Uuid::new_v4()));
+        let bin = home.join("bin");
+        let downloads = home.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("grok.exe"), "prior").unwrap();
+        let temp = StagedBinary::new(&downloads);
+        fs::write(&temp.0, "new").unwrap();
+        assert!(Unified
+            .link(&home, &temp.0, "agent-host-2.0.25.exe", "2.0.25")
+            .is_err());
+        assert_eq!(fs::read_to_string(bin.join("grok.exe")).unwrap(), "prior");
+        assert!(!bin.join("agent-host.exe").exists());
         fs::remove_dir_all(home).unwrap();
     }
 

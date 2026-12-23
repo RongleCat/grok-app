@@ -98,6 +98,7 @@ export const filSettings = {
   "settings.cliPath": "Path ng CLI",
   "settings.cliPathDesc": "Path sa Grok Build CLI binary",
   "settings.cliNotFound": "(hindi nahanap)",
+  "settings.wsl.manageCli": "I-install o i-update ang Grok Build sa napiling distribusyon ng WSL.",
   "settings.wsl.title": "Backend ng WSL",
   "settings.wsl.desc": "Patakbuhin ang Grok Build CLI sa loob ng Windows Subsystem for Linux kapag naka-install lang ang binary sa WSL (hindi sa Windows PATH).",
   "settings.wsl.loading": "Sini-check ang WSL…",

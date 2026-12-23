@@ -98,6 +98,7 @@ export const itSettings = {
   "settings.cliPath": "Percorso CLI",
   "settings.cliPathDesc": "Percorso del binario Grok Build CLI",
   "settings.cliNotFound": "(non trovato)",
+  "settings.wsl.manageCli": "Installa o aggiorna Grok Build nella distribuzione WSL selezionata.",
   "settings.wsl.title": "Backend WSL",
   "settings.wsl.desc": "Esegui Grok Build CLI dentro Windows Subsystem for Linux quando il binario è installato solo in WSL (non nel PATH Windows).",
   "settings.wsl.loading": "Controllo WSL…",

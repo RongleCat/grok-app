@@ -131,7 +131,7 @@ fn doctor_check(
 #[tauri::command]
 pub async fn doctor_report() -> Result<serde_json::Value, String> {
     let settings = store::load_settings_async().await;
-    let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
+    let probe = probe_cli(settings.manual_cli_path.clone()).await?;
     let projects = store::load_projects();
     let sessions = store::load_sessions_index();
     let secrets = store::load_secrets();
@@ -590,15 +590,21 @@ pub async fn doctor_report() -> Result<serde_json::Value, String> {
 
     // Grok Build CLI `doctor --json` (terminal/clipboard/color findings).
     // Runs on a blocking pool so slow/hung CLI cannot stall the async runtime.
-    let cli_doctor = tauri::async_runtime::spawn_blocking(run_cli_doctor_json)
-        .await
-        .unwrap_or_else(|e| {
-            serde_json::json!({
-                "available": false,
-                "error": format!("cli doctor worker panicked: {e}"),
-                "report": serde_json::Value::Null,
+    // The supplemental doctor command still uses native CLI arguments.
+    // Only report checks for the selected installation.
+    let cli_doctor = if crate::wsl_backend::wsl_backend_active(&settings) {
+        serde_json::json!({"available": false, "reason": "wsl", "report": null})
+    } else {
+        tauri::async_runtime::spawn_blocking(run_cli_doctor_json)
+            .await
+            .unwrap_or_else(|e| {
+                serde_json::json!({
+                    "available": false,
+                    "error": format!("cli doctor worker panicked: {e}"),
+                    "report": serde_json::Value::Null,
+                })
             })
-        });
+    };
 
     let mut ok = 0u32;
     let mut warn = 0u32;

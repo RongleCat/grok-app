@@ -361,6 +361,84 @@ fn unused_home() -> PathBuf {
     std::env::temp_dir().join(format!("grok-update-{}", uuid::Uuid::new_v4()))
 }
 
+#[test]
+fn manual_cli_update_never_follows_probe_to_another_installation() {
+    let custom = unused_home().join("custom path").join("grok");
+    let selected = custom.to_str();
+    assert!(matches_manual_path(selected, selected));
+    assert!(!matches_manual_path(selected, None));
+    assert!(!matches_manual_path(selected, Some("another/grok")));
+    assert!(matches_manual_path(None, Some("another/grok")));
+    assert_eq!(
+        matches_manual_path(selected, custom.with_extension("exe").to_str()),
+        cfg!(windows)
+    );
+}
+
+#[test]
+fn default_installer_never_replaces_an_unrelated_cli() {
+    let home = unused_home();
+    let name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    let launcher = home.join("bin").join(name);
+    let other = home.join("external").join(name);
+    let default = Some(launcher.as_path());
+    // Fresh installs and automatic recovery of the standard 1.x launcher.
+    assert!(installer_targets_default(&home, None, None, None, false));
+    assert!(installer_targets_default(
+        &home,
+        default,
+        None,
+        Some(&home),
+        false
+    ));
+    assert!(!installer_targets_default(
+        &home,
+        Some(&other),
+        None,
+        None,
+        false
+    ));
+    for path in [default, None] {
+        assert!(!installer_targets_default(
+            &home,
+            path,
+            other.to_str(),
+            None,
+            false
+        ));
+        assert!(!installer_targets_default(
+            &home,
+            path,
+            None,
+            Some(&other),
+            false
+        ));
+        assert!(!installer_targets_default(&home, path, None, None, true));
+    }
+}
+
+#[test]
+fn configured_channels_disable_the_default_feed_including_windows_utf8_bom() {
+    let home = unused_home();
+    std::fs::create_dir(&home).unwrap();
+    for name in ["config.toml", "managed_config.toml", "requirements.toml"] {
+        let path = home.join(name);
+        std::fs::write(&path, "\u{feff}[cli]\r\nchannel = 'alpha'\r\n").unwrap();
+        assert!(!channel_unspecified(&home));
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(channel_unspecified(&home));
+    std::fs::remove_dir(home).unwrap();
+}
+
+#[test]
+fn native_updater_refuses_the_active_windows_wsl_backend() {
+    let mut settings = crate::store::AppSettings::default();
+    assert!(ensure_native_cli_backend(&settings).is_ok());
+    settings.cli_backend = "wsl".into();
+    assert_eq!(ensure_native_cli_backend(&settings).is_err(), cfg!(windows));
+}
+
 #[tokio::test]
 async fn direct_2_x_install_retries_exactly_once_and_returns_the_second_result() {
     let home = unused_home();

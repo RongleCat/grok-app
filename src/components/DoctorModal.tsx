@@ -1980,6 +1980,7 @@ export function DoctorModal({
                 <p className="doctor-advanced__hint">{t("doctor.cliUpdateHint")}</p>
               </div>
               <CliUpdateRow
+                cliSource={cliResolved?.source}
                 t={t}
                 cliFound={
                   report?.checks?.find((c) => c.id === "cli")?.level !== "fail"

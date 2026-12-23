@@ -98,6 +98,7 @@ export const ukSettings = {
   "settings.cliPath": "Шлях CLI",
   "settings.cliPathDesc": "Шлях до двійкового файлу Grok Build CLI",
   "settings.cliNotFound": "(не знайдено)",
+  "settings.wsl.manageCli": "Установіть або оновіть Grok Build у вибраному дистрибутиві WSL.",
   "settings.wsl.title": "Бекенд WSL",
   "settings.wsl.desc": "Запустіть Grok Build CLI всередині підсистеми Windows для Linux, коли двійковий файл встановлено лише в WSL (не на Windows PATH).",
   "settings.wsl.loading": "Перевірка WSL…",
