@@ -106,6 +106,38 @@ describe("MessageNodeRail", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
+  it("keeps the focused preview when the virtual list moves under a stationary mouse", async () => {
+    const user = userEvent.setup();
+    const props = railProps();
+    render(<MessageNodeRail {...props} activeId="s998" />);
+    await user.click(tick(998)!);
+    const cursor = { clientX: 18, clientY: 410 };
+    fireEvent.mouseMove(tick(998)!, cursor);
+    await user.keyboard("{Home}");
+    expect(document.activeElement).toBe(tick(0));
+    const underMouse = tick(29)!;
+    fireEvent.mouseEnter(underMouse, cursor);
+    fireEvent.mouseMove(underMouse, cursor);
+    expect(screen.getByRole("tooltip").textContent).toContain("1 / 1001");
+    await user.keyboard("{ArrowDown}");
+    fireEvent.mouseLeave(tick(1)!, cursor);
+    fireEvent.mouseEnter(underMouse, cursor);
+    expect(document.activeElement).toBe(tick(1));
+    expect(screen.getByRole("tooltip").textContent).toContain("2 / 1001");
+
+    // A real move inside the same button need not fire another mouseenter.
+    fireEvent.mouseMove(underMouse, { ...cursor, clientY: 411 });
+    expect(screen.getByRole("tooltip").textContent).toContain("30 / 1001");
+    expect(document.activeElement).toBe(tick(1));
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByRole("tooltip").textContent).toContain("1 / 1001");
+    fireEvent.pointerLeave(screen.getByRole("list").parentElement!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.mouseEnter(tick(3)!);
+    expect(screen.getByRole("tooltip").textContent).toContain("4 / 1001");
+    expect(props.onSelect).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps short lists intact with hover previews on both sides and previous/next controls", () => {
     const props = railProps(3);
     render(<MessageNodeRail {...props} activeId="s1" />);
@@ -125,6 +157,29 @@ describe("MessageNodeRail", () => {
     expect(props.onNext).toHaveBeenCalledOnce();
     fireEvent.pointerLeave(cluster);
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("hands previews between Tab focus, boundary navigation and mouse hover", async () => {
+    const user = userEvent.setup();
+    render(<><MessageNodeRail {...railProps(4)} /><button>After</button></>);
+    const cursor = { clientX: 22, clientY: 40 };
+    fireEvent.mouseMove(tick(2)!, cursor);
+    await user.tab();
+    fireEvent.mouseEnter(tick(2)!, cursor);
+    expect(document.activeElement).toBe(tick(0));
+    expect(screen.getByRole("tooltip").textContent).toContain("1 / 4");
+    fireEvent.mouseMove(tick(2)!, { ...cursor, clientX: 23 });
+    expect(screen.getByRole("tooltip").textContent).toContain("3 / 4");
+    await user.keyboard("{Home}");
+    expect(screen.getByRole("tooltip").textContent).toContain("1 / 4");
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByText("After"));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.mouseEnter(tick(1)!);
+    expect(screen.getByRole("tooltip").textContent).toContain("2 / 4");
+    await user.click(tick(2)!);
+    await user.hover(tick(3)!);
+    expect(screen.getByRole("tooltip").textContent).toContain("4 / 4");
   });
 
   it("resets scroll and stale hover state for a different session of the same length", () => {

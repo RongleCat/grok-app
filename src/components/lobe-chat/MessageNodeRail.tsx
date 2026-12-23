@@ -22,6 +22,7 @@ import type { SessionMessageNode } from "@/lib/sessionMessageNodes";
 import {
   estimateMessageIndexAtY,
   nearestNodeIdFromPaintList,
+  paintIndexAtY,
   pickActiveNodeIdFromRects,
 } from "@/lib/sessionMessageNodes";
 import type { ChatMessage } from "@/lib/session";
@@ -68,6 +69,7 @@ export function MessageNodeRail({
    * journal — or free-scroll highlight drifts past hidden tool rows.
    */
   messages,
+  getRowOffsets,
   /** When performance.now() < this ref value, ignore scroll-driven highlight. */
   navLockUntilRef,
   /**
@@ -85,6 +87,7 @@ export function MessageNodeRail({
   labels: MessageNodeRailLabels;
   scrollParentRef?: RefObject<HTMLElement | null>;
   messages?: readonly ChatMessage[];
+  getRowOffsets?: () => readonly number[];
   navLockUntilRef?: RefObject<number>;
   onScrollActiveChange?: (id: string) => void;
 }) {
@@ -101,6 +104,9 @@ export function MessageNodeRail({
     readMsgRailSideFromDocument(),
   );
   const clusterRef = useRef<HTMLDivElement | null>(null);
+  // Virtual scrolling can dispatch enter/leave and even a same-position move
+  // under a parked mouse. Only real motion should take over a keyboard preview.
+  const previewInput = useRef({ keyboard: false, x: NaN, y: NaN });
   const rafRef = useRef<number | null>(null);
   const onScrollActiveChangeRef = useRef(onScrollActiveChange);
   onScrollActiveChangeRef.current = onScrollActiveChange;
@@ -171,9 +177,11 @@ export function MessageNodeRail({
 
       if (!bestId && messages && messages.length > 0) {
         const y = viewport.scrollTop + viewport.clientHeight * 0.28;
-        const msgIdx = estimateMessageIndexAtY(messages, y);
+        const msgIdx = getRowOffsets
+          ? paintIndexAtY(getRowOffsets(), y, messages.length)
+          : estimateMessageIndexAtY(messages, y);
         // Id walk on the paint list — not journal messageIndex (filtered lists).
-        bestId = nearestNodeIdFromPaintList(messages, nodes, msgIdx);
+        bestId = nearestNodeIdFromPaintList(messages, nodes, msgIdx, nodeIdSet);
       }
 
       const syncDuration = performance.now() - t0;
@@ -204,7 +212,7 @@ export function MessageNodeRail({
         rafRef.current = null;
       }
     };
-  }, [scrollParentRef, nodes, nodeIdSet, messages, navLockUntilRef]);
+  }, [scrollParentRef, nodes, nodeIdSet, messages, navLockUntilRef, getRowOffsets]);
 
   // When parent sets a programmatic activeId, mirror it into scroll state so
   // highlight does not snap back on the next free-scroll frame incorrectly.
@@ -225,6 +233,7 @@ export function MessageNodeRail({
   useEffect(() => {
     setHot(false);
     setTip(null);
+    previewInput.current = { keyboard: false, x: NaN, y: NaN };
   }, [sessionSig, visible]);
 
   useEffect(() => {
@@ -284,6 +293,7 @@ export function MessageNodeRail({
         : labels.assistantRole;
 
   const onClusterLeave = () => {
+    previewInput.current = { keyboard: false, x: NaN, y: NaN };
     setHot(false);
     setTip(null);
     const active = document.activeElement;
@@ -309,6 +319,20 @@ export function MessageNodeRail({
         className="lobe-msg-rail__cluster"
         onPointerEnter={() => setHot(true)}
         onPointerLeave={onClusterLeave}
+        onMouseMove={(e) => {
+          const input = previewInput.current;
+          if (input.x === e.clientX && input.y === e.clientY) return;
+          input.x = e.clientX;
+          input.y = e.clientY;
+          if (!input.keyboard) return;
+          input.keyboard = false;
+          const button = e.target;
+          if (button instanceof HTMLButtonElement && button.dataset.nodeIndex) {
+            const node = nodes[Number(button.dataset.nodeIndex)];
+            if (node) return showTipFor(node, button);
+          }
+          setTip(null);
+        }}
       >
       <button
         type="button"
@@ -358,7 +382,14 @@ export function MessageNodeRail({
                 data-node-id={n.id}
                 data-node-index={index}
                 tabIndex={index === rail.tabStop ? 0 : -1}
-                onKeyDown={(e) => rail.moveFocus(e, index)}
+                onKeyDown={(e) => {
+                  rail.moveFocus(e, index);
+                  if (e.defaultPrevented) {
+                    previewInput.current.keyboard = true;
+                    // At either boundary the focused button may not change.
+                    if (!isHover) showTipFor(n, e.currentTarget);
+                  }
+                }}
                 className={cn(
                   "lobe-msg-rail__tick",
                   isActive && "is-active",
@@ -368,13 +399,26 @@ export function MessageNodeRail({
                 )}
                 aria-label={`${roleLabel}: ${n.preview}`}
                 aria-current={isActive ? "true" : undefined}
-                onMouseEnter={(e) => showTipFor(n, e.currentTarget)}
-                onMouseLeave={() => clearTip(n.id)}
+                onMouseEnter={(e) => {
+                  if (!previewInput.current.keyboard) showTipFor(n, e.currentTarget);
+                }}
+                onMouseLeave={() => {
+                  if (!previewInput.current.keyboard) clearTip(n.id);
+                }}
+                onMouseDown={(e) => {
+                  previewInput.current = { keyboard: false, x: e.clientX, y: e.clientY };
+                }}
                 onFocus={(e) => {
+                  if (e.currentTarget.matches(":focus-visible")) {
+                    previewInput.current.keyboard = true;
+                  }
                   rail.setFocused(index);
                   showTipFor(n, e.currentTarget);
                 }}
-                onBlur={() => {
+                onBlur={(e) => {
+                  if (!rail.listRef.current?.contains(e.relatedTarget)) {
+                    previewInput.current.keyboard = false;
+                  }
                   rail.setFocused(null);
                   clearTip(n.id);
                 }}

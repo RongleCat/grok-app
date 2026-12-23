@@ -984,6 +984,7 @@ export function useChatMessageVirtualizer(
     richStart: win.richStart,
     richEnd: win.richEnd,
     rowHeight: getHeight,
+    getRowOffsets: getOffsets,
     measureRef,
     onViewportScroll: recomputeNow,
   };

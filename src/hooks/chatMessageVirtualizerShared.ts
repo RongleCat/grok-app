@@ -29,6 +29,8 @@ export type UseChatMessageVirtualizerResult = {
   richEnd: number;
   /** Measured height, else content estimate. */
   rowHeight: (index: number) => number;
+  /** Shared cumulative offsets of windowed rows. The last entry starts the live tail. */
+  getRowOffsets?: () => readonly number[];
   /** Attach to each row wrapper for measurement. */
   measureRef: (index: number) => (el: HTMLElement | null) => void;
   /** Recompute after scroll (also driven by native scroll listener). */

@@ -105,6 +105,11 @@ intervening pages. The message rail renders only a window of ticks,
 with one Tab stop and the original list positions for assistive technology.
 Arrow and page keys, Home and End move focus within the rail. Enter selects
 the message. Rail scrolling must leave the transcript scroll position alone.
+Navigation, deep links, find hits and free-scroll highlighting share the
+virtualizer's cumulative offsets in filtered transcript order. A separate
+text-only estimate drops tool and media heights and can land outside the
+bounded mount window. The last offset starts the separately rendered live
+tail. Cancel pending jumps when changing sessions.
 
 **Check the rewind result.** Build 2.0.25 can return an RPC result with
 `success=false`, `mode=conversation_only` and no error. The original agent

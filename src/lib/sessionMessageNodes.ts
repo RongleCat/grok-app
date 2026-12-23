@@ -3,7 +3,7 @@
  * Pure view-model derived from the linear journal — no disk schema change.
  */
 
-import { estimateChatRowHeight } from "./chatVirtualList";
+import { estimateChatRowHeight, findStartIndex } from "./chatVirtualList";
 import { isEndOfTurnMarker } from "./endOfTurn";
 import {
   isInjectedPromptMarker,
@@ -255,9 +255,9 @@ export function nearestNodeIdFromPaintList(
   paintMessages: readonly { id: string }[],
   nodes: readonly SessionMessageNode[],
   paintIndex: number,
+  nodeIds: ReadonlySet<string> = new Set(nodes.map((n) => n.id)),
 ): string | null {
   if (paintMessages.length === 0 || nodes.length === 0) return null;
-  const nodeIds = new Set(nodes.map((n) => n.id));
   const idx = Math.max(0, Math.min(paintIndex, paintMessages.length - 1));
   for (let i = idx; i >= 0; i--) {
     const id = paintMessages[i]?.id;
@@ -268,6 +268,14 @@ export function nearestNodeIdFromPaintList(
     if (id && nodeIds.has(id)) return id;
   }
   return nodes[0]?.id ?? null;
+}
+
+/** Window offsets exclude the streaming tail. Its first pixel follows
+ * the last historical row, even if some preceding tool rows have height 0. */
+export function paintIndexAtY(offsets: readonly number[], y: number, count: number): number {
+  const history = offsets.length - 1;
+  if (history >= 0 && history < count && y >= offsets[history]!) return history;
+  return findStartIndex(offsets, y);
 }
 
 export function nodeById(

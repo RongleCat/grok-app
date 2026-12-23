@@ -351,7 +351,7 @@ export function resolveChatOverscanPx(input: {
  * First index whose bottom edge is past `y` (row intersects or sits below y).
  * `offsets` length = count + 1. O(log n).
  */
-export function findStartIndex(offsets: number[], y: number): number {
+export function findStartIndex(offsets: readonly number[], y: number): number {
   const count = offsets.length - 1;
   if (count <= 0) return 0;
   if (y <= 0) return 0;

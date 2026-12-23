@@ -35,7 +35,6 @@ import {
 import {
   adjacentNode,
   buildSessionMessageNodes,
-  estimateStartScrollTop,
   nodeById,
   type SessionMessageNode,
 } from "@/lib/sessionMessageNodes";
@@ -117,6 +116,7 @@ import {
   TRANSCRIPT_OPEN_REVEAL_FALLBACK_POLL_MS,
   TRANSCRIPT_OPEN_REVEAL_TIMEOUT_MS,
 } from "@/lib/transcriptOpenReveal";
+import { useTranscriptJump } from "@/hooks/useTranscriptJump";
 import { useChatMessageVirtualizer } from "@/hooks/useChatMessageVirtualizer";
 import {
   estimateChatRowHeight,
@@ -2107,10 +2107,6 @@ export function ConversationThread({
   const [locateTargetId, setLocateTargetId] = useState<string | null>(null);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
   const focusClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const locateClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
-  const locateRafRef = useRef<number | null>(null);
   /** While set, scroll-sync must not overwrite the rail cursor (nav in flight). */
   const navLockUntilRef = useRef(0);
   /**
@@ -2123,6 +2119,7 @@ export function ConversationThread({
   useEffect(() => {
     setLocateTargetId(null);
     setActiveNodeId(null);
+    setFocusMessageId(null);
     railCursorRef.current = null;
   }, [sessionKey]);
 
@@ -2131,110 +2128,6 @@ export function ConversationThread({
     if (performance.now() < navLockUntilRef.current) return;
     railCursorRef.current = id;
   }, []);
-
-  const applyScrollToNodeDom = useCallback(
-    (node: SessionMessageNode, attempt = 0) => {
-      const viewport = scrollRef.current;
-      if (!viewport) return;
-
-      const root = viewport.querySelector(
-        `[data-message-id="${CSS.escape(node.id)}"]`,
-      ) as HTMLElement | null;
-
-      if (!root) {
-        // Virtual window may still be mounting the forced row.
-        if (attempt < 8) {
-          locateRafRef.current = window.requestAnimationFrame(() => {
-            locateRafRef.current = null;
-            applyScrollToNodeDom(node, attempt + 1);
-          });
-        }
-        return;
-      }
-
-      // Align to the upper band so tall previous messages leave the focus line.
-      // Instant first — smooth often no-ops when the row is already partially on screen.
-      root.scrollIntoView({ block: "start", behavior: "instant" });
-      // Nudge: keep a small top inset so the bubble isn't under chrome.
-      const vr = viewport.getBoundingClientRect();
-      const rr = root.getBoundingClientRect();
-      const desiredTop = vr.top + Math.min(48, viewport.clientHeight * 0.1);
-      const delta = rr.top - desiredTop;
-      if (Math.abs(delta) > 2) {
-        viewport.scrollTop += delta;
-      }
-
-      if (locateClearTimerRef.current) clearTimeout(locateClearTimerRef.current);
-      // Keep force-mount until layout + scroll settle (virtual list).
-      locateClearTimerRef.current = setTimeout(() => {
-        setLocateTargetId((cur) => (cur === node.id ? null : cur));
-        locateClearTimerRef.current = null;
-        // Release nav lock shortly after so free scroll can update the rail.
-        navLockUntilRef.current = performance.now() + 120;
-      }, 700);
-    },
-    [scrollRef],
-  );
-
-  const scrollToMessageNode = useCallback(
-    (node: SessionMessageNode) => {
-      const viewport = scrollRef.current;
-      if (!viewport) return;
-
-      // Leave stick-to-bottom so programmatic jumps are not yanked back.
-      isPinnedRef.current = false;
-
-      railCursorRef.current = node.id;
-      navLockUntilRef.current = performance.now() + 1200;
-      setLocateTargetId(node.id);
-      setActiveNodeId(node.id);
-      setFocusMessageId(node.id);
-      if (focusClearTimerRef.current) clearTimeout(focusClearTimerRef.current);
-      focusClearTimerRef.current = setTimeout(() => {
-        setFocusMessageId((cur) => (cur === node.id ? null : cur));
-        focusClearTimerRef.current = null;
-      }, 1600);
-
-      // Coarse jump via the paint list so estimates match the virtualizer.
-      // node.messageIndex is journal-space; tool rows may be filtered out.
-      const paintIndex = transcriptMessages.findIndex((m) => m.id === node.id);
-      const approx =
-        paintIndex >= 0
-          ? estimateStartScrollTop(
-              transcriptMessages,
-              paintIndex,
-              viewport.clientHeight,
-            )
-          : estimateStartScrollTop(
-              messages,
-              node.messageIndex,
-              viewport.clientHeight,
-            );
-      const prevBehavior = viewport.style.scrollBehavior;
-      viewport.style.scrollBehavior = "auto";
-      viewport.scrollTop = approx;
-      if (prevBehavior) viewport.style.scrollBehavior = prevBehavior;
-      else viewport.style.removeProperty("scroll-behavior");
-
-      if (locateRafRef.current != null) {
-        window.cancelAnimationFrame(locateRafRef.current);
-      }
-      // Wait a frame for React to apply forceIndices + virtual recompute.
-      locateRafRef.current = window.requestAnimationFrame(() => {
-        locateRafRef.current = window.requestAnimationFrame(() => {
-          locateRafRef.current = null;
-          applyScrollToNodeDom(node, 0);
-        });
-      });
-    },
-    [
-      applyScrollToNodeDom,
-      isPinnedRef,
-      messages,
-      scrollRef,
-      transcriptMessages,
-    ],
-  );
 
   // Dev-only scroll-jump sentinel for the lifetime of the transcript viewport.
   useEffect(() => installChatJumpSentinel(scrollRef.current), []);
@@ -2258,84 +2151,6 @@ export function ConversationThread({
     }
   }, [liveTail, scrollToBottom, isPinnedRef]);
 
-  // After force-mount state commits, finish the jump (virtual list needs a paint).
-  useEffect(() => {
-    if (!locateTargetId) return;
-    const node = messageNodes.find((n) => n.id === locateTargetId);
-    if (!node) return;
-    const t = window.requestAnimationFrame(() => applyScrollToNodeDom(node, 0));
-    return () => window.cancelAnimationFrame(t);
-  }, [locateTargetId, messageNodes, applyScrollToNodeDom]);
-
-  /**
-   * Deep-link locate: when parent sets `locateMessageId`, scroll once the
-   * journal has rows (reuse rail virtualizer path). Soft-missing reports up.
-   */
-  const deepLocateConsumedRef = useRef<string | null>(null);
-  useEffect(() => {
-    const mid = (locateMessageId ?? "").trim();
-    if (!mid) {
-      deepLocateConsumedRef.current = null;
-      return;
-    }
-    // Wait until the session journal is present (open-in-flight → empty).
-    if (messages.length === 0) return;
-    if (deepLocateConsumedRef.current === mid) return;
-
-    const plan = planScrollToMessage({
-      messageId: mid,
-      nodes: messageNodes,
-      messages,
-    });
-    deepLocateConsumedRef.current = mid;
-
-    if (!plan.ok) {
-      onLocateMessage?.({
-        ok: false,
-        messageId: mid,
-        reason: plan.reason,
-      });
-      return;
-    }
-
-    const fromNode = plan.nodeId ? nodeById(messageNodes, plan.nodeId) : null;
-    const roleRaw = messages[plan.messageIndex]?.role;
-    const role: SessionMessageNode["role"] =
-      roleRaw === "user" ? "user" : "assistant";
-    const node: SessionMessageNode =
-      fromNode ??
-      ({
-        id: mid,
-        messageIndex: plan.messageIndex,
-        nodeIndex: -1,
-        role,
-        preview: "",
-        status: "done",
-        promptIndex: null,
-      } satisfies SessionMessageNode);
-
-    scrollToMessageNode(node);
-    onLocateMessage?.({ ok: true, messageId: mid });
-  }, [
-    locateMessageId,
-    messages,
-    messageNodes,
-    onLocateMessage,
-    scrollToMessageNode,
-  ]);
-
-  const onNodePrev = useCallback(() => {
-    const cur = railCursorRef.current ?? activeNodeId;
-    const next = adjacentNode(messageNodes, cur, -1);
-    if (next) scrollToMessageNode(next);
-  }, [messageNodes, activeNodeId, scrollToMessageNode]);
-
-  const onNodeNext = useCallback(() => {
-    const cur = railCursorRef.current ?? activeNodeId;
-    const next = adjacentNode(messageNodes, cur, 1);
-    if (next) scrollToMessageNode(next);
-  }, [messageNodes, activeNodeId, scrollToMessageNode]);
-
   const railLabels = useMemo(
     () => ({
       aria: tr("message.nodes.aria"),
@@ -2348,36 +2163,6 @@ export function ConversationThread({
     }),
     [tr],
   );
-
-  // Scroll the current find match into view (mark if present, else message).
-  useEffect(() => {
-    if (!findActive?.messageId) return;
-    const q = findQuery.trim();
-    if (!q) return;
-    const id = findActive.messageId;
-    const t = window.requestAnimationFrame(() => {
-      const root = document.querySelector(
-        `[data-message-id="${CSS.escape(id)}"]`,
-      ) as HTMLElement | null;
-      if (!root) return;
-      const currentMark = root.querySelector(
-        '[data-find-mark="current"]',
-      ) as HTMLElement | null;
-      const target = currentMark ?? root;
-      target.scrollIntoView({ block: "center", behavior: "smooth" });
-    });
-    return () => window.cancelAnimationFrame(t);
-  }, [findActive?.messageId, findActive?.occurrence, findQuery]);
-
-  useEffect(() => {
-    return () => {
-      if (focusClearTimerRef.current) clearTimeout(focusClearTimerRef.current);
-      if (locateClearTimerRef.current) clearTimeout(locateClearTimerRef.current);
-      if (locateRafRef.current != null) {
-        window.cancelAnimationFrame(locateRafRef.current);
-      }
-    };
-  }, []);
 
   const turnBusy =
     sessionState === "streaming" || sessionState === "awaiting_permission";
@@ -2549,7 +2334,6 @@ export function ConversationThread({
       const i = windowMessages.findIndex((m) => m.id === id);
       if (i >= 0) out.push(i);
     };
-    pushId(findActive?.messageId);
     pushId(locateTargetId);
     pushId(activeAssistantId);
     // While following the live turn, keep the last user + tail mounted.
@@ -2581,7 +2365,6 @@ export function ConversationThread({
     return out;
   }, [
     windowMessages,
-    findActive?.messageId,
     locateTargetId,
     activeAssistantId,
     lastUserMessageId,
@@ -2728,6 +2511,8 @@ export function ConversationThread({
     richStart,
     richEnd,
     rowHeight,
+    getRowOffsets,
+    onViewportScroll,
     measureRef,
   } = useChatMessageVirtualizer({
     itemCount: windowMessages.length,
@@ -2739,6 +2524,112 @@ export function ConversationThread({
     forceIndices: forceVirtualIndices,
     enabled: chatVirtualScroll,
   });
+
+  const jump = useTranscriptJump({
+    rows: transcriptMessages, sessionKey, scrollRef, isPinnedRef, navLockUntilRef,
+    getRowOffsets, onViewportScroll, setLocateTargetId,
+  });
+  const scrollToMessageNode = useCallback((node: SessionMessageNode) => {
+    if (!jump(node.id)) return false;
+    railCursorRef.current = node.id;
+    setActiveNodeId(node.id);
+    setFocusMessageId(node.id);
+    if (focusClearTimerRef.current) clearTimeout(focusClearTimerRef.current);
+    focusClearTimerRef.current = setTimeout(() => {
+      setFocusMessageId(null);
+      focusClearTimerRef.current = null;
+    }, 1600);
+    return true;
+  }, [jump]);
+
+  useEffect(() => () => {
+    if (focusClearTimerRef.current) clearTimeout(focusClearTimerRef.current);
+  }, [sessionKey]);
+
+  // Keep the selected match stable while streaming. Only a new query, hit
+  // or session initiates a jump. Retry when a missing row first appears.
+  const lastFindRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!findActive?.messageId || !findQuery.trim()) {
+      lastFindRef.current = null;
+      return;
+    }
+    const key = JSON.stringify([sessionKey, findQuery, findActive.messageId, findActive.occurrence]);
+    if (lastFindRef.current !== key && jump(findActive.messageId, true)) {
+      lastFindRef.current = key;
+    }
+  }, [sessionKey, findActive?.messageId, findActive?.occurrence, findQuery, jump]);
+
+  /**
+   * Deep-link locate: when parent sets `locateMessageId`, scroll once the
+   * journal has rows (reuse rail virtualizer path). Soft-missing reports up.
+   */
+  const deepLocateConsumedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const mid = (locateMessageId ?? "").trim();
+    if (!mid) {
+      deepLocateConsumedRef.current = null;
+      return;
+    }
+    // Wait until the session journal is present (open-in-flight → empty).
+    if (messages.length === 0) return;
+    if (deepLocateConsumedRef.current === mid) return;
+
+    const plan = planScrollToMessage({
+      messageId: mid,
+      nodes: messageNodes,
+      messages,
+    });
+    deepLocateConsumedRef.current = mid;
+
+    if (!plan.ok) {
+      onLocateMessage?.({
+        ok: false,
+        messageId: mid,
+        reason: plan.reason,
+      });
+      return;
+    }
+
+    const fromNode = plan.nodeId ? nodeById(messageNodes, plan.nodeId) : null;
+    const roleRaw = messages[plan.messageIndex]?.role;
+    const role: SessionMessageNode["role"] =
+      roleRaw === "user" ? "user" : "assistant";
+    const node: SessionMessageNode =
+      fromNode ??
+      ({
+        id: mid,
+        messageIndex: plan.messageIndex,
+        nodeIndex: -1,
+        role,
+        preview: "",
+        status: "done",
+        promptIndex: null,
+      } satisfies SessionMessageNode);
+
+    const found = scrollToMessageNode(node);
+    onLocateMessage?.(found
+      ? { ok: true, messageId: mid }
+      : { ok: false, messageId: mid, reason: "missing" });
+  }, [
+    locateMessageId,
+    messages,
+    messageNodes,
+    onLocateMessage,
+    scrollToMessageNode,
+  ]);
+
+  const onNodePrev = useCallback(() => {
+    const cur = railCursorRef.current ?? activeNodeId;
+    const next = adjacentNode(messageNodes, cur, -1);
+    if (next) scrollToMessageNode(next);
+  }, [messageNodes, activeNodeId, scrollToMessageNode]);
+
+  const onNodeNext = useCallback(() => {
+    const cur = railCursorRef.current ?? activeNodeId;
+    const next = adjacentNode(messageNodes, cur, 1);
+    if (next) scrollToMessageNode(next);
+  }, [messageNodes, activeNodeId, scrollToMessageNode]);
 
   const openMediaCount = useMemo(() => {
     let n = 0;
@@ -3180,6 +3071,7 @@ export function ConversationThread({
         labels={railLabels}
         scrollParentRef={scrollRef}
         messages={transcriptMessages}
+        getRowOffsets={getRowOffsets}
         navLockUntilRef={navLockUntilRef}
         onScrollActiveChange={onRailScrollActiveChange}
       />
