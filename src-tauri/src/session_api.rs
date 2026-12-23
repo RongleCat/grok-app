@@ -10,11 +10,12 @@
 //!   (`set_session_worktree`); it does not create a worktree or a new project.
 //! - Read one session's turn phase (#1356).
 
-use std::collections::HashSet;
+mod receipts;
+use receipts::{claim_idempotency, continue_once, recall_create, remember_idempotency};
 use std::fs;
 use std::future::Future;
 use std::path::{Component, Path as StdPath, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -66,9 +67,6 @@ pub const CLI_HTTP_TIMEOUT_SECS: u64 = DISPATCH_TURN_TIMEOUT_SECS + 5;
 const HOST_BUSY_RETRY_MESSAGE: &str = "host busy: connect in progress, retry later";
 
 static QUEUE_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-static CREATE_IN_FLIGHT: LazyLock<std::sync::Mutex<HashSet<String>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-
 fn drain_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -173,7 +171,7 @@ pub struct TurnResult {
     /// Set when `status == queued` so the GUI can dedup the same follow-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_item_id: Option<String>,
-    /// Prompt echoed on `queued` so an idempotent retry can re-fan the GUI event.
+    /// Original receipt payload. Replays never push GUI events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompt: Option<String>,
 }
@@ -846,52 +844,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct IdempotencyStore {
-    #[serde(default)]
-    entries: Vec<IdempotencyEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IdempotencyEntry {
-    key: String,
-    result: TurnResult,
-}
-
-fn idempotency_path() -> PathBuf {
-    app_data_root().join(IDEMPOTENCY_FILE)
-}
-
-pub fn recall_idempotency(key: &str) -> Option<TurnResult> {
-    let raw = fs::read_to_string(idempotency_path()).ok()?;
-    let store: IdempotencyStore = serde_json::from_str(&raw).ok()?;
-    store
-        .entries
-        .into_iter()
-        .find(|e| e.key == key)
-        .map(|e| e.result)
-}
-
-pub fn remember_idempotency(key: &str, result: &TurnResult) {
-    let _ = ensure_app_dirs();
-    let mut store = fs::read_to_string(idempotency_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<IdempotencyStore>(&raw).ok())
-        .unwrap_or_default();
-    store.entries.retain(|e| e.key != key);
-    store.entries.push(IdempotencyEntry {
-        key: key.to_string(),
-        result: result.clone(),
-    });
-    if store.entries.len() > IDEMPOTENCY_CAP {
-        let drop_n = store.entries.len() - IDEMPOTENCY_CAP;
-        store.entries.drain(0..drop_n);
-    }
-    if let Ok(body) = serde_json::to_string_pretty(&store) {
-        let _ = fs::write(idempotency_path(), body);
-    }
-}
-
 /// HTTP-layer errors from the CLI client.
 /// Connection-refused / DNS → app is not listening (`app_not_running`).
 /// Timeouts and 5xx-shaped transport failures → `error` (app may still be up).
@@ -1129,39 +1081,14 @@ async fn handle_turn(
     session_id: &str,
     body: TurnRequest,
 ) -> (StatusCode, Json<TurnResult>) {
-    let key = body
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(ref k) = key {
-        if let Some(prev) = recall_idempotency(k) {
-            if prev.status == TurnStatus::Queued {
-                if let (Some(id), Some(prompt)) = (&prev.queue_item_id, &prev.queued_prompt) {
-                    emit_external_queue(&state.app, &prev.session_id, prompt, id);
-                }
-            }
-            return (status_for(&prev.status), Json(prev));
-        }
-    }
-    let prepared = match prepare_send(session_id, &body.prompt, "external") {
-        Ok(p) => p,
-        Err(mut r) => {
-            r.idempotency_key = key.clone();
-            if let Some(ref k) = key {
-                remember_idempotency(k, &r);
-            }
-            return (status_for(&r.status), Json(*r));
-        }
-    };
-    let mut result = dispatch_turn_or_timeout(&state.app, &state.mgr, prepared).await;
-    result.idempotency_key = key.clone();
-    if result.status != TurnStatus::RetryLater {
-        if let Some(ref k) = key {
-            remember_idempotency(k, &result);
-        }
-    }
+    let result = continue_once(session_id, body.idempotency_key.as_deref(), || async {
+        let prepared = match prepare_send(session_id, &body.prompt, "external") {
+            Ok(p) => p,
+            Err(failure) => return *failure,
+        };
+        dispatch_turn_or_timeout(&state.app, &state.mgr, prepared).await
+    })
+    .await;
     (status_for(&result.status), Json(result))
 }
 
@@ -1189,36 +1116,6 @@ struct ParsedCreate {
 struct ResolvedWorktree {
     path: String,
     branch: Option<String>,
-}
-
-struct CreateInFlight {
-    key: String,
-}
-
-fn in_flight_lock() -> std::sync::MutexGuard<'static, HashSet<String>> {
-    CREATE_IN_FLIGHT
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-}
-
-impl Drop for CreateInFlight {
-    fn drop(&mut self) {
-        in_flight_lock().remove(&self.key);
-    }
-}
-
-async fn claim_create_idempotency(key: &str) -> CreateInFlight {
-    loop {
-        {
-            let mut guard = in_flight_lock();
-            if guard.insert(key.to_string()) {
-                return CreateInFlight {
-                    key: key.to_string(),
-                };
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
 }
 
 fn fail_create(message: impl Into<String>) -> TurnResult {
@@ -1542,16 +1439,16 @@ where
         .as_ref()
         .map(|key| format!("{CREATE_IDEMPOTENCY_PREFIX}{key}"));
     if let Some(key) = storage_key.as_deref() {
-        if let Some(prev) = recall_idempotency(key) {
+        if let Some(prev) = recall_create(key) {
             return (status_for(&prev.status), prev);
         }
     }
     let _guard = match storage_key.as_deref() {
-        Some(key) => Some(claim_create_idempotency(key).await),
+        Some(key) => Some(claim_idempotency(key).await),
         None => None,
     };
     if let Some(key) = storage_key.as_deref() {
-        if let Some(prev) = recall_idempotency(key) {
+        if let Some(prev) = recall_create(key) {
             return (status_for(&prev.status), prev);
         }
     }
@@ -2804,6 +2701,66 @@ mod tests {
             result.message.unwrap().contains("does not exist"),
             "missing worktreePath must fail before the project index"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn concurrent_and_late_replays_share_a_receipt_without_redispatch() {
+        let _lock = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = Home::enter();
+        let count = std::cell::Cell::new(0);
+        let send = || async {
+            count.set(count.get() + 1);
+            tokio::task::yield_now().await;
+            TurnResult {
+                status: TurnStatus::Queued,
+                queue_item_id: Some("queued-once".into()),
+                queued_prompt: Some("hello".into()),
+                ..TurnResult::started("chat")
+            }
+        };
+        let (a, b) = tokio::join!(
+            continue_once("chat", Some(" same "), send),
+            continue_once("chat", Some("same"), send)
+        );
+        let late = continue_once("chat", Some("same"), send).await;
+        assert_eq!(count.get(), 1);
+        assert_eq!(a.queue_item_id, b.queue_item_id);
+        assert_eq!(late.queue_item_id.as_deref(), Some("queued-once"));
+        let other = continue_once("other", Some("same"), || async {
+            TurnResult::started("other")
+        })
+        .await;
+        assert_eq!(other.session_id, "other");
+        assert_eq!(other.status, TurnStatus::TurnStarted);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn continue_reads_legacy_receipts_but_retries_busy_and_ignores_create_keys() {
+        let _lock = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = Home::enter();
+        let mut receipt = TurnResult::started("chat");
+        receipt.idempotency_key = Some("old".into());
+        remember_idempotency("old", &receipt);
+        let old = continue_once("chat", Some("old"), || async { unreachable!() }).await;
+        assert_eq!(old.status, TurnStatus::TurnStarted);
+        remember_idempotency("session-new:old", &receipt);
+        let busy = continue_once("chat", Some("session-new:old"), || async {
+            TurnResult::fail(TurnStatus::RetryLater, "chat", "busy")
+        })
+        .await;
+        assert_eq!(busy.status, TurnStatus::RetryLater);
+        let started = continue_once("chat", Some("session-new:old"), || async {
+            TurnResult::started("chat")
+        })
+        .await;
+        assert_eq!(started.status, TurnStatus::TurnStarted);
+        assert!(recall_create("session-new:old").is_some());
     }
 
     // The env lock is process-global and must cover every store call inside

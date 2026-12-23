@@ -53,7 +53,7 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 | `retry_later` | 503 | 连接超过 15 秒，或达到代理进程上限（`PROCESS_LIMIT`）。稍后重试时沿用原幂等键 |
 | `error` | 400 | 空 prompt、项目未信任或连接失败等。目标会话断开时，`message` 保留 `AUTH_FAILED` 等错误码，不写入提供商原始错误。CLI 也把 HTTP 超时映射成 `error` |
 
-`idempotencyKey` 命中则回放上次结果（磁盘 cap 200，续跑与新建共用同一个文件）。新建的 key 在文件里带 `session-new:` 前缀，避免和某次续跑的 key 互相回放。校验失败（空 prompt、`source` 非法、项目找不到 / 未信任 / 路径缺失、`worktreePath` 不合法）**不写入**幂等记录，修好后可以用同一个 key 再试。会话行一旦写进 `sessions_index`，结果就会记住（含第一轮 `retry_later` 或连接失败），同 key 再请求不会再开第二条。
+`idempotencyKey` 命中则回放上次结果（磁盘 cap 200，续跑与新建共用同一个文件）。续跑按会话 ID 和 key 去重，兼容本会话的旧记录。同一会话并发提交相同 key 只派发一次。重复请求会返回原回执，即使原先返回 `queued` 也不会重新插入队列或通知界面。续跑的 `retry_later` 可以用原 key 重试。新建的 key 使用独立的 `session-new:` 前缀。校验失败（空 prompt、`source` 非法、项目找不到 / 未信任 / 路径缺失、`worktreePath` 不合法）**不写入**幂等记录，修好后可以用同一个 key 再试。会话行一旦写进 `sessions_index`，结果就会记住（含第一轮 `retry_later` 或连接失败），同 key 再请求不会再开第二条。
 
 新建走和侧栏第一条消息相同的 Host 函数：`store::create_session` + `bind_default_workspace_if_unbound`，然后 `prepare_send` + `dispatch_turn`（`connect` 的 `mock_mode` 仍是 `None`，不把会话 `mode` 当 mock）。带了合法 `worktreePath` 时，行落盘后调用 `set_session_worktree`（与侧栏 `session_set_worktree` 同一存储）：`project_id` 不变，`worktree_path` 写成 canonicalize 之后的目录。`prepare_send` 已优先用这个路径当 cwd，所以第一轮和之后的续跑都在该 worktree 里。`bind_default_workspace_if_unbound` 仍只继承原项目的附加根，不把 worktree 写成新项目，也不绕过信任门。`source` 写在会话索引行上。HTTP 列表不带它；`GET /v1/sessions/{id}` 带 `source`，并在有 worktree 时带 `worktreePath`。界面本刀不展示 badge。
 
