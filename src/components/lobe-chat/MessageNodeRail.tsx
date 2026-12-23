@@ -26,7 +26,7 @@ import {
 } from "@/lib/sessionMessageNodes";
 import type { ChatMessage } from "@/lib/session";
 import { cn } from "@/lib/utils";
-import { scrollChildIntoContainer } from "@/lib/grokActivityVirtualize";
+import { useMessageRailWindow } from "./useMessageRailWindow";
 import { scrollPerfDebug } from "@/lib/scrollPerfDebug";
 import {
   MSG_RAIL_SIDE_CHANGE_EVENT,
@@ -88,7 +88,6 @@ export function MessageNodeRail({
   navLockUntilRef?: RefObject<number>;
   onScrollActiveChange?: (id: string) => void;
 }) {
-  const listRef = useRef<HTMLDivElement | null>(null);
   const [tip, setTip] = useState<TipState | null>(null);
   /**
    * Scroll-derived highlight owns the display after free scroll.
@@ -122,23 +121,15 @@ export function MessageNodeRail({
   const nodeIdSet = useMemo(() => new Set(nodes.map((n) => n.id)), [nodes]);
   const sessionSig = nodes[0]?.id ?? "";
 
-  // Keep the active tick roughly in view inside a long rail.
+  const visible = nodes.length >= 2 && hasGutter;
+  const rail = useMessageRailWindow(nodes.length, activeIndex, visible, sessionSig);
+
+  // A programmatic jump can unmount the previewed tick without mouseleave.
   useEffect(() => {
-    if (activeIndex < 0 || !listRef.current) return;
-    const list = listRef.current;
-    const tick = list.querySelector(
-      `[data-node-id="${CSS.escape(nodes[activeIndex]!.id)}"]`,
-    ) as HTMLElement | null;
-    if (!tick) return;
-    // Rail list only. scrollIntoView walks the chat scroller and jumps the
-    // transcript when a tick's transformed box sits outside the viewport
-    // during thinking / tool updates.
-    const listBox = list.getBoundingClientRect();
-    const tickBox = tick.getBoundingClientRect();
-    if (tickBox.top < listBox.top || tickBox.bottom > listBox.bottom) {
-      scrollChildIntoContainer(list, tick);
+    if (tip && (tip.node.nodeIndex < rail.start || tip.node.nodeIndex >= rail.end)) {
+      setTip((current) => current === tip ? null : current);
     }
-  }, [activeIndex, nodes]);
+  }, [rail.start, rail.end, tip]);
 
   // Free-scroll highlight: rAF throttle + one querySelectorAll per frame.
   useEffect(() => {
@@ -234,7 +225,7 @@ export function MessageNodeRail({
   useEffect(() => {
     setHot(false);
     setTip(null);
-  }, [sessionSig]);
+  }, [sessionSig, visible]);
 
   useEffect(() => {
     const viewport = scrollParentRef?.current;
@@ -283,7 +274,7 @@ export function MessageNodeRail({
     setTip((cur) => (cur?.node.id === id ? null : cur));
   };
 
-  if (nodes.length < 2 || !hasGutter) return null;
+  if (!visible) return null;
 
   const tipRole =
     tip == null
@@ -298,7 +289,8 @@ export function MessageNodeRail({
     const active = document.activeElement;
     if (
       active instanceof HTMLElement &&
-      clusterRef.current?.contains(active)
+      clusterRef.current?.contains(active) &&
+      !active.matches(":focus-visible")
     ) {
       active.blur();
     }
@@ -329,8 +321,24 @@ export function MessageNodeRail({
         <IconChevronUp size={14} />
       </button>
 
-      <div ref={listRef} className="lobe-msg-rail__list" role="list">
-        {nodes.map((n) => {
+      <div
+        key={sessionSig}
+        ref={rail.listRef}
+        className="lobe-msg-rail__list"
+        role="list"
+        onScroll={(e) => {
+          // A tick can unmount while under the pointer, without mouseleave.
+          // Keyboard navigation already updated top before focusing its target.
+          const top = e.currentTarget.scrollTop;
+          if (top !== rail.top) setTip(null);
+          rail.setTop(top);
+        }}
+      >
+        {rail.before > 0 && (
+          <div aria-hidden className="lobe-msg-rail__spacer" style={{ height: rail.before }} />
+        )}
+        {nodes.slice(rail.start, rail.end).map((n, offset) => {
+          const index = rail.start + offset;
           const isActive = n.id === displayActiveId;
           const isHover = tip?.node.id === n.id;
           const roleLabel =
@@ -338,10 +346,19 @@ export function MessageNodeRail({
           // Keep button role; wrap with listitem so a11y trees do not promote
           // the control to a nameless "group" (Appshot / VoiceOver).
           return (
-            <div key={n.id} role="listitem" className="lobe-msg-rail__item">
+            <div
+              key={n.id}
+              role="listitem"
+              aria-posinset={index + 1}
+              aria-setsize={nodes.length}
+              className="lobe-msg-rail__item"
+            >
               <button
                 type="button"
                 data-node-id={n.id}
+                data-node-index={index}
+                tabIndex={index === rail.tabStop ? 0 : -1}
+                onKeyDown={(e) => rail.moveFocus(e, index)}
                 className={cn(
                   "lobe-msg-rail__tick",
                   isActive && "is-active",
@@ -353,13 +370,22 @@ export function MessageNodeRail({
                 aria-current={isActive ? "true" : undefined}
                 onMouseEnter={(e) => showTipFor(n, e.currentTarget)}
                 onMouseLeave={() => clearTip(n.id)}
-                onFocus={(e) => showTipFor(n, e.currentTarget)}
-                onBlur={() => clearTip(n.id)}
+                onFocus={(e) => {
+                  rail.setFocused(index);
+                  showTipFor(n, e.currentTarget);
+                }}
+                onBlur={() => {
+                  rail.setFocused(null);
+                  clearTip(n.id);
+                }}
                 onClick={() => onSelect(n)}
               />
             </div>
           );
         })}
+        {rail.after > 0 && (
+          <div aria-hidden className="lobe-msg-rail__spacer" style={{ height: rail.after }} />
+        )}
       </div>
 
       <button

@@ -101,14 +101,22 @@ matches the displayed number, not zero-based index 999. Only the actual
 latest point is disabled. The background panel keeps all active tasks
 visible and initially shows 32 completed tasks when expanded. A deep link
 or open transcript can reveal a specific older task without loading all
-intervening pages.
+intervening pages. The message rail renders only a window of ticks,
+with one Tab stop and the original list positions for assistive technology.
+Arrow and page keys, Home and End move focus within the rail. Enter selects
+the message. Rail scrolling must leave the transcript scroll position alone.
 
 **Check the rewind result.** Build 2.0.25 can return an RPC result with
 `success=false`, `mode=conversation_only` and no error. The original agent
 still has the removed turn in memory and on disk. A conversation-only cut
 must detach that agent before using the trimmed journal for a fresh session.
-An explicit error, timeout, mismatched target, or missing file restore must
-leave the journal intact. Never guess an adjacent index. A pending fork
+After a rebuild, a second cut can refer to a point that exists only in the
+host journal. Build 2.0.25 reports this as `it is not a rewind point` with
+the requested index, `success=false`, conversation-only mode and empty
+conflicts and reverted files. Only that exact response permits a new
+local cut for an absent checkpoint. It cannot confirm a file restore or
+a native fork. Other explicit errors, timeouts, mismatched targets and
+missing file restores leave the journal intact. Never guess an adjacent index. A pending fork
 borrows the parent ID, so neither deleting the fork nor rewinding it may
 purge shared history.
 
@@ -563,7 +571,7 @@ Chat find and sidebar content search match lowercased text. Match highlights and
 
 ## Rewind and detached subagents (#1407)
 
-- Rewinding the first prompt removes the agent session id. Release the live process binding as well, so the next prompt bootstraps a fresh agent. Rewind and post-turn reconciliation serialize per chat. A refused native rewind leaves the journal untouched.
+- Rewinding the first prompt removes the agent session id. Release the live process binding as well, so the next prompt bootstraps a fresh agent. Rewind and post-turn reconciliation serialize per chat. Follow the result rules above for journal-only points and native refusals.
 - After a successful rewind, invalidate pending journal reads and show the retained prefix immediately. Refresh from the local journal without CLI reconciliation. A late result must never replace a newer turn or a different chat.
 - Attribute child events to the parent session on the originating process. Skip replayed activity during load. A detached child can outlive its parent's prompt and protects that process from idle reclamation until it ends, its parent is cancelled, or activity has been silent for 30 minutes. On disconnect, settle orphaned rows without inventing a successful result.
 - A prewarmed process keeps the same event pump once adopted. Route permission, plan and question requests by wire session, mapping a known child to its single parent.

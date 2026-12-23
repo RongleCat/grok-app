@@ -12,19 +12,36 @@ pub(crate) enum RewindOutcome {
 
 impl RewindOutcome {
     pub(super) fn decode(value: &Value, index: u32, files: bool) -> Result<Self, String> {
+        let target = value
+            .get("target_prompt_index")
+            .or_else(|| value.get("targetPromptIndex"));
+        let mode = value.get("mode").and_then(Value::as_str);
         if let Some(error) = value.get("error").filter(|e| !e.is_null() && *e != "") {
+            // A second cut after a local rebuild can target history present
+            // only in the host journal. 2.0.25 explicitly reports a missing
+            // point without touching the agent. Never try a nearby index.
+            if value["success"] == false
+                && target.and_then(Value::as_u64) == Some(u64::from(index))
+                && mode == Some("conversation_only")
+                && ["reverted_files", "conflicts"]
+                    .iter()
+                    .all(|key| value[*key].as_array().is_some_and(Vec::is_empty))
+                && error == &format!("Cannot rewind to prompt #{index}: it is not a rewind point")
+            {
+                return if files {
+                    Err("agent did not restore files".into())
+                } else {
+                    Ok(Self::NeedsFreshSession)
+                };
+            }
             return Err(format!(
                 "agent rewind failed: {}",
                 super::session_info_error_text(error)
             ));
         }
-        let target = value
-            .get("target_prompt_index")
-            .or_else(|| value.get("targetPromptIndex"));
         if target.is_some_and(|t| t.as_u64() != Some(u64::from(index))) {
             return Err("agent rewound to a different prompt".into());
         }
-        let mode = value.get("mode").and_then(Value::as_str);
         if files && matches!(mode, Some("conversation_only" | "conversationOnly")) {
             return Err("agent did not restore files".into());
         }
@@ -51,6 +68,38 @@ impl RewindOutcome {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn missing_point_after_an_earlier_rebuild_can_only_cut_the_journal() {
+        let result = json!({
+            "success": false, "target_prompt_index": 998, "mode": "conversation_only",
+            "reverted_files": [], "clean_files": [], "conflicts": [], "prompt_text": null,
+            "error": "Cannot rewind to prompt #998: it is not a rewind point"
+        });
+        let cut = RewindOutcome::decode(&result, 998, false).unwrap();
+        assert_eq!(cut, RewindOutcome::NeedsFreshSession);
+        assert!(cut.require_native().is_err());
+        assert_eq!(
+            RewindOutcome::decode(&result, 998, true).unwrap_err(),
+            "agent did not restore files"
+        );
+        assert!(RewindOutcome::decode(&result, 999, false).is_err());
+        for (key, replacement) in [
+            (
+                "error",
+                json!("Cannot rewind to prompt #997: it is not a rewind point"),
+            ),
+            ("error", json!("permission denied")),
+            ("conflicts", json!(["a"])),
+            ("reverted_files", json!(["a"])),
+            ("success", json!(true)),
+            ("mode", json!("files")),
+        ] {
+            let mut other = result.clone();
+            other[key] = replacement;
+            assert!(RewindOutcome::decode(&other, 998, false).is_err());
+        }
+    }
 
     #[test]
     fn unified_no_op_requires_a_clean_conversation_and_cannot_keep_a_fork() {

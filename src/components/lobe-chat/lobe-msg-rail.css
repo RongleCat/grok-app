@@ -42,6 +42,7 @@ html[data-msg-rail-side="right"] .lobe-msg-rail {
   max-height: min(56vh, 420px);
   overflow-x: hidden;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 4px 0;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -51,6 +52,10 @@ html[data-msg-rail-side="right"] .lobe-msg-rail {
 .lobe-msg-rail__list::-webkit-scrollbar {
   width: 0;
   height: 0;
+}
+
+.lobe-msg-rail__spacer {
+  flex: 0 0 auto;
 }
 
 .lobe-msg-rail__item {
