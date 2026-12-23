@@ -115,11 +115,11 @@ export function resolveStreamOverscanScale(
  * the same render — a useEffect flush leaves one frame of stale tree at the
  * tail (the end-of-answer flash).
  */
-export function resolveMarkdownPaintSource(
+export function resolveMarkdownPaintSource<T>(
   streaming: boolean,
-  liveSource: string,
-  throttledSource: string,
-): string {
+  liveSource: T,
+  throttledSource: T,
+): T {
   return streaming ? throttledSource : liveSource;
 }
 

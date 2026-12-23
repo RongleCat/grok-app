@@ -31,6 +31,7 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 
+- Long replies keep appearing as they stream, even when text arrives without pauses.
 - Chat history shows how long parallel agents worked even when they finished together.
 - New files inside a Windows project follow the same approval rules as existing files.
 - Download approvals handle non-ASCII URLs and filenames without interrupting the task.
@@ -44,6 +45,7 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 修复**
 
+- 长回复连续生成时，正文会持续更新，不再停到结束才一次显示。
 - 多个子代理同时结束时，聊天记录也能显示实际工作时长。
 - Windows 项目内的新文件与已有文件遵循相同的授权规则。
 - 下载链接或文件名含中文时，权限检查不再中断任务。

@@ -29,6 +29,58 @@ afterEach(() => {
 });
 
 describe("MarkdownChat", () => {
+  it("paints the first short text and replaces it with structured content immediately", () => {
+    const { container, rerender } = render(<MarkdownChat streaming>{""}</MarkdownChat>);
+    rerender(<MarkdownChat streaming>{"hi"}</MarkdownChat>);
+    expect(container.textContent).toBe("hi");
+    rerender(<MarkdownChat streaming>{"```json\n{}\n"}</MarkdownChat>);
+    expect(container.querySelector(".chat-code")?.textContent).toContain("{}");
+    rerender(<MarkdownChat>{"done"}</MarkdownChat>);
+    expect(container.textContent).toBe("done");
+  });
+
+  it("clears a pending frame on rewrite and unmount", () => {
+    vi.useFakeTimers();
+    try {
+      const { container, rerender, unmount } = render(<MarkdownChat streaming>{"first"}</MarkdownChat>);
+      rerender(<MarkdownChat streaming>{"first answer"}</MarkdownChat>);
+      rerender(<MarkdownChat streaming>{"new"}</MarkdownChat>);
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(container.textContent).toBe("new");
+      rerender(<MarkdownChat streaming>{"new answer"}</MarkdownChat>);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([100, 3_000, 12_100])("keeps advancing during continuous input with %d initial characters", (size) => {
+    vi.useFakeTimers();
+    try {
+      const head = "a".repeat(size);
+      const { container, rerender } = render(<MarkdownChat streaming>{head}</MarkdownChat>);
+      const frames = new Set<string>();
+      for (let i = 1; i <= 40; i++) {
+        rerender(<MarkdownChat streaming>{head + "b".repeat(i)}</MarkdownChat>);
+        act(() => { vi.advanceTimersByTime(40); });
+        frames.add(container.textContent ?? "");
+      }
+      // 40 updates in 1600ms. Even the slowest 280ms parse cadence should
+      // show several different partial results, without parsing each delta.
+      expect(frames.size).toBeGreaterThanOrEqual(5);
+      expect(frames.size).toBeLessThanOrEqual(16);
+      expect(container.textContent!.length).toBeGreaterThanOrEqual(size + 32);
+      rerender(<MarkdownChat>{"**Final** answer"}</MarkdownChat>);
+      expect(container.querySelector("strong")?.textContent).toBe("Final");
+      act(() => { vi.advanceTimersByTime(600); });
+      expect(container.textContent).toBe("Final answer");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a stable remarkPlugins array", () => {
     expect(MARKDOWN_CHAT_REMARK_PLUGINS).toBe(MARKDOWN_REMARK_PLUGINS);
     expect(MARKDOWN_CHAT_REHYPE_PLUGINS).toBe(MARKDOWN_REHYPE_PLUGINS);

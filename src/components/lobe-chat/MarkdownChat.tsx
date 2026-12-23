@@ -52,11 +52,6 @@ import {
   getFilePathCardLabels,
 } from "@/lib/filePathCardPref";
 import { isExternalHttpUrl } from "@/lib/externalLinkPref";
-import {
-  createSoftBufferState,
-  stepSoftBuffer,
-  type SoftBufferState,
-} from "@/lib/softStreamBuffer";
 import { softCloseMarkdown } from "@/lib/softCloseMarkdown";
 import {
   resolveMarkdownPaintSource,
@@ -267,28 +262,7 @@ function isSimplePlainText(text: string): boolean {
   return true;
 }
 
-export const MarkdownChat = memo(function MarkdownChat({
-  children,
-  streaming = false,
-  locale = "en",
-  className,
-  muted,
-  /**
-   * When false, links/paths stay as plain text / normal anchors (no FilePathCard).
-   * Used for thinking blocks; assistant body keeps the default cards.
-   */
-  pathCards = true,
-  imagePathMap,
-  projectPath,
-  sshAlias,
-  onOpenResource,
-  onOpenError,
-  onOpenExternalLink,
-  findQuery = "",
-  findActiveOccurrence = null,
-  findOccurrenceBase = 0,
-  chunkEnds,
-}: {
+type MarkdownChatProps = {
   children: string;
   streaming?: boolean;
   locale?: Locale;
@@ -317,7 +291,65 @@ export const MarkdownChat = memo(function MarkdownChat({
    * `children`. Absent on history / journal replay — no reveal then.
    */
   chunkEnds?: number[];
-}) {
+};
+
+/**
+ * Keep text and its UTF-16 boundaries in one frame. New deltas replace the
+ * pending frame without postponing its deadline. Keep the expensive markdown
+ * body behind a memo boundary so an unchanged frame is not parsed again.
+ */
+export const MarkdownChat = memo(function MarkdownChat(props: MarkdownChatProps) {
+  const { children, chunkEnds, streaming = false } = props;
+  const input = useMemo(() => ({ children, chunkEnds }), [children, chunkEnds]);
+  const latest = useRef(input);
+  const [frame, setFrame] = useState(streaming ? input : null);
+  // First content, replacement text, and the final answer must paint now.
+  const defer =
+    streaming &&
+    !!frame?.children &&
+    children.length > frame.children.length &&
+    children.startsWith(frame.children);
+
+  useEffect(() => {
+    latest.current = input;
+    if (!defer) setFrame(streaming ? input : null);
+  }, [input, streaming, defer]);
+
+  useEffect(() => {
+    if (!defer || !frame) return;
+    const id = window.setTimeout(
+      () => setFrame(latest.current),
+      resolveStreamMarkdownParseMs(frame.children.length, true),
+    );
+    return () => window.clearTimeout(id);
+  }, [defer, frame]);
+
+  const painted = resolveMarkdownPaintSource(defer, input, frame ?? input);
+  return <MarkdownBody {...props} {...painted} />;
+});
+
+const MarkdownBody = memo(function MarkdownBody({
+  children,
+  streaming = false,
+  locale = "en",
+  className,
+  muted,
+  /**
+   * When false, links/paths stay as plain text / normal anchors (no FilePathCard).
+   * Used for thinking blocks; assistant body keeps the default cards.
+   */
+  pathCards = true,
+  imagePathMap,
+  projectPath,
+  sshAlias,
+  onOpenResource,
+  onOpenError,
+  onOpenExternalLink,
+  findQuery = "",
+  findActiveOccurrence = null,
+  findOccurrenceBase = 0,
+  chunkEnds,
+}: MarkdownChatProps) {
   const outputMotionEnabled = useOutputMotionEnabled();
   const tr = useMemo(() => createT(locale), [locale]);
   const imageLabels = useMemo(() => imageUiLabels(locale), [locale]);
@@ -328,66 +360,9 @@ export const MarkdownChat = memo(function MarkdownChat({
     return Array.from(new Set(Object.values(imagePathMap))).filter(isImagePath);
   }, [imagePathMap]);
 
-  // Soft first-paint buffer (pure text) then adaptive drip reveal.
-  const softStateRef = useRef<SoftBufferState>(createSoftBufferState());
-  const [softDisplayed, setSoftDisplayed] = useState(children || "");
-  useEffect(() => {
-    if (!streaming) {
-      softStateRef.current = createSoftBufferState();
-      setSoftDisplayed(children || "");
-      return;
-    }
-    const now = Date.now();
-    const r = stepSoftBuffer({
-      state: softStateRef.current,
-      raw: children || "",
-      streaming: true,
-      nowMs: now,
-    });
-    softStateRef.current = r.state;
-    setSoftDisplayed(r.displayed);
-    // Poll max-wait while still holding
-    if (!r.state.bypassed && (children || "").trim()) {
-      const t = window.setTimeout(() => {
-        const r2 = stepSoftBuffer({
-          state: softStateRef.current,
-          raw: children || "",
-          streaming: true,
-          nowMs: Date.now(),
-        });
-        softStateRef.current = r2.state;
-        setSoftDisplayed(r2.displayed);
-      }, 100);
-      return () => window.clearTimeout(t);
-    }
-  }, [children, streaming]);
-
-  // Soft buffer only — no character-drip rAF (was a major Intel Retina cost).
-  // Store-level content notify throttle + markdown parse throttle pace paints.
-  const buffered = streaming ? softDisplayed : children || "";
-  const liveText = buffered || (streaming ? " " : "");
+  const liveText = children || (streaming ? " " : "");
   const preNormalized = softCloseMarkdown(liveText, streaming);
-  const source = normalizeMarkdownMath(preNormalized);
-  const parseMs = resolveStreamMarkdownParseMs(source.length, streaming);
-
-  /**
-   * Throttle ReactMarkdown input while streaming so we re-parse ~4–8×/s instead
-   * of every soft-buffer tick. Longer bodies use a slower cadence; final
-   * (non-streaming) content always syncs immediately. Always keep markdown
-   * rendering (no plain-pre bare-syntax fallback).
-   */
-  const [mdSource, setMdSource] = useState(source);
-  useEffect(() => {
-    if (!streaming || parseMs <= 0) {
-      setMdSource(source);
-      return;
-    }
-    const id = window.setTimeout(() => {
-      setMdSource(source);
-    }, parseMs);
-    return () => window.clearTimeout(id);
-  }, [source, streaming, parseMs]);
-  const painted = resolveMarkdownPaintSource(streaming, source, mdSource);
+  const painted = normalizeMarkdownMath(preNormalized);
 
   const qFind = findQuery.trim();
   // Fresh counter each render (including stream ticks). Kept on a ref so the
@@ -786,7 +761,7 @@ export const MarkdownChat = memo(function MarkdownChat({
   } else if (
     resolveStreamRevealMode({
       streaming,
-      contentLength: source.length,
+      contentLength: painted.length,
       // At most one span per boundary, so the boundary count bounds the tail
       // span count.
       pendingChunkCount: chunkEnds?.length ?? 0,
