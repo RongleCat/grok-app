@@ -101,9 +101,25 @@ describe("MessageNodeRail", () => {
     expect(props.onSelect).not.toHaveBeenCalled();
     await user.keyboard("{Enter}");
     expect(props.onSelect).toHaveBeenCalledExactlyOnceWith(props.nodes[1]);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(document.activeElement).toBe(tick(1));
     await user.tab();
     expect(document.activeElement).toBe(screen.getByText("After"));
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("dismisses a clicked preview without losing focus or the next hover", async () => {
+    const user = userEvent.setup();
+    const props = railProps(4);
+    render(<MessageNodeRail {...props} />);
+    await user.hover(tick(1)!);
+    expect(screen.getByRole("tooltip").textContent).toContain("2 / 4");
+    await user.click(tick(1)!);
+    expect(props.onSelect).toHaveBeenCalledExactlyOnceWith(props.nodes[1]);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(document.activeElement).toBe(tick(1));
+    await user.hover(tick(2)!);
+    expect(screen.getByRole("tooltip").textContent).toContain("3 / 4");
   });
 
   it("keeps the focused preview when the virtual list moves under a stationary mouse", async () => {

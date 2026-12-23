@@ -422,7 +422,11 @@ export function MessageNodeRail({
                   rail.setFocused(null);
                   clearTip(n.id);
                 }}
-                onClick={() => onSelect(n)}
+                onClick={() => {
+                  // The selected message can land directly under the preview.
+                  setTip(null);
+                  onSelect(n);
+                }}
               />
             </div>
           );
