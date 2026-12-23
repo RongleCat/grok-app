@@ -138,6 +138,23 @@ describe("settingsCatalog", () => {
     expect(find("后台等待")).toContain("settings-anchor-backgroundWait");
   });
 
+  it("finds the matching folded agent editor by CLI flag or Chinese alias", () => {
+    for (const [name, queries] of [
+      ["agentProfilePath", ["--agent-profile", "代理配置文件", "代理設定檔"]],
+      ["agentsJson", ["--agents", "子代理定义", "子代理定義"]],
+    ] as const) {
+      for (const query of queries) {
+        const hits = searchSettingsEntries(query, createT("zh"), createT("en"));
+        expect(hits.map(({ entry }) => entry), query).toContainEqual(
+          expect.objectContaining({
+            id: `general.${name}`, section: "general", tab: "agent",
+            anchorId: `settings-anchor-${name}`,
+          }),
+        );
+      }
+    }
+  });
+
   it("registers the output motion switch on appearance → interface", () => {
     const entry = SETTINGS_ENTRIES.find(
       (e) => e.id === "appearance.outputMotion",

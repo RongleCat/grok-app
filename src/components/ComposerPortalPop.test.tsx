@@ -511,6 +511,54 @@ describe("composer chip portal pops", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("distinguishes same-name models and keeps the source visible after filtering to a single ID", async () => {
+    const user = userEvent.setup();
+    const onModelPick = vi.fn();
+    render(
+      <ComposerModelMenu
+        modelId="official-id"
+        models={[
+          { id: "official-id", label: "Coder" },
+          { id: "another-id", label: "Other" },
+        ]}
+        providers={["east", "west"].map((id) => ({
+          id, name: "Relay", model: "custom-id",
+          models: [{ id: "custom-id", name: "Coder" }],
+        }))}
+        effort="high"
+        labels={{
+          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
+          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
+          modelGroupOfficial: "Official", contextWindow: "Context window",
+          contextWindowOfficial: "official", contextWindowCustom: "custom",
+          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
+          contextWindowOfficialHint: "unknown", advanced: "Advanced",
+        }}
+        onModelPick={onModelPick}
+        onEffort={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Model" }));
+    expect(screen.getByText("official-id")).toBeTruthy();
+    expect(screen.getAllByText("custom-id")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Coder.*official-id.*Official/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /Coder.*Relay.*east/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Coder.*Relay.*west/ })).toBeTruthy();
+    expect(screen.queryByText("another-id")).toBeNull();
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "another-id");
+    expect(screen.getByText("Official")).toBeTruthy();
+    expect(screen.getByText("another-id")).toBeTruthy();
+    await user.clear(search);
+    await user.type(search, "west");
+    expect(screen.getByText("Relay · west")).toBeTruthy();
+    expect(screen.getByText("custom-id")).toBeTruthy();
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(onModelPick).toHaveBeenCalledExactlyOnceWith({
+      kind: "custom", providerId: "west", modelId: "custom-id",
+    });
+  });
+
   it("opens a combined model menu with an effort slider and Advanced", async () => {
     const user = userEvent.setup();
     render(

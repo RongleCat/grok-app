@@ -15,7 +15,6 @@ import {
   parseDisallowedToolsInput,
   toggleDisallowedTool,
 } from "@/lib/disallowedTools";
-import { parseAgentsJson } from "@/lib/agentsJson";
 import {
   COMMON_ALLOWED_TOOLS,
   bothToolListsSet,
@@ -83,6 +82,7 @@ import { MemoryEmbedPanel } from "@/components/MemoryEmbedPanel";
 import { CodebaseIndexingPanel } from "@/components/CodebaseIndexingPanel";
 import { CodebaseSearchPanel } from "@/components/CodebaseSearchPanel";
 import { AgentConfigTomlPanel } from "@/components/AgentConfigTomlPanel";
+import { AgentProfileRow, AgentsJsonRow } from "./AgentDefinitionRows";
 import { AvailableModelsRow } from "./AvailableModelsRow";
 import { BackgroundWaitRow } from "./BackgroundWaitRow";
 import { CliSessionsPanel } from "./CliSessionsPanel";
@@ -103,10 +103,6 @@ export function GeneralSection() {
     title,
     activeTab,
     agentCatalog = [],
-    agentProfilePath,
-    agentsJson,
-    agentsJsonError,
-    agentsJsonSaving,
     allowedTools,
     alwaysQuitWithoutAsking,
     askUserTimeoutSec,
@@ -141,10 +137,6 @@ export function GeneralSection() {
     notifyPermBusy,
     notifyQuietHours,
     notifySound,
-    onAgentProfilePath,
-    onAgentProfilePathCommit,
-    onAgentsJson,
-    onAgentsJsonCommit,
     onAllowedTools,
     onAskUserTimeoutSec,
     onAutoWakeEnabled,
@@ -213,8 +205,6 @@ export function GeneralSection() {
     sandboxProfile,
     sectionNav,
     sessionDataMode,
-    setAgentsJsonError,
-    setAgentsJsonSaving,
     setAlwaysQuitWithoutAsking,
     setClearMemoryOpen,
     setComposerDraftStats,
@@ -851,162 +841,13 @@ export function GeneralSection() {
                   </div>
                 </div>
               ) : null}
-              {onAgentProfilePath ? (
-                <div
-                  className={
-                    "settings-row settings-row--stack" +
-                    rowHighlight("settings-anchor-agentProfilePath")
-                  }
-                  id="settings-anchor-agentProfilePath"
-                >
-                  <div className="settings-row__text">
-                    <div className="settings-row__label">
-                      {t("settings.agentProfilePath")}
-                    </div>
-                    <div className="settings-row__desc">
-                      {t("settings.agentProfilePathDesc")}
-                    </div>
-                  </div>
-                  <input
-                    className="settings-input"
-                    value={agentProfilePath || ""}
-                    placeholder={t("settings.agentProfilePathPlaceholder")}
-                    onChange={(e) => onAgentProfilePath(e.target.value)}
-                    onBlur={(e) => {
-                      const next = e.target.value.trim();
-                      onAgentProfilePath(next);
-                      onAgentProfilePathCommit?.(next);
-                    }}
-                    spellCheck={false}
-                    autoComplete="off"
-                    aria-label={t("settings.agentProfilePath")}
-                  />
-                  <div className="settings-row__actions">
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
-                      onClick={() => {
-                        void api.pickAgentProfile().then((path) => {
-                          if (!path) return;
-                          onAgentProfilePath(path);
-                          onAgentProfilePathCommit?.(path);
-                        });
-                      }}
-                    >
-                      {t("settings.agentProfilePathBrowse")}
-                    </button>
-                    {agentProfilePath ? (
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--sm"
-                        onClick={() => {
-                          onAgentProfilePath("");
-                          onAgentProfilePathCommit?.("");
-                        }}
-                      >
-                        {t("settings.agentProfilePathClear")}
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
+              <AgentProfileRow />
               <div
                 className={rowHighlight("settings-anchor-configTomlView")}
               >
                 <AgentConfigTomlPanel locale={resolveLocale(locale)} />
               </div>
-              {onAgentsJson ? (
-                <div
-                  className={
-                    "settings-row settings-row--stack" +
-                    rowHighlight("settings-anchor-agentsJson")
-                  }
-                  id="settings-anchor-agentsJson"
-                >
-                  <div className="settings-row__text">
-                    <div className="settings-row__label">
-                      {t("settings.agentsJson")}
-                    </div>
-                    <div className="settings-row__desc">
-                      {t("settings.agentsJsonDesc")}
-                    </div>
-                  </div>
-                  <textarea
-                    className="settings-input settings-agents-json__textarea"
-                    value={agentsJson || ""}
-                    placeholder={t("settings.agentsJsonPlaceholder")}
-                    onChange={(e) => {
-                      setAgentsJsonError(null);
-                      onAgentsJson(e.target.value);
-                    }}
-                    rows={6}
-                    spellCheck={false}
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    aria-label={t("settings.agentsJson")}
-                    aria-invalid={agentsJsonError ? true : undefined}
-                  />
-                  {agentsJsonError ? (
-                    <div
-                      className="settings-row__desc is-danger"
-                      role="alert"
-                    >
-                      {agentsJsonError}
-                    </div>
-                  ) : null}
-                  <div className="settings-row__actions">
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
-                      disabled={agentsJsonSaving}
-                      onClick={() => {
-                        const draft = agentsJson || "";
-                        const parsed = parseAgentsJson(draft);
-                        if (!parsed.ok) {
-                          setAgentsJsonError(
-                            t("settings.agentsJsonInvalid") +
-                              (parsed.message ? ` ${parsed.message}` : ""),
-                          );
-                          return;
-                        }
-                        setAgentsJsonError(null);
-                        const next = parsed.normalized;
-                        onAgentsJson(next);
-                        setAgentsJsonSaving(true);
-                        void Promise.resolve(onAgentsJsonCommit?.(next))
-                          .catch((e) => {
-                            setAgentsJsonError(
-                              String(e || t("settings.agentsJsonInvalid")),
-                            );
-                          })
-                          .finally(() => setAgentsJsonSaving(false));
-                      }}
-                    >
-                      {t("settings.agentsJsonApply")}
-                    </button>
-                    {agentsJson ? (
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--sm"
-                        disabled={agentsJsonSaving}
-                        onClick={() => {
-                          setAgentsJsonError(null);
-                          onAgentsJson("");
-                          setAgentsJsonSaving(true);
-                          void Promise.resolve(onAgentsJsonCommit?.(""))
-                            .catch((e) => {
-                              setAgentsJsonError(String(e));
-                            })
-                            .finally(() => setAgentsJsonSaving(false));
-                        }}
-                      >
-                        {t("settings.agentsJsonClear")}
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
+              <AgentsJsonRow />
               {onExperimentalMemory ? (
                 <div
                   className={"settings-row" + rowHighlight("settings-anchor-experimentalMemory")}

@@ -8,6 +8,17 @@ import { IconCheck } from "@/components/icons";
 
 type Selection = Parameters<typeof isComposerModelEntryActive>[1];
 
+function duplicateTitles(items: { title: string }[]) {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const item of items) {
+    const name = item.title.trim().toLowerCase();
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  return duplicates;
+}
+
 export function ComposerModelChoices({
   groups, selection, searchRef, query, onQuery, onPick, labels,
 }: {
@@ -19,6 +30,11 @@ export function ComposerModelChoices({
   onPick: (pick: ComposerModelPick) => void;
   labels: { modelSearchPlaceholder: string; modelSearchEmpty: string };
 }) {
+  const term = query.trim().toLowerCase();
+  const duplicates = duplicateTitles(groups.flatMap((group) => group.entries));
+  const duplicateSources = duplicateTitles(groups);
+  const showSources = !!term || groups.length > 1 || duplicates.size > 0;
+
   return (
     <div
       className="cmm__flyout-stack"
@@ -58,31 +74,49 @@ export function ComposerModelChoices({
           <div className="cmm__opt cmm__opt--muted" role="status">
             <span className="cmm__opt-title">{labels.modelSearchEmpty}</span>
           </div>
-        ) : groups.map((group) => (
-          <div key={group.key}>
-            {groups.length > 1 ? <div className="cmm__section">{group.title}</div> : null}
-            {group.entries.map((entry) => {
-              const active = isComposerModelEntryActive(entry, selection);
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  className={"cmm__opt" + (active ? " is-active" : "")}
-                  aria-pressed={active}
-                  title={entry.subtitle ? `${entry.title} · ${entry.subtitle}` : entry.title}
-                  onClick={() => onPick(entry.pick)}
-                >
-                  <span className="cmm__opt-main">
-                    <span className="cmm__opt-title">{entry.title}</span>
-                  </span>
-                  {active ? (
-                    <span className="cmm__opt-check" aria-hidden><IconCheck size={16} /></span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        ))}
+        ) : groups.map((group) => {
+          const pick = group.entries[0]?.pick;
+          const sourceId = pick?.kind === "custom" ? pick.providerId : "";
+          const showSourceId = sourceId && sourceId !== group.title && (
+            duplicateSources.has(group.title.trim().toLowerCase()) ||
+            (term && sourceId.toLowerCase().includes(term))
+          );
+          const source = showSourceId ? `${group.title} · ${sourceId}` : group.title;
+          return (
+            <div key={group.key} role="group" aria-label={source}>
+              {showSources && <div className="cmm__section">{source}</div>}
+              {group.entries.map((entry) => {
+                const active = isComposerModelEntryActive(entry, selection);
+                const duplicate = duplicates.has(entry.title.trim().toLowerCase());
+                const id = entry.pick.modelId;
+                const showId = (!!term || duplicate) && entry.title !== id;
+                const label = [entry.title, showId && id, duplicate && source]
+                  .filter(Boolean).join(" · ");
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    className={"cmm__opt" + (active ? " is-active" : "")}
+                    aria-pressed={active}
+                    aria-label={label}
+                    title={entry.title === id ? entry.title : `${entry.title} · ${id}`}
+                    onClick={() => onPick(entry.pick)}
+                  >
+                    <span className="cmm__opt-main">
+                      <span className={"cmm__opt-title" + (term && entry.title === id ? " is-model-id" : "")}>
+                        {entry.title}
+                      </span>
+                      {showId && <span className="cmm__model-id">{id}</span>}
+                    </span>
+                    {active ? (
+                      <span className="cmm__opt-check" aria-hidden><IconCheck size={16} /></span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
