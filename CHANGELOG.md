@@ -13,12 +13,24 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+### Added
+
+- Background tasks now show workflow phases, agents and token usage as they run.
+
+**中文 · 新增**
+
+- 后台任务面板会显示工作流阶段、子代理和用量。
+
 ### Fixed
 
+- Background agents stay marked as running after the launch call returns.
+- A new run with the same workflow name keeps its own progress.
 - Legacy plugin sign-in no longer waits on Windows for a stdin close that may never arrive.
 
 **中文 · 修复**
 
+- 后台子代理启动后会继续显示为运行中，直到任务结束。
+- 同名工作流每次运行的进度分开显示。
 - 旧版插件登录在 Windows 上不再等待可能不会到来的标准输入关闭。
 
 ## [0.2.51] - 2026-11-14
