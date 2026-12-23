@@ -49,6 +49,23 @@ On `session_connect` for an existing App session:
 4. On success → full agent context (tools, prior turns) restored.  
 5. On failure → **`session/new`**, then mark **history bootstrap**.
 
+**Grok Build 2, private process homes.** The unified CLI writes its native
+history to a per-session SQLite store. Linking the 1.x `sessions/` tree
+alone preserves prompt history but loses the actual conversation on restart.
+When we create a sealed home for an independent or custom chat, link just
+`sessions`, `session-writers` and `session-leases` under the CLI runtime
+(`daemon/run/<spawn profile>` with a sandbox, `agent-host` without one).
+The durable targets live under `{app_data}/agent-sessions-v2/` partitioned
+by spawn profile. Keep sockets, runtime settings, global indexes and login
+files private. Never write these mounts into the user's shared CLI home.
+An already discarded database cannot be recovered this way. The normal
+journal bootstrap still applies when no matching native store exists.
+
+To exercise this locally, run `python3 scripts/test-provider-acp.py --case resume`.
+It removes the first private home, then checks that the same session ID and
+distinct prior user/assistant messages reach a loopback provider on follow-up
+in both sandbox configurations.
+
 **Replay gate (Host):** `session/load` replays history as ACP notifications
 (`agent_message_chunk`, `tool_call`, plan entries, …). While **no**
 `session/prompt` is in flight (`prompt_in_flight == false`), the Host **drops**
@@ -77,6 +94,15 @@ event; UI also saves on dismiss/approve. On session open the UI loads chrome +
 `session_agent_plan_snapshot` (agent `plan_mode.json` + `plan.md`). Restored
 state never carries a live `rpcId` — Approve waits for Build re-park. Sticky
 bar uses `planBar.resume` while `gateStale` / `awaitingAgentApproval`.
+
+**Check the rewind result.** Build 2.0.25 can return an RPC result with
+`success=false`, `mode=conversation_only` and no error. The original agent
+still has the removed turn in memory and on disk. A conversation-only cut
+must detach that agent before using the trimmed journal for a fresh session.
+An explicit error, timeout, mismatched target, or missing file restore must
+leave the journal intact. Never guess an adjacent index. A pending fork
+borrows the parent ID, so neither deleting the fork nor rewinding it may
+purge shared history.
 
 **Post-turn disk recovery after rewind:** reconcile matches CLI user prompts to
 surviving journal prompts in order, after stripping sole-line attachment paths.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tauri::AppHandle;
 
-use crate::acp_client::AcpClient;
+use crate::acp_client::{AcpClient, RewindOutcome};
 use crate::cli_sessions::rewind_fence::RewindFence;
 use crate::error::AgentErrorCode;
 use crate::store::{self};
@@ -17,6 +17,36 @@ use super::*;
 /// with the rollback dialog spinning. The local journal is the UI source of
 /// truth, so exceeding the budget degrades to "agent rewind failed" instead.
 const REWIND_AGENT_RPC_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Only retry an index when the agent has explicitly reported how many
+/// prompts it holds. Guessing an adjacent index can keep the abandoned turn.
+async fn rewind_agent(
+    client: &AcpClient,
+    sid: &str,
+    target: u32,
+    host_count: u32,
+    files: bool,
+) -> Result<RewindOutcome, String> {
+    tokio::time::timeout(REWIND_AGENT_RPC_BUDGET, async {
+        match client.rewind_execute_for(sid, target, files).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                let Some(have) = store::parse_agent_prompt_count_from_rewind_error(&error) else {
+                    return Err(error);
+                };
+                match store::map_host_rewind_index_to_agent(target, host_count, have) {
+                    Some(mapped) if mapped != target => {
+                        client.rewind_execute_for(sid, mapped, files).await
+                    }
+                    None if !files => Ok(RewindOutcome::NeedsFreshSession),
+                    _ => Err(error),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "agent rewind timed out".to_string())?
+}
 
 impl SessionManager {
     /// True when a rewind must be refused because a turn is still running for
@@ -74,13 +104,23 @@ impl SessionManager {
         if self.rewind_blocked_by_running_turn(app_sid) {
             return Err("cannot rewind while a turn is running".into());
         }
-        if reset_agent {
+        let detached = if reset_agent {
+            let detached = store::exclusively_owned_agent(&store::load_sessions_index(), app_sid);
             // A failed index write must leave the journal intact. If the
             // journal write fails later, bootstrap still sees the entire chat.
             store::clear_session_agent_link(app_sid)?;
             self.detach_session_agent(app_sid).await;
-        }
+            detached
+        } else {
+            None
+        };
         fence.replace_journal(app_sid, kept)?;
+        if let Some(id) = detached {
+            // Only release a private App store. Never remove shared terminal history.
+            if let Err(e) = crate::agent_proc_home::unified::forget(&id) {
+                tracing::warn!(session = %app_sid, %e, "retired private history still in use");
+            }
+        }
         let now = chrono::Utc::now();
         store::update_sessions_index(|list| {
             if let Some(meta) = list.iter_mut().find(|row| row.id == app_sid) {
@@ -128,126 +168,22 @@ impl SessionManager {
         // so for "drop last user" we target the previous turn when count > 1.
         // Target 0 keeps the first turn. For the only turn reset the binding instead.
         let real_agent = backend != "mock_acp" && !AcpClient::use_mock();
-        let mut agent_rewind_ok: Option<bool> = None;
-        if real_agent && user_prompt_count > 1 {
-            if let Some(client) = acp {
-                let target = user_prompt_count.saturating_sub(1);
-                let exec_index =
-                    store::drop_last_user_prompt_exec_index(user_prompt_count).unwrap_or(0);
-                let sid = agent_sid.as_deref().ok_or("chat has no agent session id")?;
-                let first = tokio::time::timeout(
-                    REWIND_AGENT_RPC_BUDGET,
-                    client.rewind_execute_for(sid, exec_index, false),
-                )
-                .await;
-                match first {
-                    Ok(Ok(_)) => {
-                        agent_rewind_ok = Some(true);
-                        tracing::info!(
-                            target: "session",
-                            "rewind_drop_last_user_turn: agent rewound target={exec_index} (user_turns={user_prompt_count})"
-                        );
-                    }
-                    Err(_) => {
-                        // Timed out: spending a second budget on the fallback
-                        // index would double the stall the user already felt.
-                        agent_rewind_ok = Some(false);
-                        tracing::warn!(
-                            target: "session",
-                            "rewind_execute({exec_index}) timed out; leaving local journal intact"
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        agent_rewind_ok = Some(false);
-                        if let Some(have) = store::parse_agent_prompt_count_from_rewind_error(&e) {
-                            if let Some(mapped) = store::drop_last_user_prompt_exec_index(have) {
-                                if mapped != exec_index {
-                                    tracing::warn!(
-                                        target: "session",
-                                        error = %e,
-                                        "rewind_execute({exec_index}) out of range (have {have}); retrying mapped {mapped}"
-                                    );
-                                    match tokio::time::timeout(
-                                        REWIND_AGENT_RPC_BUDGET,
-                                        client.rewind_execute_for(sid, mapped, false),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => {
-                                            agent_rewind_ok = Some(true);
-                                        }
-                                        Ok(Err(e2)) => {
-                                            tracing::warn!(
-                                                target: "session",
-                                                error = %e2,
-                                                "mapped agent rewind failed; leaving local journal intact"
-                                            );
-                                        }
-                                        Err(_) => {
-                                            tracing::warn!(
-                                                target: "session",
-                                                "mapped agent rewind timed out; leaving local journal intact"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if agent_rewind_ok == Some(true) {
-                            tracing::info!(
-                                target: "session",
-                                "rewind_drop_last_user_turn: mapped agent rewind ok"
-                            );
-                        } else if crate::acp_client::rpc_looks_like_method_not_found(&e) {
-                            tracing::warn!(
-                                target: "session",
-                                error = %e,
-                                "rewind_execute({exec_index}) failed; leaving local journal intact"
-                            );
-                        } else if agent_rewind_ok != Some(true) {
-                            // Fallback: try targeting the last turn itself (some builds discard at/after index).
-                            tracing::warn!(
-                                target: "session",
-                                error = %e,
-                                "rewind_execute({exec_index}) failed; trying last-turn index {target}"
-                            );
-                            match tokio::time::timeout(
-                                REWIND_AGENT_RPC_BUDGET,
-                                client.rewind_execute_for(sid, target, false),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => {
-                                    agent_rewind_ok = Some(true);
-                                }
-                                Ok(Err(e2)) => {
-                                    tracing::warn!(
-                                        target: "session",
-                                        error = %e2,
-                                        "agent rewind failed; leaving local journal intact"
-                                    );
-                                }
-                                Err(_) => {
-                                    tracing::warn!(
-                                        target: "session",
-                                        "agent rewind timed out; leaving local journal intact"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !store::drop_last_should_truncate_journal(agent_rewind_ok) {
-            return Err("agent rewind failed; local journal left intact".into());
-        }
+        let reset_agent = if !real_agent {
+            false
+        } else if let (Some(client), Some(sid), Some(target)) = (
+            acp,
+            agent_sid,
+            store::drop_last_user_prompt_exec_index(user_prompt_count),
+        ) {
+            rewind_agent(&client, &sid, target, user_prompt_count, false).await?
+                == RewindOutcome::NeedsFreshSession
+        } else {
+            true
+        };
 
         // Local journal: keep messages strictly before the last *prompt* user message.
         let cut = store::cut_index_before_last_user_prompt(&msgs);
         let kept = &msgs[..cut];
-        let reset_agent = real_agent && agent_rewind_ok.is_none();
         self.commit_rewind(&app_sid, rewind_fence, kept, reset_agent)
             .await?;
         let snap = self.snapshot();
@@ -353,107 +289,28 @@ impl SessionManager {
 
         let rewind_fence = RewindFence::capture(&app_sid, target_prompt_index.saturating_add(1));
 
-        let mut agent_ok = true;
-        let mut agent_error: Option<String> = None;
-
-        // Agent path only when this is the live session with a real ACP client.
-        if live_match && backend != "mock_acp" && !AcpClient::use_mock() {
-            if let (Some(client), Some(sid)) = (acp, agent_sid) {
-                match tokio::time::timeout(
-                    REWIND_AGENT_RPC_BUDGET,
-                    client.rewind_execute_for(&sid, target_prompt_index, restore_files),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        tracing::info!(
-                            target: "session",
-                            "rewind_to_prompt_index: agent rewound target={target_prompt_index}"
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        let mut mapped_ok = false;
-                        if let Some(have) = store::parse_agent_prompt_count_from_rewind_error(&e) {
-                            match store::map_host_rewind_index_to_agent(
-                                target_prompt_index,
-                                user_count,
-                                have,
-                            ) {
-                                Some(mapped) if mapped != target_prompt_index => {
-                                    tracing::warn!(
-                                        target: "session",
-                                        error = %e,
-                                        "agent rewind index {target_prompt_index} out of range (have {have}); retrying mapped {mapped}"
-                                    );
-                                    match tokio::time::timeout(
-                                        REWIND_AGENT_RPC_BUDGET,
-                                        client.rewind_execute_for(&sid, mapped, restore_files),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => {
-                                            mapped_ok = true;
-                                            tracing::info!(
-                                                target: "session",
-                                                "rewind_to_prompt_index: agent rewound mapped target={mapped}"
-                                            );
-                                        }
-                                        Ok(Err(e2)) => {
-                                            agent_ok = false;
-                                            agent_error = Some(e2);
-                                        }
-                                        Err(_) => {
-                                            agent_ok = false;
-                                            agent_error = Some("agent rewind timed out".into());
-                                        }
-                                    }
-                                }
-                                None => {
-                                    agent_ok = false;
-                                    agent_error = Some(
-                                        "turn exists only in reconstructed history after agent restart"
-                                            .into(),
-                                    );
-                                    mapped_ok = true; // skip generic failure log
-                                }
-                                Some(_) => {}
-                            }
-                        }
-                        if !mapped_ok {
-                            agent_ok = false;
-                            agent_error = Some(e.clone());
-                            tracing::warn!(
-                                target: "session",
-                                error = %e,
-                                "agent rewind failed; leaving local journal intact"
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        agent_ok = false;
-                        agent_error = Some("agent rewind timed out".into());
-                        tracing::warn!(
-                            target: "session",
-                            "agent rewind timed out; leaving local journal intact"
-                        );
-                    }
-                }
-            } else {
-                agent_ok = false;
-                agent_error = Some("agent not connected".into());
-            }
-        } else if !live_match {
-            agent_ok = false;
-            agent_error = Some("session not live; local journal only".into());
+        let outcome = if !live_match {
+            RewindOutcome::NeedsFreshSession
+        } else if backend == "mock_acp" || AcpClient::use_mock() {
+            RewindOutcome::Applied
+        } else if let (Some(client), Some(sid)) = (acp, agent_sid) {
+            rewind_agent(
+                &client,
+                &sid,
+                target_prompt_index,
+                user_count,
+                restore_files,
+            )
+            .await?
+        } else {
+            return Err("agent not connected".into());
+        };
+        if restore_files {
+            outcome.require_native()?;
         }
-
-        // A live agent that rejected rewind must keep the journal and the
-        // bubbles. Truncating anyway is how the next send answers the prompt
-        // the user just removed.
-        if live_match && !agent_ok {
-            return Err(agent_error
-                .unwrap_or_else(|| "agent rewind failed; local journal left intact".into()));
-        }
+        let agent_ok = outcome == RewindOutcome::Applied;
+        let agent_error =
+            (!agent_ok).then(|| "conversation rebuilt from local history".to_string());
 
         let kept = store::truncate_through_user_prompt(&msgs, target_prompt_index)?;
         let kept_count = kept.len();

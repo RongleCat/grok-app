@@ -1460,6 +1460,7 @@ impl SessionManager {
                             false,
                         ))
                         .await
+                        .and_then(crate::acp_client::RewindOutcome::require_native)
                         {
                             Ok(_) => {
                                 rewind_ok = Some(true);

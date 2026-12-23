@@ -2216,6 +2216,23 @@ pub fn set_session_pinned(id: &str, pinned: bool) -> Result<SessionMeta, String>
     })
 }
 
+/// A pending fork borrows its parent's agent id. Neither side can purge
+/// that history while the other still references it.
+pub fn exclusively_owned_agent(rows: &[SessionMeta], id: &str) -> Option<String> {
+    let row = rows
+        .iter()
+        .find(|row| row.id == id && !row.fork_agent_session)?;
+    let agent = row.agent_session_id.as_deref()?.trim();
+    if agent.is_empty()
+        || rows.iter().any(|other| {
+            other.id != id && other.agent_session_id.as_deref().map(str::trim) == Some(agent)
+        })
+    {
+        return None;
+    }
+    Some(agent.to_owned())
+}
+
 /// Drop a CLI session link that cannot represent the rewound journal.
 /// The next send starts a new agent session. Does not bump `updated_at`.
 pub fn clear_session_agent_link(id: &str) -> Result<SessionMeta, String> {
@@ -2772,14 +2789,10 @@ pub fn user_prompt_count(messages: &[ChatMessageStored]) -> u32 {
 /// ACP `targetPromptIndex` that keeps every prompt except the last one.
 ///
 /// TUI `/rewind` keeps the selected turn and drops after it. Drop-last therefore
-/// targets the previous prompt when `count > 1`, or `0` when editing the only
-/// prompt. `None` when there is nothing to rewind.
+/// targets the previous prompt when there are at least two turns. Clearing
+/// the only prompt requires a fresh session because index zero would keep it.
 pub fn drop_last_user_prompt_exec_index(user_prompt_count: u32) -> Option<u32> {
-    match user_prompt_count {
-        0 => None,
-        1 => Some(0),
-        n => Some(n - 2),
-    }
+    user_prompt_count.checked_sub(2)
 }
 
 /// Parse CLI `user prompt index out of range: X (have N)`.
@@ -2825,13 +2838,6 @@ pub fn cut_index_before_last_user_prompt(messages: &[ChatMessageStored]) -> usiz
         .find(|(_, m)| is_user_prompt_message(m))
         .map(|(i, _)| i)
         .unwrap_or(messages.len())
-}
-
-/// Drop-last may truncate the Host journal only when agent rewind was skipped
-/// (mock / disconnected) or succeeded. A failed live RPC must leave the journal
-/// untouched — otherwise UI edit-resend can destroy turns the agent never dropped.
-pub fn drop_last_should_truncate_journal(agent_rewind_ok: Option<bool>) -> bool {
-    !matches!(agent_rewind_ok, Some(false))
 }
 
 /// Fork a session: new journal + meta, same project.
@@ -5076,6 +5082,27 @@ mod tests {
     }
 
     #[test]
+    fn deleting_or_rewinding_a_pending_fork_never_purges_the_parent() {
+        let parent: SessionMeta = serde_json::from_value(serde_json::json!({
+            "id":"parent", "projectId":null, "title":"t", "agentSessionId":"shared",
+            "createdAt":"2020-01-01T00:00:00Z", "updatedAt":"2020-01-01T00:00:00Z",
+            "modelId":null, "archived":false, "pinned":false, "scheduled":false
+        }))
+        .unwrap();
+        let mut fork = parent.clone();
+        fork.id = "fork".into();
+        fork.fork_agent_session = true;
+        assert!(exclusively_owned_agent(std::slice::from_ref(&fork), "fork").is_none());
+        assert_eq!(
+            exclusively_owned_agent(std::slice::from_ref(&parent), "parent").as_deref(),
+            Some("shared")
+        );
+        let rows = [parent, fork];
+        assert!(exclusively_owned_agent(&rows, "parent").is_none());
+        assert!(exclusively_owned_agent(&rows, "fork").is_none());
+    }
+
+    #[test]
     fn session_meta_deserializes_without_worktree_fields() {
         let raw = r#"{
             "id":"s1","projectId":null,"title":"t",
@@ -5766,7 +5793,7 @@ mod tests {
     #[test]
     fn drop_last_exec_index_edges() {
         assert_eq!(drop_last_user_prompt_exec_index(0), None);
-        assert_eq!(drop_last_user_prompt_exec_index(1), Some(0));
+        assert_eq!(drop_last_user_prompt_exec_index(1), None);
         assert_eq!(drop_last_user_prompt_exec_index(2), Some(0));
     }
 
@@ -5793,13 +5820,6 @@ mod tests {
             parse_agent_prompt_count_from_rewind_error("method not found"),
             None
         );
-    }
-
-    #[test]
-    fn drop_last_keeps_journal_when_agent_rewind_fails() {
-        assert!(drop_last_should_truncate_journal(None));
-        assert!(drop_last_should_truncate_journal(Some(true)));
-        assert!(!drop_last_should_truncate_journal(Some(false)));
     }
 
     #[test]

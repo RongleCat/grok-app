@@ -2162,6 +2162,13 @@ pub fn forget_app_linked_cli_session(
     session_data_mode: &str,
 ) -> Result<(), String> {
     let _ = remember_deleted_cli_id(agent_session_id);
+    match crate::agent_proc_home::unified::forget(agent_session_id) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(target: "session", agent = %agent_session_id, %e, "native session still in use")
+        }
+    }
     if let Err(e) = delete_cli_session(agent_session_id, None, session_data_mode) {
         tracing::warn!(
             target: "session",

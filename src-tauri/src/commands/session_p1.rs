@@ -935,11 +935,7 @@ pub async fn session_delete(
     mgr: State<'_, Arc<SessionManager>>,
     id: String,
 ) -> Result<(), String> {
-    let agent_id = store::load_sessions_index()
-        .into_iter()
-        .find(|s| s.id == id)
-        .and_then(|m| m.agent_session_id)
-        .filter(|s| !s.trim().is_empty());
+    let agent_id = store::exclusively_owned_agent(&store::load_sessions_index(), &id);
     let mode = store::load_settings_async().await.session_data_mode;
 
     // Drop live / background / parked ACP first so Windows can remove the

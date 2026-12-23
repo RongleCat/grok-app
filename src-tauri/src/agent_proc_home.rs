@@ -21,6 +21,8 @@
 //! Callers hold `route_auth_lock` across canonical writes and `create`. The
 //! snapshot is immutable after that; nested tools inherit `GROK_HOME`.
 
+pub(crate) mod unified;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -95,7 +97,9 @@ fn populate(
     for entry in entries {
         let entry = entry.map_err(|e| format!("read agent home entry: {e}"))?;
         let name = entry.file_name();
-        if name == AUTH_FILE {
+        // A daemon includes process-local settings and sockets. Build 2
+        // selectively mounts its session store after the snapshot is sealed.
+        if name == AUTH_FILE || name == "daemon" || name == "agent-host" {
             continue;
         }
         let src = entry.path();
@@ -279,21 +283,24 @@ pub fn sealed_share_spawn_profile(base: &str) -> String {
     }
 }
 
-/// Write the Seatbelt grant for linked `sessions` / `memory` / `skills`.
-///
-/// `base_profile` is the profile the user asked for (`workspace`, `strict`,
-/// or a custom `app_ws_…` name). No-op for `off`. The file is the sealed
-/// copy only; the canonical home is not rewritten.
-pub fn install_sealed_share_grant(
+/// Keep Build 2 sessions outside the process home. Grant only the linked
+/// targets to a sandboxed process, leaving canonical sandbox.toml intact.
+pub fn prepare_session_storage(
     sealed: &Path,
     canonical: &Path,
     base_profile: &str,
+    version: Option<&str>,
 ) -> Result<(), String> {
+    let native = if version.is_some_and(crate::cli_unified::is_unified) {
+        unified::mount(sealed, base_profile)?
+    } else {
+        Vec::new()
+    };
     let base = base_profile.trim();
     if base.is_empty() || base.eq_ignore_ascii_case("off") {
         return Ok(());
     }
-    let paths = shared_dir_write_paths(canonical);
+    let paths = shared_dir_write_paths(canonical, native);
     let spawn_name = sealed_share_spawn_profile(base);
     let path = sealed.join("sandbox.toml");
     let existing = if path.is_file() {
@@ -311,10 +318,13 @@ pub fn install_sealed_share_grant(
     Ok(())
 }
 
-fn shared_dir_write_paths(canonical: &Path) -> Vec<String> {
+fn shared_dir_write_paths(canonical: &Path, native: Vec<PathBuf>) -> Vec<String> {
     let mut out = Vec::new();
-    for name in SHARED_DIR_NAMES {
-        let path = canonical.join(name);
+    for path in SHARED_DIR_NAMES
+        .iter()
+        .map(|d| canonical.join(d))
+        .chain(native)
+    {
         push_unique_path(&mut out, path.display().to_string());
         if let Ok(real) = path.canonicalize() {
             push_unique_path(&mut out, real.display().to_string());
@@ -541,7 +551,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn with_app_home<T>(f: impl FnOnce(PathBuf) -> T) -> T {
+    pub(super) fn with_app_home<T>(f: impl FnOnce(PathBuf) -> T) -> T {
         static TEST_LOCK: Mutex<()> = Mutex::new(());
         let _test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = crate::paths::APP_HOME_ENV_LOCK
@@ -565,7 +575,7 @@ mod tests {
         out
     }
 
-    fn canonical_with_config(root: &Path) -> PathBuf {
+    pub(super) fn canonical_with_config(root: &Path) -> PathBuf {
         let canonical = root.join("agent-home");
         fs::create_dir_all(canonical.join("sessions")).unwrap();
         fs::write(canonical.join("sessions").join("keep.txt"), b"session").unwrap();
@@ -877,8 +887,10 @@ mod tests {
             fs::create_dir_all(canonical.join("memory")).unwrap();
             fs::create_dir_all(canonical.join("skills")).unwrap();
             let sealed = create_from(&canonical, true, None).unwrap();
-            install_sealed_share_grant(&sealed, &canonical, "workspace").unwrap();
-            install_sealed_share_grant(&sealed, &canonical, "workspace").unwrap();
+            prepare_session_storage(&sealed, &canonical, "workspace", Some("grok 1.0.116"))
+                .unwrap();
+            prepare_session_storage(&sealed, &canonical, "workspace", Some("grok 1.0.116"))
+                .unwrap();
 
             let text = fs::read_to_string(sealed.join("sandbox.toml")).unwrap();
             assert!(text.contains("[profiles.grok_app_sealed_workspace]"));
@@ -976,7 +988,7 @@ extends = \"read-only\"
             let sealed = create_from(&canonical, true, None).unwrap();
             let toml_path = sealed.join("sandbox.toml");
             assert!(!toml_path.exists());
-            install_sealed_share_grant(&sealed, &canonical, "off").unwrap();
+            prepare_session_storage(&sealed, &canonical, "off", Some("grok 1.0.116")).unwrap();
             assert!(!toml_path.exists());
         });
     }

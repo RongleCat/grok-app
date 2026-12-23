@@ -578,7 +578,9 @@ impl Default for SpawnOptions {
 
 mod model_config;
 mod prompt_result;
+mod rewind;
 pub use prompt_result::PromptTurn;
+pub(crate) use rewind::RewindOutcome;
 mod spawn_flags;
 mod subagent_activity;
 use spawn_flags::apply_grok_build_proxy_env;
@@ -1195,19 +1197,18 @@ impl AcpClient {
                     ) {
                         warn!(%error, "could not apply private MCP preferences");
                     }
-                    if let Some(sb) = sandbox.as_ref() {
-                        if let Err(e) = crate::agent_proc_home::install_sealed_share_grant(
-                            &dir,
-                            &grok_home,
-                            &sb.profile,
-                        ) {
-                            crate::agent_proc_home::discard(&dir);
-                            drop(route_auth_guard);
-                            return Err(AgentError::new(
-                                AgentErrorCode::ConnectFailed,
-                                format!("failed to grant sealed session directories: {e}"),
-                            ));
-                        }
+                    if let Err(e) = crate::agent_proc_home::prepare_session_storage(
+                        &dir,
+                        &grok_home,
+                        sandbox.as_ref().map_or("off", |sb| sb.profile.as_str()),
+                        version_raw.as_deref(),
+                    ) {
+                        crate::agent_proc_home::discard(&dir);
+                        drop(route_auth_guard);
+                        return Err(AgentError::new(
+                            AgentErrorCode::ConnectFailed,
+                            format!("failed to prepare sealed session directories: {e}"),
+                        ));
                     }
                     Some(dir)
                 }
@@ -3317,43 +3318,18 @@ impl AcpClient {
             .await
     }
 
-    /// Truncate agent conversation to a user-prompt index (and optionally restore files).
-    /// Grok extension `x.ai/rewind/execute` — `targetPromptIndex` is 0-based user turn index.
-    ///
-    /// Semantics (TUI `/rewind`): discard everything **after** the selected turn.
-    /// For "edit last user message", pass the **previous** user-turn index, or when
-    /// editing the only user message use index `0` with a full clear via host journal.
-    /// Truncate agent conversation on the most recently bound session.
-    #[allow(dead_code)]
-    pub async fn rewind_execute(
-        &self,
-        target_prompt_index: u32,
-        restore_files: bool,
-    ) -> Result<Value, String> {
-        let sid = self
-            .agent_session_id
-            .lock()
-            .clone()
-            .ok_or_else(|| "no session".to_string())?;
-        self.rewind_execute_for(&sid, target_prompt_index, restore_files)
-            .await
-    }
-
     /// Truncate agent conversation on an explicit session (shared-process safe).
     ///
     /// Tries `x.ai/rewind/execute` then `_x.ai/rewind/execute` (stdio often
     /// registers the underscored ext-method, same as interject). Skips the RPC
     /// when `initialize` explicitly did not advertise rewind.
-    pub async fn rewind_execute_for(
+    pub(crate) async fn rewind_execute_for(
         &self,
         session_id: &str,
         target_prompt_index: u32,
         restore_files: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<RewindOutcome, String> {
         if self.rewind_supported.lock().as_ref() == Some(&false) {
-            // Phrase matches `rpc_looks_like_method_not_found` so callers
-            // (journal drop-last) take the clean unsupported path, not the
-            // last-turn fallback retry.
             return Err("rewind method not supported (not advertised by agent initialize)".into());
         }
         // Prefer conversation truncate; file restore is optional (edit-resend usually false).
@@ -3371,7 +3347,7 @@ impl AcpClient {
             match self.request(method, params.clone()).await {
                 Ok(v) => {
                     *self.rewind_supported.lock() = Some(true);
-                    return Ok(v);
+                    return RewindOutcome::decode(&v, target_prompt_index, restore_files);
                 }
                 Err(e) if rpc_looks_like_method_not_found(&e) => {
                     last_err = e;

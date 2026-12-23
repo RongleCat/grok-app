@@ -3,12 +3,15 @@
 
 Run manually with python3 scripts/test-provider-acp.py [--cli /path/to/grok].
 Use --app /path/to/grok-app to test a freshly built native hook (required on
-Windows). With --case pipe this needs only the binary, not the CLI or a relay.
+Windows except for --case resume). With --case pipe this needs only the binary.
+--case resume verifies native context after replacing the entire process home,
+both in the app's workspace sandbox and with the sandbox off.
 Each case uses an empty home, a temporary project and deterministic tool calls.
 No external inference endpoint, user settings or credentials are required.
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -24,7 +27,48 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOOKS = Path(__file__).resolve().parents[1] / "src-tauri" / "src" / "official_aux"
 HOOK_FLAG = "--grok-app-native-media-hook"
 TASK_CASES = ("parallel", "cancel")
-CASES = ("allow", "deny", "timeout") + TASK_CASES
+CASES = ("allow", "deny", "timeout", "resume") + TASK_CASES
+
+
+class Resume:
+    first = "Remember the local fixture apricot."
+    answer = "Recorded the local fixture, confirmation saffron."
+    follow_up = "What were the fixture and confirmation?"
+
+    def __init__(self):
+        self.messages = []
+
+    def respond(self, request):
+        self.messages = request["messages"]
+        return [], self.answer
+
+    def verify(self):
+        # Require distinct, ordered model messages. Replaying a journal as a
+        # single user prompt or starting an empty session cannot pass.
+        messages = iter(self.messages)
+        for role, text in (("user", self.first), ("assistant", self.answer), ("user", self.follow_up)):
+            if not any(m["role"] == role and text in str(m["content"]) for m in messages):
+                raise RuntimeError(f"Model request lacks the expected {role} message after load")
+
+
+def link_session_store(home, store, sandbox):
+    base = home / ("agent-host" if sandbox == "off" else f"daemon/run/{sandbox}")
+    base.mkdir(parents=True)
+    grants = []
+    for name in ("sessions", "session-writers", "session-leases"):
+        target = store / name
+        target.mkdir(parents=True, exist_ok=True)
+        grants.append(str(target))
+        link = base / name
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                           capture_output=True, check=True, timeout=10)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    if sandbox != "off":
+        (home / "sandbox.toml").write_text(
+            f'[profiles.{sandbox}]\nextends = "workspace"\nread_write = {json.dumps(grants)}\n',
+            encoding="utf-8")
 
 
 class Tasks:
@@ -100,7 +144,7 @@ class Tasks:
                 raise RuntimeError("Subagent output leaked across sessions")
 
 
-def relay(project, tasks):
+def relay(project, responder):
     """A scripted Chat Completions SSE stream. The CLI executes every tool."""
     target = str(project / "test.txt")
     calls = [
@@ -136,9 +180,9 @@ def relay(project, tasks):
 
             frame({"role": "assistant"})
             actions, content = [], "Local test complete."
-            if tasks and {"Read", "Write"} <= tools:
-                actions, content = tasks.respond(request)
-            elif not tasks and index < len(calls):
+            if responder and {"Read", "Write"} <= tools:
+                actions, content = responder.respond(request)
+            elif not responder and index < len(calls):
                 actions = [(f"call_{index}", *calls[index])]
                 self.server.step += 1
             for i, (call_id, name, arguments) in enumerate(actions):
@@ -165,7 +209,7 @@ def relay(project, tasks):
     return server
 
 
-def fixture(root, port, slow, app):
+def fixture(root, port, slow, app, sandbox=None):
     home = root / "grok"
     hooks = home / "hooks"
     hooks.mkdir(parents=True)
@@ -183,6 +227,10 @@ hooks = false
 [compat.cursor]
 hooks = false
 """, encoding="utf-8")
+
+    if sandbox:
+        link_session_store(home, root.parent / "store", sandbox)
+        return isolated_env(root, home)
 
     guard = hooks / "grok-app-block-native-imagine.py"
     commands = [{"type": "command", "timeout": 2, "failClosed": False}]
@@ -245,7 +293,7 @@ def check_pipe(app):
     print(f"PASS pipe — {len(samples)} native calls completed with stdin held open")
 
 
-def exercise(process, project, case, inbox, tasks):
+def exercise(process, project, case, inbox, tasks, resume_id=None):
     terminal = {}
     hooks_ok = timed_out = 0
     permissions = set()
@@ -294,7 +342,7 @@ def exercise(process, project, case, inbox, tasks):
                     allowed = call_id in ("task_0", "task_1") and metadata.get("name") == "spawn_subagent"
                 else:
                     allowed = call_id == "call_2" and tool.get("kind") == "edit"
-                if not allowed or call_id in permissions:
+                if case == "resume" or not allowed or call_id in permissions:
                     raise RuntimeError("Unexpected permission request")
                 permissions.add(call_id)
                 choice = "reject_once" if case == "deny" else "allow_once"
@@ -320,10 +368,25 @@ def exercise(process, project, case, inbox, tasks):
 
     call(1, "initialize", protocolVersion=1, clientCapabilities={},
          clientInfo={"name": "grok-app", "version": "test"})
-    sid = call(2, "session/new", cwd=str(project), mcpServers=[])["sessionId"]
+    if resume_id:
+        loaded = call(2, "session/load", sessionId=resume_id, cwd=str(project),
+                      mcpServers=[], _meta={"noReplay": True})
+        sid = loaded.get("sessionId", resume_id)
+        if sid != resume_id:
+            raise RuntimeError("session/load changed the session ID")
+    else:
+        sid = call(2, "session/new", cwd=str(project), mcpServers=[])["sessionId"]
     call(3, "session/set_model", sessionId=sid, modelId="localtest")
+    question = "Local integration test"
+    if case == "resume":
+        question = Resume.follow_up if resume_id else Resume.first
     result = call(4, "session/prompt", sessionId=sid,
-                  prompt=[{"type": "text", "text": "Local integration test"}])
+                  prompt=[{"type": "text", "text": question}])
+    if case == "resume":
+        returned_id = result.get("_meta", {}).get("sessionId", sid)
+        if not sid or result["stopReason"] != "end_turn" or returned_id != sid:
+            raise RuntimeError("Unexpected session identity or stop reason")
+        return sid
     if tasks:
         tasks.verify(sid, terminal, result, permissions)
         if tasks.cancel:
@@ -351,7 +414,28 @@ def exercise(process, project, case, inbox, tasks):
     print(f"PASS {case} — {reads} reads, {timed_out} timeouts, disk verified")
 
 
-def run(cli, case, app):
+@contextmanager
+def agent_process(args, project, env, graceful):
+    with subprocess.Popen(args, cwd=project, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        try:
+            yield child
+        finally:
+            if graceful:
+                child.stdin.close()  # Let the CLI flush the session and release writer locks.
+            else:
+                child.terminate()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                if graceful:
+                    raise
+        if graceful and child.returncode:
+            raise RuntimeError(f"CLI exited with status {child.returncode}")
+
+
+def run(cli, case, app, sandbox=None):
     with tempfile.TemporaryDirectory(prefix="grok acp ") as directory:
         root = Path(directory)
         project = root / "project"
@@ -360,22 +444,24 @@ def run(cli, case, app):
         (project / "test.txt").write_text("BEFORE", encoding="utf-8")
         inbox = Queue()
         tasks = Tasks(inbox, case == "cancel") if case in TASK_CASES else None
-        with relay(project, tasks) as server:
-            env = fixture(root, server.server_port, case == "timeout", app)
+        resume = Resume() if case == "resume" else None
+        with relay(project, tasks or resume) as server:
             Thread(target=server.serve_forever, daemon=True).start()
             try:
-                args = [cli, "--no-auto-update", "--trust", "--permission-mode", "default",
-                        "agent", "--no-leader", "--model", "localtest", "stdio"]
-                with subprocess.Popen(args, cwd=project, env=env, stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
-                    try:
-                        exercise(child, project, case, inbox, tasks)
-                    finally:
-                        child.terminate()
-                        try:
-                            child.wait(3)
-                        except subprocess.TimeoutExpired:
-                            child.kill()
+                args = [cli, "--no-auto-update", "--trust", "--permission-mode", "default"]
+                if sandbox:
+                    args += ["--sandbox", sandbox]
+                args += ["agent", "--no-leader", "--model", "localtest", "stdio"]
+                sid = None
+                for _ in range(2 if resume else 1):
+                    # Delete the old home before loading in the next process.
+                    with tempfile.TemporaryDirectory(dir=root) as private:
+                        env = fixture(Path(private), server.server_port, case == "timeout", app, sandbox)
+                        with agent_process(args, project, env, graceful=bool(resume)) as child:
+                            sid = exercise(child, project, case, Queue() if resume else inbox, tasks, sid)
+                if resume:
+                    resume.verify()
+                    print(f"PASS resume ({sandbox}) — same ID, prior turn and follow-up verified")
             finally:
                 if tasks:
                     tasks.release.set()
@@ -385,13 +471,13 @@ def run(cli, case, app):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", default="grok", help="Grok Build 2 executable")
-    parser.add_argument("--app", help="Freshly built Grok App binary (required on Windows)")
+    parser.add_argument("--app", help="Freshly built Grok App binary (for the native media hook)")
     parser.add_argument("--case", choices=CASES + ("pipe",), help="Run just one case")
     args = parser.parse_args()
     app = os.path.abspath(args.app) if args.app else None
     if app and not os.path.isfile(app):
         parser.error("Grok App binary not found")
-    if not app and (os.name == "nt" or args.case == "pipe"):
+    if not app and ((os.name == "nt" and args.case != "resume") or args.case == "pipe"):
         parser.error("--app is required for the native media hook")
     if app and args.case in (None, "pipe"):
         check_pipe(app)
@@ -401,4 +487,6 @@ if __name__ == "__main__":
     if not executable:
         parser.error("Grok Build CLI not found")
     for scenario in ([args.case] if args.case else CASES):
-        run(os.path.abspath(executable), scenario, app)
+        profiles = ("grok_app_sealed_workspace", "off") if scenario == "resume" else (None,)
+        for profile in profiles:
+            run(os.path.abspath(executable), scenario, app, profile)
