@@ -1011,10 +1011,17 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
         className="lobe-chat-auto-wake"
         key={m.id}
         id={m.id}
+        data-message-id={m.id}
         data-message-marker={m.marker}
         title={m.content.trim()}
       >
-        {preview}
+        {findQuery.trim() && findHitMessageIds?.has(m.id) ? (
+          <HighlightedText
+            text={findActive?.messageId === m.id ? m.content : preview}
+            query={findQuery}
+            activeOccurrence={findActive?.messageId === m.id ? findActive.occurrence : null}
+          />
+        ) : preview}
       </div>,
     );
   }

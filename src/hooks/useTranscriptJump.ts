@@ -46,15 +46,20 @@ export function useTranscriptJump({
     // Match the reading line used by the rail during free scroll.
     const inset = viewport.clientHeight * 0.28;
     const selector = `[data-message-id="${CSS.escape(id)}"]`;
-    const top = getRowOffsets?.()[index];
-    if (top != null && !viewport.querySelector(selector)) {
+    const positionWindow = (initial: boolean) => {
+      const top = getRowOffsets?.()[index];
+      if (top == null) return;
+      const desired = Math.max(0, top - inset);
+      const before = viewport.scrollTop;
+      if (!initial && Math.abs(before - desired) <= 2) return;
       const prev = viewport.style.scrollBehavior;
       viewport.style.scrollBehavior = "auto";
-      viewport.scrollTop = Math.max(0, top - inset);
+      viewport.scrollTop = desired;
       viewport.style.scrollBehavior = prev;
       // The browser can suppress a scroll event at the same position.
-      onViewportScroll();
-    }
+      if (initial || viewport.scrollTop !== before) onViewportScroll();
+    };
+    if (!viewport.querySelector(selector)) positionWindow(true);
 
     // A long jump can mount a shell first, then the measured row. The
     // virtualizer also flushes deferred height corrections on scroll idle.
@@ -62,7 +67,13 @@ export function useTranscriptJump({
     const alignRow = () => {
       if (scrollRef.current !== viewport) return false;
       const root = viewport.querySelector<HTMLElement>(selector);
-      if (!root) return false;
+      if (!root) {
+        // WebKit can clamp scrollTop between removing the old bottom
+        // spacers and inserting the top ones. Recheck on the next paint,
+        // within the original cancellable frame budget.
+        positionWindow(false);
+        return false;
+      }
       const mark = find ? root.querySelector('[data-find-mark="current"]') : null;
       const rect = (mark ?? root).getBoundingClientRect();
       const target = find

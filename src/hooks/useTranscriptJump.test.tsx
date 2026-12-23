@@ -65,6 +65,27 @@ describe("transcript navigation", () => {
     expect(setLocateTargetId.mock.calls.map(([id]) => id)).toEqual(["r1997", "r1891", "r999", "r0", null]);
   });
 
+  it("recovers a long forward search when spacer replacement clamps the scroll position", () => {
+    const { result, viewport } = setup();
+    act(() => { result.current.jump("r11"); });
+    act(() => { expect(result.current.jump("r1997", true)).toBe(true); });
+    const desired = viewport.scrollTop;
+    expect(desired).toBeGreaterThan(150000);
+    act(() => {
+      viewport.scrollTop = 410;
+      result.current.window.onViewportScroll();
+    });
+    expect(result.current.window.end).toBeLessThan(100);
+    act(() => { vi.advanceTimersByTime(16); });
+    expect(viewport.scrollTop).toBeCloseTo(desired);
+    expect(result.current.window.richEnd).toBeGreaterThan(1997);
+    viewport.innerHTML = '<div data-message-id="r1997"><mark data-find-mark="current"></mark></div>';
+    const mark = viewport.querySelector("mark")!;
+    mark.getBoundingClientRect = () => new DOMRect(0, desired + 197 - viewport.scrollTop, 40, 20);
+    act(() => { vi.advanceTimersByTime(800); });
+    expect(mark.getBoundingClientRect().top).toBeCloseTo(290);
+  });
+
   it("uses actual mark geometry in the current viewport and cancels stale frames on switch", () => {
     const { result, viewport, rerender, navLockUntilRef } = setup(false);
     viewport.innerHTML = '<div data-message-id="r3"><mark data-find-mark="current"></mark></div>';

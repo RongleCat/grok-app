@@ -411,6 +411,11 @@ html[data-chat-width="full"] .lobe-chat__inner,
   text-overflow: ellipsis;
 }
 
+.lobe-chat-auto-wake:has([data-find-mark="current"]) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .lobe-chat-interjection-tag {
   display: flex;
   align-items: center;
