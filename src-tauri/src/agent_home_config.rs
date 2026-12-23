@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::paths::{agent_config_toml, ensure_app_dirs};
 
-/// Serialize independent agent-home config writers (cascade sync + heal + prefs).
+/// Serialize independent agent-home writers and per-process config snapshots.
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Run `f` while holding the agent-home config write lock.
@@ -601,9 +601,18 @@ pub fn update_config_toml(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create agent-home: {e}"))?;
         }
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        let next = transform(&existing);
-        fs::write(&path, next).map_err(|e| format!("write config: {e}"))?;
+        let existing = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
+            Err(e) => return Err(format!("read config: {e}")),
+        };
+        let next = transform(existing.as_deref().unwrap_or_default());
+        // Foreground connects also sync prefs while prewarm is sealing a home.
+        // Skip redundant truncations. Keep the inode, permissions and symlinks
+        // on real changes; the snapshot reader holds this same lock.
+        if existing.as_ref() != Some(&next) {
+            fs::write(&path, next).map_err(|e| format!("write config: {e}"))?;
+        }
         Ok(path)
     })
 }
@@ -927,6 +936,23 @@ command = \"y\"
         assert!(path.ends_with("config.toml"));
         let disk = fs::read_to_string(&path).unwrap();
         assert_eq!(get_top_level_bool(&disk, "auto_wake_enabled"), Some(true));
+
+        // Repeated preference sync on connect must not truncate an unchanged
+        // file. Backdate first so even a coarse filesystem clock catches it.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        update_config_toml("independent", str::to_owned).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+
+        // Read failures must not silently discard the provider configuration.
+        fs::write(&path, [0xff]).unwrap();
+        assert!(update_config_toml("independent", |_| "new".into()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
 
         std::env::remove_var("GROK_APP_HOME");
         let _ = fs::remove_dir_all(&home);

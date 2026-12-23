@@ -13,6 +13,38 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+### Improved
+
+- Setup installs a verified build of Grok Build 2 by default.
+- Model menus distinguish matching names from different providers.
+- Advanced agent options stay folded until you open or search for them.
+- The task panel leaves more room for chat and keeps your place when you close details.
+
+**中文 · 优化**
+
+- 首次设置默认安装经过验证的 Grok Build 2。
+- 模型菜单会标明同名模型各自的提供商。
+- 代理的高级选项默认收起，搜索命中时自动展开。
+- 后台任务面板为对话留出更多空间，收起详情后仍可操作原来的任务。
+
+### Fixed
+
+- Reopening the last chat waits for your settings and conversation list to load.
+- New background replies keep your current search result in view.
+- Retrying the same session API request no longer duplicates queued messages.
+- New agents wait for permission settings to finish saving before loading them.
+- Updating a manually selected CLI no longer falls back to another installation.
+- Windows setup verifies the CLI signature even when PowerShell versions coexist.
+
+**中文 · 修复**
+
+- 启动时会先加载设置和会话列表，再恢复上次对话。
+- 后台回复到达时，当前搜索结果仍停留在视野内。
+- 同一条会话请求并发重试时，消息只排队一次。
+- 新启动的代理会等权限设置保存完成再读取配置。
+- 更新手动指定的 CLI 失败时，不会改为更新另一份安装。
+- 在 Windows 上同时安装多个 PowerShell 版本时也能正常验证 CLI 签名。
+
 ## [0.2.52] - 2026-12-24
 
 > **Highlight:** Grok Build 2 brings a live model catalog, while long chats and Windows hooks stay reliable.

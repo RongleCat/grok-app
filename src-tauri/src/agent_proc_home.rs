@@ -21,6 +21,7 @@
 //! Callers hold `route_auth_lock` across canonical writes and `create`. The
 //! snapshot is immutable after that; nested tools inherit `GROK_HOME`.
 
+mod config_snapshot;
 pub(crate) mod unified;
 
 use std::fs;
@@ -93,13 +94,15 @@ fn populate(
             fs::create_dir_all(&path).map_err(|e| format!("create {name}: {e}"))?;
         }
     }
+    config_snapshot::copy(canonical, dir)?;
     let entries = fs::read_dir(canonical).map_err(|e| format!("read agent home: {e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("read agent home entry: {e}"))?;
         let name = entry.file_name();
+        let config = config_snapshot::handled(&name, dir);
         // A daemon includes process-local settings and sockets. Build 2
         // selectively mounts its session store after the snapshot is sealed.
-        if name == AUTH_FILE || name == "daemon" || name == "agent-host" {
+        if config || name == AUTH_FILE || name == "daemon" || name == "agent-host" {
             continue;
         }
         let src = entry.path();
