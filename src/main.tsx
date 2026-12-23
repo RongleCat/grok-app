@@ -16,6 +16,7 @@ import "./styles/setup-wizard.css";
 // markdown math render (see src/lib/markdownMath.ts) so its fonts stay off
 // the boot critical path. scrollPerfDebug ships only in dev builds.
 import { detectAppPlatform } from "./lib/appPlatform";
+import { installMacTitlebarDrag } from "./lib/macTitlebarDrag";
 import { installWindowsDragInputGuard } from "./lib/windowsDragInputGuard";
 import {
   applyNativeWindowTheme,
@@ -131,6 +132,7 @@ applyOutputMotionToDocument(loadOutputMotionPref(localStorage));
 applyComposerMinRows(loadComposerMinRows(localStorage));
 // Windows WebView2: a page text-drag can stick input until the process restarts.
 installWindowsDragInputGuard();
+if ("__TAURI_INTERNALS__" in window) installMacTitlebarDrag();
 
 const petShell =
   typeof window !== "undefined" && isPetShellHash(window.location.hash);
