@@ -3,8 +3,8 @@
  * The task transcript stays closed until View transcript.
  * Distinct from the tool-step Tasks panel.
  */
-import { useEffect, useMemo, useState } from "react";
-import { IconClose } from "@/components/icons";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { IconChevronDown, IconChevronRight, IconClose } from "@/components/icons";
 import type { MessageKey } from "@/i18n";
 import { intlLocale } from "@/i18n";
 import * as api from "@/lib/api";
@@ -12,6 +12,7 @@ import {
   backgroundFleetEvents,
   clearFleetFocus,
   FLEET_DRAFT_ID,
+  focusFleetRow,
   noteFleetRowsForAutoOpen,
   setBackgroundTasksOpen,
   useBackgroundTasks,
@@ -54,9 +55,8 @@ function formatCount(locale: string, n: number): string {
 
 function formatElapsedMs(locale: string, ms: number | undefined): string | null {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return null;
-  const secs = Math.max(0, Math.round(ms / 1000));
-  if (secs <= 0) return formatStatDuration(1, locale).replace(/^1/, "0") || "0s";
-  return formatStatDuration(secs, locale);
+  if (ms < 1000) return `<${formatStatDuration(1, locale)}`;
+  return formatStatDuration(Math.round(ms / 1000), locale);
 }
 
 function workflowHead(
@@ -65,14 +65,6 @@ function workflowHead(
 ): { agentCount?: number; tokensUsed?: number } {
   if (run) return workflowHeaderStats(run);
   return { agentCount: row.agentCount, tokensUsed: row.tokens };
-}
-
-function formatElapsed(locale: string, row: FleetRow, nowMs: number): string | null {
-  const ms = fleetElapsedMs(row, nowMs);
-  if (ms == null || !Number.isFinite(ms)) return null;
-  const secs = Math.max(0, Math.round(ms / 1000));
-  if (secs <= 0) return formatStatDuration(1, locale).replace(/^1/, "0") || "0s";
-  return formatStatDuration(secs, locale);
 }
 
 export function BackgroundFleetList({
@@ -180,6 +172,7 @@ export function BackgroundFleetList({
             aria-expanded={finishedOpen}
             onClick={onToggleFinished}
           >
+            {finishedOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
             {tr("fleet.finishedCount", { n: finishedCount })}
           </button>
           {finishedOpen ? (
@@ -245,7 +238,9 @@ function FleetRowView({
   copiedPath: string | null;
   run?: WorkflowRunRecord;
 }) {
-  const elapsed = formatElapsed(locale, row, nowMs);
+  const elapsed = formatElapsedMs(locale, fleetElapsedMs(row, nowMs));
+  const transcriptId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
   const kindLabel =
     row.kind === "workflow"
       ? tr("fleet.kind.workflow")
@@ -262,13 +257,19 @@ function FleetRowView({
       }
       data-fleet-row={row.id}
       data-testid={`fleet-row-${row.id}`}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !showTranscript) return;
+        event.stopPropagation();
+        onView(row);
+        toggle.current?.focus({ preventScroll: true });
+      }}
     >
       <div className="chat-fleet__row-main">
         <span className={"agent-tasks__dot" + (row.running ? " agent-tasks__dot--running" : "")} />
         <div className="chat-fleet__copy">
           {header ? (
             <>
-              <div className="session-row__title">{row.title}</div>
+              <div className="session-row__title" title={row.title}>{row.title}</div>
               <div className="session-row__meta chat-fleet__stats">
                 <span className="chat-fleet__kind">{kindLabel}</span>
                 {elapsed ? <span data-testid={`fleet-elapsed-${row.id}`}>{elapsed}</span> : null}
@@ -299,11 +300,11 @@ function FleetRowView({
             </>
           ) : (
             <>
-              <div className="session-row__title">
+              <div className="session-row__title" title={row.title}>
                 <span className="chat-fleet__kind">{kindLabel}</span>
                 {row.title}
               </div>
-              <div className="session-row__meta">
+              <div className="session-row__meta chat-fleet__stats">
                 {elapsed ? <span>{elapsed}</span> : null}
                 {row.kind === "agent" ? (
                   <span data-testid={`fleet-model-${row.id}`}>
@@ -321,8 +322,15 @@ function FleetRowView({
         </div>
       </div>
       <div className="chat-fleet__actions">
-        <button type="button" className="chat-fleet__text-btn" onClick={() => onView(row)}>
-          {tr("fleet.view")}
+        <button
+          ref={toggle}
+          type="button"
+          className="chat-fleet__text-btn"
+          aria-expanded={showTranscript}
+          aria-controls={showTranscript ? transcriptId : undefined}
+          onClick={() => onView(row)}
+        >
+          {tr(showTranscript ? "tasks.collapse" : "fleet.view")}
         </button>
         {row.running ? (
           <button type="button" className="chat-fleet__text-btn" onClick={() => onStop(row)}>
@@ -333,7 +341,7 @@ function FleetRowView({
       {run && row.kind === "workflow" ? (
         <WorkflowPhases locale={locale} tr={tr} run={run} nowMs={nowMs} />
       ) : null}
-      {showTranscript ? <FleetTranscript row={row} tr={tr} onReveal={onReveal} onCopyPath={onCopyPath} copiedPath={copiedPath} /> : null}
+      {showTranscript ? <FleetTranscript id={transcriptId} row={row} tr={tr} onReveal={onReveal} onCopyPath={onCopyPath} copiedPath={copiedPath} /> : null}
     </li>
   );
 }
@@ -494,12 +502,14 @@ function agentDotClass(agent: WorkflowAgentRecord): string {
 }
 
 function FleetTranscript({
+  id,
   row,
   tr,
   onReveal,
   onCopyPath,
   copiedPath,
 }: {
+  id: string;
   row: FleetRow;
   tr: TFn;
   onReveal: (path: string) => void;
@@ -510,7 +520,7 @@ function FleetTranscript({
     row.prompt || row.summary || row.activity || row.lastLine || row.completion || row.outputFile,
   );
   return (
-    <div className="chat-fleet__transcript" data-testid={`fleet-transcript-${row.id}`}>
+    <div id={id} className="chat-fleet__transcript" tabIndex={0} data-testid={`fleet-transcript-${row.id}`}>
       {row.prompt ? (
         <>
           <p className="chat-fleet__section">{tr("fleet.viewPrompt")}</p>
@@ -677,6 +687,9 @@ export function BackgroundTasksPane({
 
   const runningCount = presented.rows.filter((row) => row.running).length;
   const onView = (row: FleetRow) => {
+    // Keep the toggle mounted when newer results push this row off the
+    // first page. Closing details must leave keyboard focus on that row.
+    focusFleetRow(sessionId, row.id);
     setDetailId((current) => (current === row.id ? null : row.id));
   };
   const onStop = (row: FleetRow) => {

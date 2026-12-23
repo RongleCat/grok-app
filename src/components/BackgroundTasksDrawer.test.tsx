@@ -101,6 +101,16 @@ describe("BackgroundFleetList", () => {
     expect(screen.getByText(tr("fleet.finishedCount", { n: 1 }))).toBeTruthy();
   });
 
+  it("groups sub-second time, model and tool count like workflow stats", () => {
+    list([{ id: "one", kind: "agent", running: false, title: "Check",
+      durationMs: 211, model: "localtest", toolCount: 0 }], { finishedOpen: true });
+    const model = screen.getByTestId("fleet-model-one");
+    const stats = model.closest(".chat-fleet__stats");
+    expect(stats?.firstElementChild?.textContent).toMatch(/^<1/);
+    expect(stats?.lastElementChild).toBe(screen.getByTestId("fleet-tools-one"));
+    expect(screen.getByTitle("Check").textContent).toContain("Check");
+  });
+
   it("keeps unknown tokens and phases blank and labels an agent with no model", () => {
     list([
       { id: "agent-1", kind: "agent", running: true, title: "Audit the decoder" },
@@ -349,6 +359,15 @@ describe("BackgroundTasksPane workflow file poll", () => {
     });
     expect(screen.getByTestId("fleet-transcript-long").textContent).toContain("Done");
     expect(screen.getAllByTestId(/^fleet-row-recent-/)).toHaveLength(32);
+    const transcript = screen.getByTestId("fleet-transcript-long");
+    const toggle = screen.getByText(tr("tasks.collapse"));
+    expect(toggle.getAttribute("aria-controls")).toBe(transcript.id);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    transcript.focus();
+    fireEvent.keyDown(transcript, { key: "Escape" });
+    expect(screen.queryByTestId("fleet-transcript-long")).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
     view.unmount();
   });
 
