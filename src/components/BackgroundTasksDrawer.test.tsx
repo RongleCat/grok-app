@@ -7,7 +7,9 @@ import { createT } from "@/i18n";
 import * as api from "@/lib/api";
 import type { FleetRow } from "@/lib/backgroundFleet";
 import {
+  focusFleetRow,
   forgetFleetAutoOpen,
+  pushFleetEvent,
   setBackgroundTasksOpen,
   setFleetChatContext,
 } from "@/lib/backgroundTasksStore";
@@ -24,6 +26,7 @@ function list(
     sessionBillTokens?: number;
     finishedOpen?: boolean;
     onToggleFinished?: () => void;
+    focusId?: string;
     detailId?: string | null;
     workflowByRowId?: ReadonlyMap<string, WorkflowRunRecord>;
   },
@@ -37,7 +40,7 @@ function list(
       nowMs={1_700_000_000_000}
       finishedOpen={extra?.finishedOpen ?? false}
       onToggleFinished={extra?.onToggleFinished ?? (() => undefined)}
-      focusId={null}
+      focusId={extra?.focusId ?? null}
       detailId={extra?.detailId ?? null}
       stopNote={null}
       onView={() => undefined}
@@ -50,7 +53,48 @@ function list(
   );
 }
 
+function tasks(count: number, running = false): FleetRow[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `${running ? "live" : "done"}-${i}`,
+    kind: "agent",
+    title: `Task ${i}`,
+    toolCallId: `call-${i}`,
+    running,
+  }));
+}
+
 describe("BackgroundFleetList", () => {
+  it("pages 376 finished tasks newest first without truncating running work", () => {
+    const rows = [...tasks(35, true), ...tasks(376)];
+    list(rows, { finishedOpen: true });
+    expect(screen.getByText(tr("fleet.finishedCount", { n: 376 }))).toBeTruthy();
+    expect(screen.getAllByTestId(/^fleet-row-live-/)).toHaveLength(35);
+    const page = screen.getAllByTestId(/^fleet-row-done-/);
+    expect(page).toHaveLength(32);
+    expect(page[0]).toBe(screen.getByTestId("fleet-row-done-375"));
+    expect(page[31]).toBe(screen.getByTestId("fleet-row-done-344"));
+    fireEvent.click(screen.getByText(tr("sidebar.showMore")));
+    expect(screen.getAllByTestId(/^fleet-row-done-/)).toHaveLength(64);
+    fireEvent.click(screen.getByText(tr("sidebar.showMore")));
+    expect(screen.getAllByTestId(/^fleet-row-done-/)).toHaveLength(96);
+    expect(screen.getAllByTestId(/^fleet-row-live-/)).toHaveLength(35);
+  });
+
+  it("uses completion time and keeps older focused and expanded rows without duplicates", () => {
+    const rows = tasks(52);
+    rows[2]!.endedAtMs = 5000;
+    rows[3]!.endedAtMs = 4000;
+    list(rows, { finishedOpen: true, focusId: "call-0", detailId: "done-1" });
+    const page = screen.getAllByTestId(/^fleet-row-done-/);
+    expect(page).toHaveLength(34);
+    expect(page[0]).toBe(screen.getByTestId("fleet-row-done-2"));
+    expect(screen.getByTestId("fleet-row-done-0").className).toContain("session-row--active");
+    expect(screen.getByTestId("fleet-transcript-done-1")).toBeTruthy();
+    fireEvent.click(screen.getByText(tr("sidebar.showMore")));
+    expect(screen.getAllByTestId(/^fleet-row-done-/)).toHaveLength(52);
+    expect(screen.queryByText(tr("sidebar.showMore"))).toBeNull();
+  });
+
   it("shows completed work without claiming the chat has no tasks", () => {
     list([{ id: "done", kind: "agent", running: false, title: "Finished" }]);
     expect(screen.queryByText(tr("fleet.empty"))).toBeNull();
@@ -286,6 +330,64 @@ describe("BackgroundTasksPane workflow file poll", () => {
     setBackgroundTasksOpen(false);
     setFleetChatContext(null, false);
     vi.restoreAllMocks();
+  });
+
+  it("keeps an open transcript visible when a long-running task finishes", () => {
+    vi.spyOn(api, "isTauri").mockReturnValue(false);
+    const sid = "detail-follow";
+    setFleetChatContext(sid, false);
+    setBackgroundTasksOpen(true);
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "long" });
+    const view = render(<BackgroundTasksPane locale="en" tr={tr} />);
+    fireEvent.click(screen.getByText(tr("fleet.view")));
+    expect(screen.getByTestId("fleet-transcript-long")).toBeTruthy();
+    act(() => {
+      for (let i = 0; i < 38; i++) {
+        pushFleetEvent(sid, "task_completed", { task_id: `recent-${i}` });
+      }
+      pushFleetEvent(sid, "task_completed", { task_id: "long", output: "Done" });
+    });
+    expect(screen.getByTestId("fleet-transcript-long").textContent).toContain("Done");
+    expect(screen.getAllByTestId(/^fleet-row-recent-/)).toHaveLength(32);
+    view.unmount();
+  });
+
+  it("resets the page on collapse or chat switch and respects dismissal of a focused task", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    vi.spyOn(api, "isTauri").mockReturnValue(false);
+    for (const sid of ["archive-a", "archive-b"]) {
+      setFleetChatContext(sid, false);
+      setBackgroundTasksOpen(true);
+      for (let i = 0; i < 70; i++) {
+        pushFleetEvent(sid, "task_completed", { task_id: `${sid}-${i}` });
+      }
+    }
+    setFleetChatContext("archive-a", false);
+    const view = render(<BackgroundTasksPane locale="en" tr={tr} />);
+    const toggle = () => fireEvent.click(screen.getByText(/^Finished \(/));
+    const more = () => fireEvent.click(screen.getByText(tr("sidebar.showMore")));
+    const rows = () => screen.queryAllByTestId(/^fleet-row-archive-/);
+    toggle();
+    more();
+    expect(rows()).toHaveLength(64);
+    toggle();
+    toggle();
+    expect(rows()).toHaveLength(32);
+    more();
+    act(() => setFleetChatContext("archive-b", false));
+    expect(rows()).toHaveLength(0);
+    toggle();
+    expect(rows()).toHaveLength(32);
+    toggle();
+    act(() => focusFleetRow("archive-b", "archive-b-0"));
+    expect(rows()).toHaveLength(33);
+    expect(screen.getByTestId("fleet-row-archive-b-0")).toBeTruthy();
+    toggle();
+    act(() => pushFleetEvent("archive-b", "task_completed", { task_id: "archive-b-70" }));
+    expect(rows()).toHaveLength(0);
+    act(() => focusFleetRow("archive-b", "archive-b-0"));
+    expect(screen.getByTestId("fleet-row-archive-b-0")).toBeTruthy();
+    view.unmount();
   });
 
   it("waits for slow scans and drops completions after switching chat", async () => {

@@ -42,6 +42,12 @@ import {
 
 type TFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
+const FINISHED_PAGE_SIZE = 32;
+
+function finishedTime(row: FleetRow): number {
+  return row.endedAtMs ?? (row.startedAtMs != null ? row.startedAtMs + (row.durationMs ?? 0) : 0);
+}
+
 function formatCount(locale: string, n: number): string {
   return new Intl.NumberFormat(intlLocale(locale)).format(n);
 }
@@ -104,8 +110,27 @@ export function BackgroundFleetList({
   copiedPath: string | null;
   workflowByRowId?: ReadonlyMap<string, WorkflowRunRecord>;
 }) {
+  const [finishedLimit, setFinishedLimit] = useState(FINISHED_PAGE_SIZE);
+  useEffect(() => {
+    if (!finishedOpen) setFinishedLimit(FINISHED_PAGE_SIZE);
+  }, [finishedOpen]);
   const running = rows.filter((row) => row.running);
-  const finished = rows.filter((row) => !row.running);
+  const finishedCount = rows.length - running.length;
+  // Fleet rows arrive in spawn order. Reverse first so equal or missing
+  // timestamps still put recent tasks first. Keep only the requested older
+  // rows mounted, without rendering every intermediate page to reach them.
+  const visibleFinished = finishedOpen
+    ? rows
+        .filter((row) => !row.running)
+        .reverse()
+        .sort((a, b) => finishedTime(b) - finishedTime(a))
+        .filter(
+          (row, i) =>
+            i < finishedLimit ||
+            row.id === detailId ||
+            (focusId != null && (row.id === focusId || row.toolCallId === focusId)),
+        )
+    : [];
   return (
     <div className="chat-fleet__list" data-testid="background-tasks">
       {sessionBillTokens != null && sessionBillTokens > 0 ? (
@@ -155,11 +180,11 @@ export function BackgroundFleetList({
             aria-expanded={finishedOpen}
             onClick={onToggleFinished}
           >
-            {tr("fleet.finishedCount", { n: finished.length })}
+            {tr("fleet.finishedCount", { n: finishedCount })}
           </button>
           {finishedOpen ? (
             <ul className="chat-fleet__rows">
-              {finished.map((row) => (
+              {visibleFinished.map((row) => (
                 <FleetRowView
                   key={row.id}
                   row={row}
@@ -177,6 +202,15 @@ export function BackgroundFleetList({
                 />
               ))}
             </ul>
+          ) : null}
+          {finishedOpen && visibleFinished.length < finishedCount ? (
+            <button
+              type="button"
+              className="chat-fleet__section chat-fleet__section-toggle"
+              onClick={() => setFinishedLimit((n) => n + FINISHED_PAGE_SIZE)}
+            >
+              {tr("sidebar.showMore")}
+            </button>
           ) : null}
         </div>
       )}
@@ -607,26 +641,37 @@ export function BackgroundTasksPane({
   }, [presented.rows, sessionId]);
 
   const anyRunning = presented.rows.some((row) => row.running);
+  const detailFinished =
+    detailId != null && presented.rows.some((row) => row.id === detailId && !row.running);
+  useEffect(() => {
+    // Keep a transcript the user is reading visible when its task settles.
+    if (detailFinished) setFinishedOpen(true);
+  }, [detailFinished]);
+
   useEffect(() => {
     if (!ui.open || !anyRunning) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [ui.open, anyRunning]);
 
+  // The activity clock rebuilds presented.rows every second. Only react to
+  // the focused task itself, so a refresh cannot undo a manual collapse.
+  const focused = ui.focusId
+    ? presented.rows.find((item) => item.id === ui.focusId || item.toolCallId === ui.focusId)
+    : undefined;
+  const focusedRowId = focused?.id;
+  const focusedFinished = focused != null && !focused.running;
   useEffect(() => {
-    if (!ui.open || !ui.focusId) return;
-    const row = presented.rows.find(
-      (item) => item.id === ui.focusId || item.toolCallId === ui.focusId,
-    );
-    if (row && !row.running) setFinishedOpen(true);
+    if (!ui.open || !focusedRowId) return;
+    if (focusedFinished) setFinishedOpen(true);
     const handle = window.requestAnimationFrame(() => {
       const node = document.querySelector(
-        `[data-fleet-row="${CSS.escape(row?.id || ui.focusId || "")}"]`,
+        `[data-fleet-row="${CSS.escape(focusedRowId)}"]`,
       );
       if (node instanceof HTMLElement) node.scrollIntoView({ block: "nearest" });
     });
     return () => window.cancelAnimationFrame(handle);
-  }, [ui.open, ui.focusId, presented.rows]);
+  }, [ui.open, ui.focusId, focusedRowId, focusedFinished]);
 
   if (!sessionId || !ui.open) return null;
 
@@ -681,6 +726,7 @@ export function BackgroundTasksPane({
       </header>
       <div className="chat-fleet-pane__body">
         <BackgroundFleetList
+          key={sessionId}
           rows={presented.rows}
           workflowByRowId={presented.byId}
           sessionBillTokens={fleet.sessionBillTokens}
@@ -688,7 +734,10 @@ export function BackgroundTasksPane({
           tr={tr}
           nowMs={nowMs}
           finishedOpen={finishedOpen}
-          onToggleFinished={() => setFinishedOpen((open) => !open)}
+          onToggleFinished={() => {
+            if (finishedOpen && focusedFinished) clearFleetFocus();
+            setFinishedOpen((open) => !open);
+          }}
           focusId={ui.focusId}
           detailId={detailId}
           stopNote={stopNote}

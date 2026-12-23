@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { refreshRewoundTranscript, resendAfterRewind } from "./sessionRewind";
+import { refreshRewoundTranscript, resendAfterRewind, rewindFailureMessage } from "./sessionRewind";
 import { sessionTranscriptStore as transcripts } from "./sessionTranscriptStore";
 
 const user = (id: string) => ({
@@ -90,4 +90,13 @@ describe("first-turn edit / regenerate after rewind (#1407)", () => {
     expect(connect).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledTimes(2);
   });
+});
+
+it("explains a missing file restore without claiming a successful conversation cut", () => {
+  const tr = (key: string) => key;
+  expect(rewindFailureMessage(tr, new Error("agent did not restore files"))).toBe(
+    "session.rewindFilesNotConfirmed",
+  );
+  expect(rewindFailureMessage(tr, "agent declined rewind")).toBe("session.rewindFailed");
+  expect(rewindFailureMessage(tr, "unknown detail")).toContain("unknown detail");
 });

@@ -95,6 +95,14 @@ event; UI also saves on dismiss/approve. On session open the UI loads chrome +
 state never carries a live `rpcId` — Approve waits for Build re-park. Sticky
 bar uses `planBar.resume` while `gateStale` / `awaitingAgentApproval`.
 
+**Long histories.** Show recent rewind points first, in groups of 32. Keep
+the original prompt index after sorting or filtering. Searching for `#999`
+matches the displayed number, not zero-based index 999. Only the actual
+latest point is disabled. The background panel keeps all active tasks
+visible and initially shows 32 completed tasks when expanded. A deep link
+or open transcript can reveal a specific older task without loading all
+intervening pages.
+
 **Check the rewind result.** Build 2.0.25 can return an RPC result with
 `success=false`, `mode=conversation_only` and no error. The original agent
 still has the removed turn in memory and on disk. A conversation-only cut

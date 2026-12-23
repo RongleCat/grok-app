@@ -6,6 +6,18 @@ import { cancelSessionJournalPoll } from "./sessionJournalPoll";
 import { withJournalLoadDeadline } from "./sessionJournalTimeout";
 import { sessionTranscriptStore as transcripts } from "./sessionTranscriptStore";
 
+export function rewindFailureMessage(
+  tr: (key: "session.rewindFailed" | "session.rewindFilesNotConfirmed") => string,
+  error: unknown,
+): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (reason === "agent did not restore files") return tr("session.rewindFilesNotConfirmed");
+  if (reason === "agent declined rewind" || reason === "agent rewound to a different prompt") {
+    return tr("session.rewindFailed");
+  }
+  return tr("session.rewindFailed") + ": " + reason;
+}
+
 /** Invalidate old reads only after the host committed the cut. */
 export function invalidateRewoundHistory(id: string, invalidateOpen: () => void): void {
   cancelSessionJournalPoll(id);

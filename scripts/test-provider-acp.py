@@ -449,7 +449,8 @@ def run(cli, case, app, sandbox=None):
             Thread(target=server.serve_forever, daemon=True).start()
             try:
                 args = [cli, "--no-auto-update", "--trust", "--permission-mode", "default"]
-                if sandbox:
+                # Match SandboxSpawnSpec, which omits the flag for the off profile.
+                if sandbox and sandbox != "off":
                     args += ["--sandbox", sandbox]
                 args += ["agent", "--no-leader", "--model", "localtest", "stdio"]
                 sid = None

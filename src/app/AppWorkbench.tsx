@@ -712,6 +712,7 @@ import {
   invalidateRewoundHistory,
   refreshRewoundTranscript,
   resendAfterRewind,
+  rewindFailureMessage,
 } from "@/lib/sessionRewind";
 import { useRewindComposerRestore } from "@/hooks/useRewindComposerRestore";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
@@ -8126,7 +8127,7 @@ export function AppWorkbench() {
         }
         await refreshSessions();
       } catch (e) {
-        const msg = tr("session.rewindFailed") + ": " + String(e);
+        const msg = rewindFailureMessage(tr, e);
         setRewindError(msg);
         showToast(msg, 4500);
       } finally {
@@ -8177,7 +8178,7 @@ export function AppWorkbench() {
         showToast(tr("session.rewindOk"));
         await refreshSessions();
       } catch (e) {
-        const msg = tr("session.rewindFailed") + ": " + String(e);
+        const msg = rewindFailureMessage(tr, e);
         setRewindError(msg);
         showToast(msg, 4500);
       } finally {
@@ -8247,7 +8248,7 @@ export function AppWorkbench() {
             return;
           }
         }
-        showToast(tr("session.rewindFailed") + ": " + String(e), 4500);
+        showToast(rewindFailureMessage(tr, e), 4500);
       }
     },
     [canRewindNow, showToast, tr],
@@ -11243,10 +11244,7 @@ export function AppWorkbench() {
               setMessages(priorMessages);
             }
             restoreEditFailure(sessionId);
-            showToast(
-              tr("session.rewindFailed") + ": " + String(e),
-              4500,
-            );
+            showToast(rewindFailureMessage(tr, e), 4500);
             return;
           }
         }
