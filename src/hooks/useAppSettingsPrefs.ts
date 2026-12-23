@@ -19,6 +19,7 @@ import { setComposerEditorKind } from "@/components/composer/editorPref";
 import { setDirectorSettingEnabled } from "@/lib/directorSetting";
 
 export function useAppSettingsPrefs() {
+  const [prefsHydrated, setPrefsHydrated] = useState(false);
   const [sessionDataMode, setSessionDataMode] = useState(
     DEFAULT_SESSION_DATA_MODE,
   );
@@ -156,6 +157,7 @@ export function useAppSettingsPrefs() {
   const hydrateFromSettings = useCallback(
     (settings: AppSettings, opts?: { fallbackCliPath?: string | null }) => {
       applySnapshot(parseAppSettingsPrefs(settings, opts));
+      setPrefsHydrated(true);
     },
     [applySnapshot],
   );
@@ -268,6 +270,7 @@ export function useAppSettingsPrefs() {
     setManualCliPath,
     composerEditor,
     setComposerEditor,
+    prefsHydrated,
     hydrateFromSettings,
   };
 }

@@ -9,6 +9,7 @@ import { useAppSettingsPrefs } from "./useAppSettingsPrefs";
 describe("useAppSettingsPrefs", () => {
   it("hydrateFromSettings writes clamped prefs without a host", () => {
     const { result } = renderHook(() => useAppSettingsPrefs());
+    expect(result.current.prefsHydrated).toBe(false);
     act(() => {
       result.current.hydrateFromSettings({
         theme: "dark",
@@ -27,6 +28,7 @@ describe("useAppSettingsPrefs", () => {
         lastSessionId: "sess-1",
       } satisfies AppSettings);
     });
+    expect(result.current.prefsHydrated).toBe(true);
     expect(result.current.sessionDataMode).toBe("independent");
     expect(result.current.manualCliPath).toBe("/bin/grok");
     expect(result.current.maxConcurrentAgents).toBe(12);

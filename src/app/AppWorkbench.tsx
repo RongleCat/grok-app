@@ -184,7 +184,7 @@ import {
   sandboxProfileLabelKey,
   type SandboxProfileId,
 } from "@/lib/sandboxProfile";
-import { shouldRestoreLastSession } from "@/lib/sessionRestore";
+import { useStartupSessionRestore } from "@/hooks/useStartupSessionRestore";
 import {
   planArchiveOlderThan,
   type ArchiveAgePlan,
@@ -964,7 +964,6 @@ export function AppWorkbench() {
   const [windowRoleReady, setWindowRoleReady] = useState(
     () => !api.isDesktopHost(),
   );
-  const secondaryOpenedRef = useRef(false);
   const {
     session,
     setSession,
@@ -1956,6 +1955,7 @@ export function AppWorkbench() {
     manualCliPath,
     setManualCliPath,
     hydrateFromSettings,
+    prefsHydrated,
   } = useAppSettingsPrefs();
   /** Last process_limit event for Settings / Reliability honesty (ids only). */
   const [lastProcessLimit, setLastProcessLimit] =
@@ -2000,7 +2000,6 @@ export function AppWorkbench() {
     notifyRef: voiceNotifyRef,
   });
   voiceStealsEscapeRef.current = voiceStealsEscapeNow;
-    const didRestoreLastRef = useRef(false);
   const [tasksPanelOpen, setTasksPanelOpen] = useState(false);
   const [agentDashboardOpen, setAgentDashboardOpen] = useState(false);
   const [taskBoardOpen, setTaskBoardOpen] = useState(false);
@@ -3581,7 +3580,10 @@ export function AppWorkbench() {
       window.clearTimeout(t);
       t = window.setTimeout(persist, 280);
     };
-    schedule();
+    // A slow CLI probe must not let the initial blank composer erase a
+    // saved draft. Real edits still schedule persistence immediately.
+    if (prefsHydrated || !api.isTauri() || getComposerDraft() || attachments.length ||
+      chatAttachments.length || quotes.length || goalMode) schedule();
     const unsub = composerDraftStore.subscribe(schedule);
     return () => {
       window.clearTimeout(t);
@@ -3623,81 +3625,24 @@ export function AppWorkbench() {
     };
   }, [attachments, chatAttachments, quotes, goalMode, session.sessionId]);
 
-  useEffect(() => {
-    if (appGate !== "ready") return;
-    if (didRestoreLastRef.current) return;
-    // Wait for window role so main does not restore last while a secondary
-    // deep-link is still resolving (or vice versa).
-    if (!windowRoleReady) return;
-    // Secondary / deep-link: open the focused session once list is ready.
-    // Prefer this over "reopen last session" so multi-window does not fight.
-    const deepFocus =
-      secondaryFocusSessionIdRef.current ||
-      parseSessionDeepLinkHash(
-        typeof window !== "undefined" ? window.location.hash : "",
-      );
-    // Secondary window or explicit deep-link hash → open that session first.
-    if (deepFocus && (isSecondaryWindowRef.current || secondaryFocusSessionId)) {
-      if (sessions.length === 0) {
-        // Wait until sessions load (another effect tick).
-        return;
-      }
-      didRestoreLastRef.current = true;
-      secondaryOpenedRef.current = true;
-      const row = sessions.find((s) => s.id === deepFocus);
-      if (row) {
-        void openSessionRef.current(row);
-      } else {
-        setLocalError(tr("session.openInNewWindowMissing"));
-      }
-      return;
-    }
-    if (!api.isTauri()) {
-      didRestoreLastRef.current = true;
-      // Browser / non-host: still restore orphan new-chat draft if any.
-      if (session.sessionId == null && viewingSessionIdRef.current == null) {
-        restoreComposerProjectDraft(projectDraftKey(activeProject?.id ?? null));
-      }
-      return;
-    }
-    // Main window only: reopen last session.
-    if (isSecondaryWindowRef.current) {
-      didRestoreLastRef.current = true;
-      return;
-    }
-    const id = shouldRestoreLastSession({
-      enabled: reopenLastSession,
-      workbenchReady: true,
-      lastSessionId,
-      sessions,
-      currentSessionId: session.sessionId,
-    });
-    didRestoreLastRef.current = true;
-    if (id) {
-      const row = sessions.find((s) => s.id === id);
-      if (row) {
-        void openSessionRef.current(row);
-        return;
-      }
-    }
-    // Default launch = new chat: restore per-project (or orphan) buffer.
-    if (session.sessionId == null && viewingSessionIdRef.current == null) {
-      restoreComposerProjectDraft(projectDraftKey(activeProject?.id ?? null));
-    }
-  }, [
-    appGate,
+  useStartupSessionRestore({
+    workbenchReady: appGate === "ready",
     windowRoleReady,
-    reopenLastSession,
-    lastSessionId,
+    desktop: api.isTauri(),
+    hydrated: prefsHydrated,
+    secondary: isSecondaryWindow,
+    focusId: secondaryFocusSessionId,
     sessions,
-    session.sessionId,
-    activeProject?.id,
-    applyComposerProjectDraft,
-    restoreComposerProjectDraft,
-    tr,
-    secondaryFocusSessionId,
-    isSecondaryWindow,
-  ]);
+    enabled: reopenLastSession,
+    lastSessionId,
+    hasUserSelection: () => !!(
+      session.sessionId || viewingSessionIdRef.current || activeProject?.id ||
+      getComposerDraft() || attachments.length || chatAttachments.length || quotes.length || goalMode
+    ),
+    open: (row) => { void openSessionRef.current(row); },
+    missing: () => setLocalError(tr("session.openInNewWindowMissing")),
+    restoreDraft: () => restoreComposerProjectDraft(projectDraftKey(null)),
+  });
 
   // HMR / remount: shell may keep the selected session while the journal
   // cache is empty. Re-open so the thread does not look like a failed empty chat.
