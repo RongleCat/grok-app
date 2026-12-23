@@ -141,7 +141,7 @@ export function messagesToMarkdown(
     }
   }
 
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return lines.join("\n").trim();
 }
 
 /**
@@ -179,7 +179,7 @@ export function sessionToMarkdown(input: SessionExportInput): string {
     lines.push("");
   }
 
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+  return lines.join("\n").trim() + "\n";
 }
 
 /** Safe download basename from a session title (no extension). */

@@ -27,6 +27,10 @@ External apps on this machine that need to **list chats and continue one by id**
 
 New chats in a project inherit that project's multi-root workspace so extra-root write is not bound only to the session that opened the modal (#1233).
 
+## Markdown chat export
+
+Copying chat messages as Markdown and exporting a session as Markdown preserve blank lines inside message bodies and thinking blocks, including fenced code.
+
 ## Problem
 
 Grok App keeps a **UI journal** (`~/.…/sessions/<appSessionId>/messages.json`) separate from the **Agent session** under `GROK_HOME` (`agent-home/sessions/<encoded-cwd>/<agentSessionId>/`).
