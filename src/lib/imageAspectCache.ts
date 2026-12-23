@@ -7,7 +7,7 @@
 import { isFusedQueryKeyPath } from "@/lib/pathNormalize";
 
 export const IMAGE_ASPECT_CACHE_STORAGE_KEY = "grok.imageAspectCache.v1";
-/** Cap disk entries (LRU by last-write). */
+/** Cap both memory and disk entries, including aliases, by last write. */
 export const IMAGE_ASPECT_CACHE_MAX = 500;
 
 export type ImageAspectStorage = {
@@ -27,12 +27,17 @@ function defaultStorage(): ImageAspectStorage {
   return { getItem: () => null, setItem: () => {} };
 }
 
+// An inline source can be the whole image. Blob URLs are document-local.
+function transientSource(value: string): boolean {
+  return /^\s*(?:data|blob):/i.test(value);
+}
+
 /** True when token looks like a local absolute filesystem path. */
 export function isLocalFsCacheKey(s: string): boolean {
   const t = s.trim();
   if (!t) return false;
   if (/^https?:\/\//i.test(t)) return false;
-  if (t.startsWith("data:") || t.startsWith("blob:")) return false;
+  if (transientSource(t)) return false;
   if (t.startsWith("asset:") || t.includes("asset.localhost")) return false;
   if (t.startsWith("media:") || t.includes("media.localhost")) return false;
   if (isFusedQueryKeyPath(t)) return false;
@@ -48,7 +53,8 @@ export function imageAspectCacheKey(src: string, path?: string): string {
   if (p && isLocalFsCacheKey(p)) return normalizeFsKey(p);
 
   const s = (src || "").trim();
-  if (!s) return p || "";
+  if (!s) return transientSource(p) ? "" : p;
+  if (transientSource(s)) return "";
 
   if (isLocalFsCacheKey(s)) return normalizeFsKey(s);
 
@@ -124,9 +130,15 @@ function hydrate(storage: ImageAspectStorage = defaultStorage()): void {
     if (!parsed || parsed.v !== 1 || !parsed.e || typeof parsed.e !== "object") {
       return;
     }
-    for (const [k, ent] of Object.entries(parsed.e)) {
-      if (!k || !ent || typeof ent.ar !== "number") continue;
-      if (!(ent.ar > 0) || !Number.isFinite(ent.ar)) continue;
+    // v1 writes newest first. Restore oldest first for Map eviction, even
+    // when migrating an oversized cache or several writes share a timestamp.
+    const rows = Object.entries(parsed.e)
+      .filter(([k, ent]) =>
+        k && !transientSource(k) && ent && Number.isFinite(ent.ar) && ent.ar > 0,
+      )
+      .sort(([, a], [, b]) => (b.ts || 0) - (a.ts || 0))
+      .slice(0, IMAGE_ASPECT_CACHE_MAX);
+    for (const [k, ent] of rows.reverse()) {
       memory.set(k, {
         ar: ent.ar,
         ts: typeof ent.ts === "number" ? ent.ts : 0,
@@ -145,24 +157,12 @@ function schedulePersist(storage: ImageAspectStorage = defaultStorage()): void {
   }, 400);
 }
 
-/** Write memory → localStorage (LRU trim). Exported for tests. */
+/** Write the already bounded entries newest first. Exported for tests. */
 export function flushImageAspectCache(
   storage: ImageAspectStorage = defaultStorage(),
 ): void {
   try {
-    const rows = [...memory.entries()].sort(
-      (a, b) => (b[1].ts || 0) - (a[1].ts || 0),
-    );
-    const e: Record<string, DiskEntry> = {};
-    for (const [k, ent] of rows.slice(0, IMAGE_ASPECT_CACHE_MAX)) {
-      e[k] = { ar: ent.ar, ts: ent.ts };
-    }
-    // Drop excess from memory so process does not grow forever.
-    if (rows.length > IMAGE_ASPECT_CACHE_MAX) {
-      for (const [k] of rows.slice(IMAGE_ASPECT_CACHE_MAX)) {
-        memory.delete(k);
-      }
-    }
+    const e = Object.fromEntries([...memory].reverse());
     const blob: DiskBlob = { v: 1, e };
     storage.setItem(IMAGE_ASPECT_CACHE_STORAGE_KEY, JSON.stringify(blob));
   } catch {
@@ -185,7 +185,7 @@ export function getImageAspect(
   // Fallback: raw path / src keys written by older sessions, then basename
   // so tick citations reserve the same card box before abs-path resolve.
   for (const k of [path, src]) {
-    if (!k) continue;
+    if (!k || transientSource(k)) continue;
     const hit =
       memory.get(k) ??
       memory.get(normalizeFsKey(k)) ??
@@ -206,6 +206,8 @@ export function setImageAspect(
   storage: ImageAspectStorage = defaultStorage(),
 ): void {
   if (!(ar > 0) || !Number.isFinite(ar)) return;
+  // Without a path, ImageUi's extra basename can itself be base64 content.
+  if (transientSource(src) && (!path || transientSource(path))) return;
   hydrate(storage);
   const ts = Date.now();
   const ent: DiskEntry = { ar, ts };
@@ -215,19 +217,25 @@ export function setImageAspect(
   if (path && isLocalFsCacheKey(path)) keys.add(normalizeFsKey(path));
   if (src && isLocalFsCacheKey(src)) keys.add(normalizeFsKey(src));
   for (const k of extraKeys) {
-    if (!k) continue;
+    if (!k || transientSource(k)) continue;
     if (isLocalFsCacheKey(k)) keys.add(normalizeFsKey(k));
     else keys.add(imageAspectCacheKey(k));
     const bn = imageAspectBasenameKey(k);
     if (bn) keys.add(bn);
   }
   for (const raw of [path, src]) {
-    const bn = raw ? imageAspectBasenameKey(raw) : "";
+    const bn = raw && !transientSource(raw) ? imageAspectBasenameKey(raw) : "";
     if (bn) keys.add(bn);
   }
   if (keys.size === 0) return;
   for (const k of keys) {
+    // Continuous decoding can keep postponing the debounced disk flush.
+    memory.delete(k);
     memory.set(k, ent);
+    if (memory.size > IMAGE_ASPECT_CACHE_MAX) {
+      const oldest = memory.keys().next().value;
+      if (oldest !== undefined) memory.delete(oldest);
+    }
   }
   schedulePersist(storage);
 }

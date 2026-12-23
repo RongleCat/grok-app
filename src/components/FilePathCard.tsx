@@ -183,7 +183,17 @@ function useFilePathCardBasenameOnly(): boolean {
   return basenameOnly;
 }
 
-export function FilePathCard({
+export function FilePathCard(props: FilePathCardProps) {
+  // A streamed markdown node can be reused for an entirely different file.
+  // Reset the button, overlay and resolution together, before the next paint.
+  const alias = props.sshAlias?.trim() || null;
+  const target = JSON.stringify([
+    props.path, props.absolutePath, props.projectPath, alias, props.kind ?? "file",
+  ]);
+  return <FilePathCardTarget key={target} {...props} sshAlias={alias} />;
+}
+
+function FilePathCardTarget({
   path,
   absolutePath,
   kind = "file",
@@ -205,37 +215,20 @@ export function FilePathCard({
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const isUrl = kind === "url" || isHttpUrl(path);
-  /**
-   * Seed from session resolve cache so virtual-list remounts do not flash
-   * plain code → card (layout thrash while scrolling).
-   */
-  const seedResolve = (): {
-    abs: string | null;
-    missing: boolean;
-    skipProbe: boolean;
-  } => {
-    if (isUrl) return { abs: null, missing: false, skipProbe: true };
-    if (absolutePath && isRealLocalAbsolutePath(absolutePath)) {
-      const cached = getCachedFileResolve(absolutePath, projectPath);
-      if (cached === null) return { abs: null, missing: true, skipProbe: true };
-      if (typeof cached === "string") {
-        return { abs: cached, missing: false, skipProbe: true };
-      }
-      // Optimistic abs hint — still verify once, but paint card-sized chrome.
-      return { abs: absolutePath, missing: false, skipProbe: false };
-    }
-    const cached = getCachedFileResolve(path, projectPath);
-    if (cached === null) return { abs: null, missing: true, skipProbe: true };
-    if (typeof cached === "string") {
-      return { abs: cached, missing: false, skipProbe: true };
-    }
-    return { abs: null, missing: false, skipProbe: false };
-  };
-  const seed = seedResolve();
-  /** Only set after host confirms a real on-disk path (or cache hit). */
-  const [resolvedAbs, setResolvedAbs] = useState<string | null>(seed.abs);
-  /** True after resolve finished with no openable file (render plain code). */
-  const [missing, setMissing] = useState(seed.missing);
+  const absoluteHint = absolutePath && isRealLocalAbsolutePath(absolutePath)
+    ? absolutePath
+    : null;
+  const cachePath = absoluteHint || path;
+  // undefined = pending, null = unavailable. Seed once so list remounts
+  // paint a known result immediately without probing on every stream tick.
+  const [resolvedAbs, setResolvedAbs] = useState<string | null | undefined>(() => {
+    if (isUrl || (sshAlias && !projectPath)) return null;
+    const cached = getCachedFileResolve(cachePath, projectPath, sshAlias);
+    if (cached !== undefined) return cached;
+    // Keep the local path-map fast path. SSH targets belong to one host.
+    return !sshAlias && absoluteHint ? absoluteHint : undefined;
+  });
+  const missing = resolvedAbs === null;
   const [busy, setBusy] = useState(false);
   const name = filePathCardDisplayLabel({
     basenameOnly,
@@ -249,13 +242,12 @@ export function FilePathCard({
    * Resolve a real on-disk absolute path (metadata only — never full file read).
    * Prefer absolute tokens first; relative uses host smart resolve without body.
    */
-  const resolveAbsolute = useCallback(async (): Promise<string | null> => {
+  const resolveAbsolute = useCallback(async (signal?: AbortSignal): Promise<string | null> => {
     if (isUrl) return null;
     if (resolvedAbs) return resolvedAbs;
 
     // CMS/site roots are never local files — do not probe the host.
     if (isSiteRootAbsolutePath(path) || isSiteRootAbsolutePath(absolutePath || "")) {
-      setMissing(true);
       return null;
     }
 
@@ -265,45 +257,29 @@ export function FilePathCard({
         ? normalizeLocalPathToken(absolutePath) || absolutePath
         : null;
 
-    const alias = sshAlias?.trim() || "";
-    if (alias && projectPath) {
+    if (sshAlias) {
+      if (!projectPath) return null;
       try {
         const hit = await resolveSshChatPath(
-          alias,
+          sshAlias,
           projectPath,
           absHint || pathNorm,
-          (a, p) => api.sshListDir(a, p),
+          (a, p) => signal?.aborted ? Promise.resolve({ ok: false }) : api.sshListDir(a, p),
         );
-        if (hit) {
-          setCachedFileResolve(path, projectPath, hit.abs);
-          setResolvedAbs(hit.abs);
-          setMissing(false);
-          return hit.abs;
-        }
+        return hit?.abs ?? null;
       } catch {
-        /* fall through to missing */
+        return null;
       }
-      setCachedFileResolve(path, projectPath, null);
-      setMissing(true);
-      return null;
     }
 
     if (!api.isTauri()) {
       // Browser preview: only absolute-looking tokens; no host smart open.
       if (absHint) {
-        setCachedFileResolve(path, projectPath, absHint);
-        setResolvedAbs(absHint);
-        setMissing(false);
         return absHint;
       }
       if (isRealLocalAbsolutePath(pathNorm) || isHomeRelativePath(pathNorm)) {
-        setCachedFileResolve(path, projectPath, pathNorm);
-        setResolvedAbs(pathNorm);
-        setMissing(false);
         return pathNorm;
       }
-      setCachedFileResolve(path, projectPath, null);
-      setMissing(true);
       return null;
     }
 
@@ -316,8 +292,6 @@ export function FilePathCard({
       isHomeRelativePath(pathNorm) ||
       isRealLocalAbsolutePath(pathNorm);
     if (!absHint && !multiSeg) {
-      setCachedFileResolve(path, projectPath, null);
-      setMissing(true);
       return null;
     }
 
@@ -351,6 +325,7 @@ export function FilePathCard({
 
     const seen = new Set<string>();
     for (const token of tokens) {
+      if (signal?.aborted) return null;
       if (!token || seen.has(token)) continue;
       if (isSiteRootAbsolutePath(token)) continue;
       seen.add(token);
@@ -361,9 +336,6 @@ export function FilePathCard({
           const list = await api.pathsClassify([token]);
           const e = list?.[0];
           if (e?.exists && !e.isDir && e.path) {
-            setCachedFileResolve(path, projectPath, e.path);
-            setResolvedAbs(e.path);
-            setMissing(false);
             return e.path;
           }
         } catch {
@@ -371,57 +343,31 @@ export function FilePathCard({
         }
       }
 
+      if (signal?.aborted) return null;
       // Metadata-only smart resolve — never fsOpenPath (full body) for cards.
       try {
         const r = await api.fsResolvePath(token, projectPath ?? null);
         if (r.absolutePath && !r.isDir) {
-          setCachedFileResolve(path, projectPath, r.absolutePath);
-          setResolvedAbs(r.absolutePath);
-          setMissing(false);
           return r.absolutePath;
         }
       } catch {
         /* try next token */
       }
     }
-    setCachedFileResolve(path, projectPath, null);
-    setMissing(true);
     return null;
   }, [absolutePath, isUrl, path, projectPath, resolvedAbs, sshAlias]);
 
-  // Verify once per token; cache makes scroll remounts instant (no plain→card).
   useEffect(() => {
-    if (isUrl) return;
-    if (missing) return;
-    // Cache hit (incl. known-missing) — do not re-probe on every remount.
-    const cached = getCachedFileResolve(
-      absolutePath && isRealLocalAbsolutePath(absolutePath)
-        ? absolutePath
-        : path,
-      projectPath,
-    );
-    if (cached === null) {
-      setMissing(true);
-      setResolvedAbs(null);
-      return;
-    }
-    if (typeof cached === "string") {
-      setResolvedAbs(cached);
-      setMissing(false);
-      return;
-    }
-    if (resolvedAbs) return;
-    let cancelled = false;
-    void resolveAbsolute().then((abs) => {
-      if (cancelled) return;
-      if (abs) setResolvedAbs(abs);
-      else setMissing(true);
+    if (resolvedAbs !== undefined) return;
+    const controller = new AbortController();
+    void resolveAbsolute(controller.signal).then((abs) => {
+      // An old request must not poison even a later revisit to this key.
+      if (controller.signal.aborted) return;
+      setCachedFileResolve(cachePath, projectPath, abs, sshAlias);
+      setResolvedAbs(abs);
     });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, projectPath, absolutePath, kind]);
+    return () => controller.abort();
+  }, [resolvedAbs, resolveAbsolute, cachePath, projectPath, sshAlias]);
 
   useEffect(() => {
     if (!detailsOpen) return;
@@ -443,7 +389,6 @@ export function FilePathCard({
     try {
       const abs = resolvedAbs || (await resolveAbsolute());
       if (!abs) {
-        setMissing(true);
         setResolvedAbs(null);
         onOpenError?.(filePathCardErrLabel(labels, "not_found"));
         return;
@@ -474,7 +419,7 @@ export function FilePathCard({
     try {
       const abs = resolvedAbs || (await resolveAbsolute());
       if (!abs) {
-        setMissing(true);
+        setResolvedAbs(null);
         onOpenError?.(filePathCardErrLabel(labels, "not_found"));
         return;
       }
@@ -506,7 +451,7 @@ export function FilePathCard({
     try {
       const abs = resolvedAbs || (await resolveAbsolute());
       if (!abs) {
-        setMissing(true);
+        setResolvedAbs(null);
         onOpenError?.(filePathCardErrLabel(labels, "not_found"));
         return;
       }

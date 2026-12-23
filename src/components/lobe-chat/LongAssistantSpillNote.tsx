@@ -12,8 +12,8 @@ import { FilePathCard } from "@/components/FilePathCard";
 import { revealInOsLabel } from "@/lib/appPlatform";
 import {
   getCachedSpillPath,
+  resolveSpillPath,
   safeSpillFileStem,
-  setCachedSpillPath,
   spillCacheKey,
   utf8ToBase64,
 } from "@/lib/longAssistantSpill";
@@ -41,39 +41,38 @@ export function LongAssistantSpillNote({
   onOpenError?: (message: string) => void;
 }) {
   const tr = useMemo(() => createT(locale), [locale]);
-  const key = spillCacheKey(messageId || "anon", fullText.length);
-  const [path, setPath] = useState<string | null>(
-    () => getCachedSpillPath(key) ?? null,
-  );
+  const settledText = streaming ? null : fullText;
+  const request = useMemo(() => {
+    if (!settledText?.trim()) return null;
+    const key = spillCacheKey(messageId ?? "", settledText);
+    return { key, cached: getCachedSpillPath(key), token: Symbol() };
+  }, [messageId, settledText]);
+  // Match on this render, before effect cleanup. A token avoids retaining
+  // a previous reply's full text in state when the row changes or streams.
+  const [saved, setSaved] = useState<{ token: symbol; path: string }>();
+  const path = request && saved?.token === request.token ? saved.path : request?.cached;
 
   useEffect(() => {
-    if (streaming) return;
-    if (!fullText.trim()) return;
-    const cached = getCachedSpillPath(key);
-    if (cached) {
-      setPath(cached);
-      return;
-    }
-    if (!api.isTauri()) return;
+    if (!request || !settledText || !api.isTauri()) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const entry = await api.saveTempAttachment(
-          utf8ToBase64(fullText),
-          `${safeSpillFileStem(messageId || "reply")}.txt`,
-          "text/plain",
-        );
-        if (cancelled || !entry?.path) return;
-        setCachedSpillPath(key, entry.path);
-        setPath(entry.path);
-      } catch {
-        /* keep preview + download fallback */
+    void resolveSpillPath(request.key, async () => {
+      const entry = await api.saveTempAttachment(
+        utf8ToBase64(settledText),
+        `${safeSpillFileStem(messageId || "reply")}.txt`,
+        "text/plain",
+      );
+      return entry?.path ?? "";
+    }).then((path) => {
+      if (!cancelled && path && path !== request.cached) {
+        setSaved({ token: request.token, path });
       }
-    })();
+    }).catch(() => {
+      /* keep preview + download fallback */
+    });
     return () => {
       cancelled = true;
     };
-  }, [streaming, fullText, key, messageId]);
+  }, [request, settledText, messageId]);
 
   const downloadLocal = () => {
     const blob = new Blob([fullText], { type: "text/plain;charset=utf-8" });
@@ -142,6 +141,7 @@ export function LongAssistantSpillNote({
       {path ? (
         <div className="lobe-chat-atts">
           <FilePathCard
+            key={path}
             path={path}
             absolutePath={path}
             projectPath={projectPath}

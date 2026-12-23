@@ -1,5 +1,7 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import {
+  IMAGE_ASPECT_CACHE_MAX,
+  IMAGE_ASPECT_CACHE_STORAGE_KEY,
   flushImageAspectCache,
   getImageAspect,
   imageAspectBasenameKey,
@@ -64,6 +66,55 @@ describe("imageAspectCacheKey", () => {
 });
 
 describe("get/setImageAspect", () => {
+  it("keeps inline image bytes out of cache keys and still caches a stable path", () => {
+    const s = memStorage();
+    const data = "data:image/png;base64,QUJDRA==";
+    setImageAspect(data, undefined, 2, ["png;base64,QUJDRA=="], s);
+    setImageAspect("blob:preview", undefined, 1, [], s);
+    expect(getImageAspect(data, undefined, s)).toBeNull();
+    setImageAspect(data, "/images/new.png", 3, [], s);
+    flushImageAspectCache(s);
+    const raw = s.getItem(IMAGE_ASPECT_CACHE_STORAGE_KEY);
+    expect(raw).not.toContain("QUJDRA==");
+    expect(raw).not.toContain("blob:preview");
+    resetImageAspectCacheForTests();
+    expect(getImageAspect(data, "/images/new.png", s)).toBe(3);
+  });
+
+  it("bounds memory during continuous writes before the persistence timer fires", () => {
+    const s = memStorage();
+    for (let i = 0; i < IMAGE_ASPECT_CACHE_MAX; i++) {
+      setImageAspect("/image-" + i, undefined, 1, [], s);
+    }
+    setImageAspect("/image-0", undefined, 2, [], s);
+    setImageAspect("/latest.png", undefined, 3, [], s);
+    expect(s.data.size).toBe(0);
+    expect(getImageAspect("/image-1", undefined, s)).toBeNull();
+    expect(getImageAspect("/image-2", undefined, s)).toBeNull();
+    expect(getImageAspect("/image-0", undefined, s)).toBe(2);
+    expect(getImageAspect("latest.png", undefined, s)).toBe(3);
+    flushImageAspectCache(s);
+    const saved = JSON.parse(s.getItem(IMAGE_ASPECT_CACHE_STORAGE_KEY)!);
+    expect(Object.keys(saved.e)).toHaveLength(IMAGE_ASPECT_CACHE_MAX);
+  });
+
+  it("hydrates only the newest valid entries, even from an oversized v1 cache", () => {
+    const s = memStorage();
+    const e = Object.fromEntries(
+      Array.from({ length: IMAGE_ASPECT_CACHE_MAX + 1 }, (_, i) => [
+        "/old-" + i, { ar: 1, ts: IMAGE_ASPECT_CACHE_MAX - i },
+      ]),
+    );
+    e["/invalid"] = { ar: -1, ts: 9999 };
+    s.setItem(IMAGE_ASPECT_CACHE_STORAGE_KEY, JSON.stringify({ v: 1, e }));
+    expect(getImageAspect("/old-" + IMAGE_ASPECT_CACHE_MAX, undefined, s)).toBeNull();
+    expect(getImageAspect("/old-0", undefined, s)).toBe(1);
+    const oldest = "/old-" + (IMAGE_ASPECT_CACHE_MAX - 1);
+    expect(getImageAspect(oldest, undefined, s)).toBe(1);
+    setImageAspect("/new", undefined, 2, [], s);
+    expect(getImageAspect(oldest, undefined, s)).toBeNull();
+  });
+
   it("returns null when empty", () => {
     const s = memStorage();
     expect(getImageAspect("/nope.png", undefined, s)).toBeNull();

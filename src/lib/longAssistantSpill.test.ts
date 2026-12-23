@@ -8,7 +8,7 @@ import {
   hugePlainTextToFile,
   previewLongAssistant,
   safeSpillFileStem,
-  setCachedSpillPath,
+  resolveSpillPath,
   shouldSpillHugePlainText,
   shouldSpillLongAssistant,
   spillCacheKey,
@@ -68,11 +68,47 @@ describe("longAssistantSpill", () => {
     expect(new TextDecoder().decode(bytes)).toBe(src);
   });
 
-  it("caches spill paths by message id + length", () => {
-    const key = spillCacheKey("abc-123", 9000);
+  it("distinguishes edits anywhere in the body and ids containing separators", async () => {
+    const edge = "a".repeat(8_000);
+    const key = spillCacheKey("a:b", edge + "甲" + edge);
+    await resolveSpillPath(key, async () => "original.txt");
+    expect(getCachedSpillPath(key)).toBe("original.txt");
+    expect(getCachedSpillPath(spillCacheKey("a:b", edge + "乙" + edge))).toBeUndefined();
+    expect(spillCacheKey("a:b", "c")).not.toBe(spillCacheKey("a", ":bc"));
+  });
+
+  it("retains recently reused replies when the 64-entry cache fills", async () => {
+    const key = (n: number) => spillCacheKey(String(n), "x".repeat(8000));
+    for (let i = 0; i < 64; i++) {
+      await resolveSpillPath(key(i), async () => i + ".txt");
+    }
+    expect(await resolveSpillPath(key(0), async () => "new.txt")).toBe("0.txt");
+    await resolveSpillPath(key(64), async () => "64.txt");
+    expect(getCachedSpillPath(key(0))).toBe("0.txt");
+    expect(getCachedSpillPath(key(1))).toBeUndefined();
+    expect(getCachedSpillPath(key(64))).toBe("64.txt");
+  });
+
+  it("bounds retained text and returns oversize paths without caching them", async () => {
+    const half = "中".repeat(512 * 1024);
+    const a = spillCacheKey("a", half);
+    const b = spillCacheKey("b", half);
+    const huge = spillCacheKey("c", half + half);
+    await resolveSpillPath(a, async () => "a.txt");
+    await resolveSpillPath(b, async () => "b.txt");
+    expect(getCachedSpillPath(a)).toBeUndefined();
+    expect(await resolveSpillPath(huge, async () => "huge.txt")).toBe("huge.txt");
+    expect(getCachedSpillPath(huge)).toBeUndefined();
+    expect(getCachedSpillPath(b)).toBe("b.txt");
+  });
+
+  it("never caches an empty host response or a failed write", async () => {
+    const key = spillCacheKey("id", "text");
+    await expect(resolveSpillPath(key, async () => { throw Error("failed"); }))
+      .rejects.toThrow("failed");
+    expect(await resolveSpillPath(key, async () => "")).toBe("");
     expect(getCachedSpillPath(key)).toBeUndefined();
-    setCachedSpillPath(key, "C:\\\\tmp\\\\assistant-abc.txt");
-    expect(getCachedSpillPath(key)).toBe("C:\\\\tmp\\\\assistant-abc.txt");
+    expect(await resolveSpillPath(key, async () => "ok.txt")).toBe("ok.txt");
   });
 
   it("names the paste file from the first line", () => {

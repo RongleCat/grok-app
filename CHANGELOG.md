@@ -15,6 +15,7 @@ See `docs/llm-wiki/release.md`.
 
 ### Improved
 
+- Long chats retain fewer file paths and image previews in memory.
 - Setup installs a verified build of Grok Build 2 by default.
 - Model menus distinguish matching names from different providers.
 - Settings search puts matching names and shortcuts ahead of mentions in help text.
@@ -23,6 +24,7 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 优化**
 
+- 长对话中会及时清理较早的文件路径和图片预览缓存。
 - 首次设置默认安装经过验证的 Grok Build 2。
 - 模型菜单会标明同名模型各自的提供商。
 - 搜索设置时，名称和别名匹配的选项排在仅说明文字匹配的选项前面。
@@ -31,6 +33,9 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 
+- File cards follow the current project and SSH host when a conversation changes.
+- Windows previews keep the correct file when a long reply changes without changing length.
+- Saving several attachments at once no longer overwrites files with the same name.
 - Long replies keep appearing as they stream, even when text arrives without pauses.
 - Chat history shows how long parallel agents worked even when they finished together.
 - New files inside a Windows project follow the same approval rules as existing files.
@@ -45,6 +50,9 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 修复**
 
+- 切换项目或 SSH 主机时，文件卡片会跟随当前路径更新。
+- Windows 上的长回复改写后，即使字数相同，预览文件也会更新。
+- 同时保存多个同名附件时，各自的内容都能保留。
 - 长回复连续生成时，正文会持续更新，不再停到结束才一次显示。
 - 多个子代理同时结束时，聊天记录也能显示实际工作时长。
 - Windows 项目内的新文件与已有文件遵循相同的授权规则。

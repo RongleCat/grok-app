@@ -55,24 +55,36 @@ pub async fn save_temp_attachment(
     suggested_name: Option<String>,
     mime: Option<String>,
 ) -> Result<PathEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_temp_attachment_sync(bytes_base64, suggested_name, mime)
+    })
+    .await
+    .map_err(|e| format!("attachment task: {e}"))?
+}
+
+fn save_temp_attachment_sync(
+    bytes_base64: String,
+    suggested_name: Option<String>,
+    mime: Option<String>,
+) -> Result<PathEntry, String> {
     use base64::Engine;
+    const MAX_BYTES: usize = 40 * 1024 * 1024;
     let raw = bytes_base64.trim();
-    // Accept data-URL prefix if present
-    let b64 = raw
-        .split(',')
-        .next_back()
-        .unwrap_or(raw)
-        .trim();
+    let b64 = raw.rsplit(',').next().unwrap_or(raw).trim();
+    // Bound the allocation before decoding a pasted data URL.
+    if b64.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err("attachment too large (max 40 MiB)".into());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("invalid base64: {e}"))?;
     if bytes.is_empty() {
         return Err("empty attachment payload".into());
     }
-    // Cap paste size at 40 MiB to avoid runaway memory
-    if bytes.len() > 40 * 1024 * 1024 {
+    if bytes.len() > MAX_BYTES {
         return Err("attachment too large (max 40 MiB)".into());
     }
+    drop(bytes_base64);
 
     let mime = mime.unwrap_or_default().to_lowercase();
     let ext = mime_to_ext(&mime).unwrap_or_else(|| {
@@ -87,23 +99,43 @@ pub async fn save_temp_attachment(
             .unwrap_or_else(|| "bin".into())
     });
 
-    let safe_name = sanitize_attachment_name(
-        suggested_name.as_deref(),
-        &ext,
-    );
-    let dir = crate::paths::attachments_paste_dir();
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-    let file_name = format!("{stamp}-{safe_name}");
-    let path = dir.join(&file_name);
-    std::fs::write(&path, &bytes).map_err(|e| format!("write attachment: {e}"))?;
+    let safe_name = sanitize_attachment_name(suggested_name.as_deref(), &ext);
+    save_paste_bytes(&safe_name, &bytes)
+}
 
-    let path_str = path.display().to_string();
+fn save_paste_bytes(name: &str, bytes: &[u8]) -> Result<PathEntry, String> {
+    let dir = crate::paths::attachments_paste_dir();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    write_new_attachment(&dir, &stamp, name, bytes).map_err(|e| format!("write attachment: {e}"))
+}
+
+/// Two simultaneous pastes or long replies can share a name and millisecond.
+/// Reserve each destination atomically, including across desktop windows.
+fn write_new_attachment(
+    dir: &std::path::Path,
+    stamp: &str,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathEntry> {
+    use std::io::Write;
+    let mut filename = format!("{stamp}-{name}");
+    let mut path = dir.join(&filename);
+    let mut file = match std::fs::File::create_new(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            filename = format!("{stamp}-{}-{name}", uuid::Uuid::new_v4().simple());
+            path = dir.join(&filename);
+            std::fs::File::create_new(&path)?
+        }
+        result => result?,
+    };
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(PathEntry {
-        path: path_str.clone(),
-        name: path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or(file_name),
+        path: path.display().to_string(),
+        name: filename,
         is_dir: false,
         exists: true,
     })
@@ -327,18 +359,7 @@ fn clipboard_paste_image_sync() -> Result<Option<PathEntry>, String> {
         return Err("attachment too large (max 40 MiB)".into());
     }
 
-    let dir = crate::paths::attachments_paste_dir();
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-    let file_name = format!("{stamp}-paste.png");
-    let path = dir.join(&file_name);
-    std::fs::write(&path, &png).map_err(|e| format!("write attachment: {e}"))?;
-
-    Ok(Some(PathEntry {
-        path: path.display().to_string(),
-        name: file_name,
-        is_dir: false,
-        exists: true,
-    }))
+    save_paste_bytes("paste.png", &png).map(Some)
 }
 
 /// Encode raw RGBA8 pixels as PNG (clipboard / paste path).
@@ -370,6 +391,39 @@ fn rgba_to_png_bytes(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>
 #[cfg(test)]
 mod clipboard_paste_tests {
     use super::rgba_to_png_bytes;
+
+    #[test]
+    fn simultaneous_pastes_never_overwrite_one_another() {
+        let root = std::env::temp_dir().join(format!("grok-paste-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let first = super::write_new_attachment(&root, "time", "reply.txt", b"original").unwrap();
+        assert_eq!(first.name, "time-reply.txt");
+        let saved = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0u8..12)
+                .map(|n| {
+                    let dir = &root;
+                    scope.spawn(move || {
+                        super::write_new_attachment(dir, "time", "reply.txt", &[n]).unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"original");
+        for (n, entry) in saved.iter().enumerate() {
+            assert!(entry.name.ends_with("-reply.txt"));
+            assert_eq!(std::fs::read(&entry.path).unwrap(), [n as u8]);
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 13);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn attachment_write_reports_non_collision_failures() {
+        let missing = std::env::temp_dir().join(format!("grok-missing-{}", uuid::Uuid::new_v4()));
+        let err = super::write_new_attachment(&missing, "time", "reply.txt", b"data").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn rgba_one_pixel_encodes_png_signature() {
@@ -447,12 +501,6 @@ fn sanitize_attachment_name(suggested: Option<&str>, ext: &str) -> String {
     if cleaned.len() > 64 {
         cleaned.truncate(64);
     }
-    let has_ext = std::path::Path::new(base)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case(ext))
-        .unwrap_or(false);
-    let _ = has_ext;
     format!("{cleaned}.{ext}")
 }
 

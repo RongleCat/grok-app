@@ -14,8 +14,6 @@ export const LONG_ASSISTANT_SPILL_CHARS = 8000;
 /** Characters kept in the live/preview markdown parse. */
 export const LONG_ASSISTANT_PREVIEW_CHARS = 800;
 
-const spillPathCache = new Map<string, string>();
-
 /** Windows WebView only — huge plain text in the composer or one bubble. */
 export function shouldSpillHugePlainText(
   length: number,
@@ -68,22 +66,65 @@ export function previewLongAssistant(
   return src.slice(0, cut).trimEnd() + "\n";
 }
 
-export function spillCacheKey(messageId: string, length: number): string {
-  return `${messageId}:${length}`;
+// Exact text equality, including edits in the middle of a reply. Build this
+// key only once the stream settles. Bound both row count and retained UTF-16
+// code units so a few very large replies cannot dominate the cache.
+const MAX_SPILL_PATHS = 64;
+const MAX_SPILL_UNITS = 1024 * 1024;
+const spillPathCache = new Map<string, string>();
+let spillUnits = 0;
+const pendingSpills = new Map<string, Promise<string>>();
+
+export function spillCacheKey(messageId: string, fullText: string): string {
+  return `${messageId.length}:${messageId}${fullText}`;
 }
 
 export function getCachedSpillPath(key: string): string | undefined {
   return spillPathCache.get(key);
 }
 
-export function setCachedSpillPath(key: string, path: string): void {
-  if (!key || !path) return;
+function rememberSpillPath(key: string, path: string): void {
+  const units = key.length + path.length;
+  if (!path || units > MAX_SPILL_UNITS) return;
+  while (spillPathCache.size >= MAX_SPILL_PATHS || spillUnits + units > MAX_SPILL_UNITS) {
+    const oldest = spillPathCache.entries().next().value;
+    if (!oldest) break;
+    spillPathCache.delete(oldest[0]);
+    spillUnits -= oldest[0].length + oldest[1].length;
+  }
   spillPathCache.set(key, path);
+  spillUnits += units;
+}
+
+/** A virtual row can unmount before the host responds. The save belongs to
+ * the reply, so all mounts share it and failures remain retryable. */
+export function resolveSpillPath(key: string, save: () => Promise<string>): Promise<string> {
+  const cached = spillPathCache.get(key);
+  if (cached) {
+    spillPathCache.delete(key);
+    spillPathCache.set(key, cached);
+    return Promise.resolve(cached);
+  }
+  const pending = pendingSpills.get(key);
+  if (pending) return pending;
+  const work = Promise.resolve()
+    .then(save)
+    .then((path) => {
+      if (pendingSpills.get(key) === work) rememberSpillPath(key, path);
+      return path;
+    })
+    .finally(() => {
+      if (pendingSpills.get(key) === work) pendingSpills.delete(key);
+    });
+  pendingSpills.set(key, work);
+  return work;
 }
 
 /** Test-only. */
 export function clearSpillPathCache(): void {
   spillPathCache.clear();
+  spillUnits = 0;
+  pendingSpills.clear();
 }
 
 /** UTF-8 → standard base64 for save_temp_attachment. */
