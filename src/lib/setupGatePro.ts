@@ -104,8 +104,6 @@ export type SetupGateErrorView = {
   titleKey: string;
   /** Optional secondary hint key (actionable recovery). */
   hintKey: string | null;
-  /** Show "Install without checksum" primary when true. */
-  offerUnverifiedInstall: boolean;
   /** Raw host/detail string (caller may display under the title). */
   detail: string;
   /** Cancelled OAuth / user dismiss — do not treat as hard failure toast. */
@@ -375,7 +373,7 @@ export function setupGateErrorHintKey(
 ): string | null {
   switch (kind) {
     case "checksum_missing":
-      return "setup.checksumMissingHint";
+      return "setup.manualHint";
     case "checksum_mismatch":
       return "setup.error.checksumMismatchHint";
     case "network":
@@ -404,20 +402,13 @@ export function setupGateErrorHintKey(
   }
 }
 
-/** True when the UI should offer "Install without checksum". */
-export function setupGateOfferUnverifiedInstall(
-  kind: SetupGateErrorKind,
-): boolean {
-  return kind === "checksum_missing";
-}
-
 export function setupGateErrorSilent(kind: SetupGateErrorKind): boolean {
   return kind === "cancelled";
 }
 
 export function setupGateErrorTone(kind: SetupGateErrorKind): SetupGateTone {
   if (kind === "cancelled") return "muted";
-  if (kind === "checksum_missing" || kind === "cli_too_old") return "warn";
+  if (kind === "cli_too_old") return "warn";
   if (kind === "account") return "warn";
   return "err";
 }
@@ -448,7 +439,6 @@ export function resolveSetupGateError(err: unknown): SetupGateErrorView {
     tone: setupGateErrorTone(kind),
     titleKey: setupGateErrorTitleKey(kind),
     hintKey: setupGateErrorHintKey(kind),
-    offerUnverifiedInstall: setupGateOfferUnverifiedInstall(kind),
     detail,
     silent: setupGateErrorSilent(kind),
   };

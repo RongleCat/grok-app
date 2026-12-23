@@ -1,10 +1,10 @@
 //! CLI update check via `grok update --check --json`.
 //!
 //! The 2.x CLI omits channel from check JSON. Use its local version banner.
-//! Plain updates preserve the current channel. The App's legacy installer
-//! is a fallback only for a missing binary or a known legacy installation.
+//! Plain updates preserve the current channel. Missing binaries use the
+//! current installer. Only known legacy installations use the old installer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ use crate::process_util;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+const CHANNEL_ENV: &str = "GROK_UPDATE_CHANNEL";
+const NO_AGENT_HOST_CHANNEL: &str =
+    r#"config defines no custom channel with binary = "agent-host""#;
 
 /// Known Grok Build CLI release channels from `grok update --check --json`.
 /// Do **not** invent extra channels — only map what the CLI documents.
@@ -402,10 +405,26 @@ fn merge_cli_banner(dto: &mut CliUpdateCheck, banner: Option<&str>) {
     }
 }
 
-fn allow_legacy_installer(found: bool, banner: Option<&str>, opts: &CliUpdateInstallOpts) -> bool {
-    opts.channel.is_none()
-        && opts.version.is_none()
-        && (!found || banner.map(cli_generation) == Some(CliGeneration::Legacy))
+#[derive(Debug, PartialEq, Eq)]
+enum InstallerFallback {
+    Fresh,
+    Legacy,
+}
+
+fn installer_fallback(
+    found: bool,
+    banner: Option<&str>,
+    opts: &CliUpdateInstallOpts,
+) -> Option<InstallerFallback> {
+    if opts.channel.is_some() || opts.version.is_some() {
+        None
+    } else if !found {
+        Some(InstallerFallback::Fresh)
+    } else if banner.map(cli_generation) == Some(CliGeneration::Legacy) {
+        Some(InstallerFallback::Legacy)
+    } else {
+        None
+    }
 }
 
 fn verify_switch(channel: Option<&str>, banner: Option<&str>) -> Result<(), String> {
@@ -442,6 +461,8 @@ pub async fn check_cli_update(manual_path: Option<String>) -> Result<CliUpdateCh
         Path::new(&path),
         &["update", "--check", "--json"],
         CHECK_TIMEOUT,
+        probe.version.as_deref(),
+        None,
     )
     .await?;
     let mut dto = parse_update_check_json(&output)?;
@@ -483,13 +504,21 @@ pub async fn install_cli_update(
     let manual = crate::store::load_settings().manual_cli_path;
     let args = build_update_args(&opts)?;
     let probe = probe_for_update(manual.clone()).await?;
-    let fallback = allow_legacy_installer(probe.found, probe.version.as_deref(), &opts);
+    let fallback = installer_fallback(probe.found, probe.version.as_deref(), &opts);
     let args_label = args.join(" ");
 
     if let Some(path) = probe.path.filter(|_| probe.found) {
         info!("cli_update_install: running `{path} {args_label}`");
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run_cli_with_timeout(Path::new(&path), &arg_refs, UPDATE_TIMEOUT).await {
+        match run_cli_with_timeout(
+            Path::new(&path),
+            &arg_refs,
+            UPDATE_TIMEOUT,
+            probe.version.as_deref(),
+            opts.channel.as_deref(),
+        )
+        .await
+        {
             Ok(stdout) => {
                 crate::models_catalog::invalidate_unified();
                 let after = probe_for_update(manual).await?;
@@ -509,16 +538,19 @@ pub async fn install_cli_update(
                     checksum_verified: None,
                 });
             }
-            Err(e) if !fallback => return Err(format!("grok {args_label} failed: {e}")),
+            Err(e) if fallback.is_none() => return Err(format!("grok {args_label} failed: {e}")),
             Err(e) => warn!("cli_update_install: legacy update failed ({e}), using installer"),
         }
-    } else if !fallback {
-        return Err("Grok Build CLI not found — install or set the path under Runtime".into());
     }
 
+    let fallback = fallback.ok_or_else(|| {
+        "Grok Build CLI not found — install or set the path under Runtime".to_string()
+    })?;
     info!("cli_update_install: using cli_install trust-chain");
-    let allow = crate::store::load_settings().allow_unverified_cli_install;
-    let result = cli_install::install_cli_latest(app, allow).await?;
+    let result = match fallback {
+        InstallerFallback::Fresh => cli_install::install_cli_latest(app).await?,
+        InstallerFallback::Legacy => cli_install::install_legacy_cli(app).await?,
+    };
     let mut s = crate::store::load_settings();
     s.last_cli_checksum_verified = result.checksum_verified;
     let _ = crate::store::save_settings(&s);
@@ -545,16 +577,103 @@ fn extract_version_hint(stdout: &str) -> Option<String> {
     None
 }
 
+// A config pin such as [cli] channel = "alpha" can produce the same
+// diagnostic as an empty home. An environment override would outrank it.
+fn config_selects_channel(text: &str) -> bool {
+    use crate::agent_home_config::{assignment_key, parse_table_header};
+    let mut section = None;
+    for line in text.lines() {
+        if let Some((_, name)) = parse_table_header(line) {
+            section = Some(name.trim_matches(['"', '\'']));
+        } else if let Some(key) = assignment_key(line) {
+            let key = key.replace([' ', '\t', '"', '\''], "");
+            match (section, key.as_str()) {
+                (Some("cli"), "channel") | (None, "cli.channel") => return true,
+                // Keep inline CLI tables under the CLI's control.
+                (None, "cli") => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn channel_unspecified(home: &Path) -> bool {
+    ["config.toml", "managed_config.toml", "requirements.toml"]
+        .iter()
+        .all(|name| {
+            let path = home.join(name);
+            match std::fs::metadata(&path) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.len() <= crate::agent_config_view::MAX_CONFIG_TOML_BYTES =>
+                {
+                    std::fs::read_to_string(path).is_ok_and(|text| !config_selects_channel(&text))
+                }
+                _ => false,
+            }
+        })
+}
+
+// A directly installed 2.x agent-host can lack an updater channel. Retry
+// once with the built-in feed only for that precise error, leaving the
+// command line, shared config and parent process environment untouched.
+async fn with_update_channel<F: std::future::Future<Output = Result<String, String>>>(
+    banner: Option<&str>,
+    requested_channel: Option<&str>,
+    env_pinned: bool,
+    home: PathBuf,
+    mut run: impl FnMut(Option<&'static str>) -> F,
+) -> Result<String, String> {
+    let result = run(None).await;
+    if requested_channel.is_none()
+        && !env_pinned
+        && matches!(&result, Err(error) if error.contains(NO_AGENT_HOST_CHANNEL))
+        && banner
+            .and_then(cli_probe::extract_version_token)
+            .is_some_and(|v| v.starts_with("2."))
+        && tokio::task::spawn_blocking(move || channel_unspecified(&home))
+            .await
+            .unwrap_or(false)
+    {
+        return run(Some("unified")).await;
+    }
+    result
+}
+
 async fn run_cli_with_timeout(
     bin: &Path,
     args: &[&str],
     timeout: Duration,
+    banner: Option<&str>,
+    channel: Option<&str>,
+) -> Result<String, String> {
+    let env_pinned = std::env::var_os(CHANNEL_ENV).is_some();
+    let home = std::env::var_os("GROK_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| process_util::user_home().join(".grok"));
+    with_update_channel(banner, channel, env_pinned, home, |fallback| {
+        run_cli_once(bin, args, timeout, fallback)
+    })
+    .await
+}
+
+async fn run_cli_once(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    fallback: Option<&str>,
 ) -> Result<String, String> {
     let args_label = args.join(" ");
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     process_util::apply_cli_env_tokio(&mut cmd);
     crate::proxy::apply_to_tokio_command(&mut cmd);
+    if let Some(channel) = fallback {
+        cmd.env(CHANNEL_ENV, channel);
+    }
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| format!("grok {args_label} timed out after {}s", timeout.as_secs()))?
@@ -585,353 +704,4 @@ async fn run_cli_with_timeout(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE_UP_TO_DATE: &str = r#"{
-  "currentVersion": "0.2.111",
-  "latestVersion": "0.2.111",
-  "updateAvailable": false,
-  "installer": "internal",
-  "channel": "stable",
-  "autoUpdate": true,
-  "error": null
-}"#;
-
-    const SAMPLE_AVAILABLE: &str = r#"{"currentVersion":"0.2.100","latestVersion":"0.2.111","updateAvailable":true,"installer":"internal","channel":"stable","autoUpdate":true,"error":null}"#;
-
-    #[test]
-    fn parse_up_to_date_sample() {
-        let d = parse_update_check_json(SAMPLE_UP_TO_DATE).unwrap();
-        assert_eq!(d.current_version, "0.2.111");
-        assert_eq!(d.latest_version, "0.2.111");
-        assert!(!d.update_available);
-        assert_eq!(d.channel.as_deref(), Some("stable"));
-        assert_eq!(d.installer.as_deref(), Some("internal"));
-        assert_eq!(d.auto_update, Some(true));
-        assert!(d.error.is_none());
-    }
-
-    #[test]
-    fn parse_update_available_sample() {
-        let d = parse_update_check_json(SAMPLE_AVAILABLE).unwrap();
-        assert!(d.update_available);
-        assert_eq!(d.current_version, "0.2.100");
-        assert_eq!(d.latest_version, "0.2.111");
-    }
-
-    #[test]
-    fn parse_tolerates_log_prefix() {
-        let raw = format!("checking…\n{SAMPLE_AVAILABLE}\n");
-        let d = parse_update_check_json(&raw).unwrap();
-        assert!(d.update_available);
-    }
-
-    #[test]
-    fn parse_snake_case_keys() {
-        let raw = r#"{"current_version":"1.0.0","latest_version":"1.1.0","update_available":true}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert!(d.update_available);
-        assert_eq!(d.latest_version, "1.1.0");
-    }
-
-    #[test]
-    fn parse_infers_available_when_flag_missing() {
-        let raw = r#"{"currentVersion":"1.0.0","latestVersion":"1.0.1"}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert!(d.update_available);
-    }
-
-    #[test]
-    fn parse_rejects_empty() {
-        assert!(parse_update_check_json("  ").is_err());
-        assert!(parse_update_check_json("not json").is_err());
-    }
-
-    #[test]
-    fn parse_accepts_short_aliases_latest_and_current() {
-        let raw = r#"{"current":"0.2.100","latest":"0.2.111","updateAvailable":true}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert_eq!(d.current_version, "0.2.100");
-        assert_eq!(d.latest_version, "0.2.111");
-        assert!(d.update_available);
-    }
-
-    #[test]
-    fn parse_soft_fills_missing_latest_from_current() {
-        // Incomplete payload without latestVersion still yields a usable DTO.
-        let raw = r#"{"currentVersion":"0.2.117","updateAvailable":false}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert_eq!(d.current_version, "0.2.117");
-        assert_eq!(d.latest_version, "0.2.117");
-        assert!(!d.update_available);
-        assert!(d.error.is_none());
-    }
-
-    #[test]
-    fn parse_preserves_cli_error_when_latest_missing() {
-        let raw = r#"{"currentVersion":"0.2.117","error":"fetch failed"}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert_eq!(d.latest_version, "0.2.117");
-        assert_eq!(d.error.as_deref(), Some("fetch failed"));
-    }
-
-    #[test]
-    fn parse_surfaces_cli_error_when_versions_absent() {
-        let raw = r#"{"error":"hub error: neither $GROK_HOME nor $HOME is set"}"#;
-        let err = parse_update_check_json(raw).unwrap_err();
-        assert!(err.contains("neither $GROK_HOME nor $HOME is set"));
-    }
-
-    #[test]
-    fn parse_coerces_numeric_version_tokens() {
-        let raw = r#"{"currentVersion":1,"latestVersion":2,"updateAvailable":true}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert_eq!(d.current_version, "1");
-        assert_eq!(d.latest_version, "2");
-    }
-
-    #[test]
-    fn extract_json_object_from_mixed() {
-        let s = "info: start\n{\"a\":1}\n";
-        assert_eq!(extract_json_object(s), Some("{\"a\":1}"));
-    }
-
-    #[test]
-    fn parse_cli_channel_known_and_unknown() {
-        assert_eq!(parse_cli_channel(Some("stable")), CliReleaseChannel::Stable);
-        assert_eq!(parse_cli_channel(Some("ALPHA")), CliReleaseChannel::Alpha);
-        assert_eq!(
-            parse_cli_channel(Some("  alpha  ")),
-            CliReleaseChannel::Alpha
-        );
-        assert_eq!(parse_cli_channel(None), CliReleaseChannel::Unknown);
-        assert_eq!(parse_cli_channel(Some("")), CliReleaseChannel::Unknown);
-        assert_eq!(parse_cli_channel(Some("beta")), CliReleaseChannel::Unknown);
-        assert_eq!(
-            parse_cli_channel(Some("nightly")),
-            CliReleaseChannel::Unknown
-        );
-    }
-
-    #[test]
-    fn parse_drops_unknown_channel_field() {
-        let raw = r#"{"currentVersion":"0.2.117","latestVersion":"0.2.117","updateAvailable":false,"channel":"nightly"}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert!(d.channel.is_none());
-    }
-
-    #[test]
-    fn parse_normalizes_alpha_channel() {
-        let raw = r#"{"currentVersion":"0.2.117","latestVersion":"0.2.118-alpha.1","updateAvailable":true,"channel":"Alpha"}"#;
-        let d = parse_update_check_json(raw).unwrap();
-        assert_eq!(d.channel.as_deref(), Some("alpha"));
-    }
-
-    #[test]
-    fn build_update_args_plain_and_force() {
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts::default()).unwrap(),
-            vec!["update"]
-        );
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts {
-                force: true,
-                ..Default::default()
-            })
-            .unwrap(),
-            vec!["update", "--force-reinstall"]
-        );
-    }
-
-    #[test]
-    fn build_update_args_channel_switch() {
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts {
-                channel: Some("alpha".into()),
-                ..Default::default()
-            })
-            .unwrap(),
-            vec!["update", "--alpha"]
-        );
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts {
-                channel: Some("STABLE".into()),
-                force: true,
-                ..Default::default()
-            })
-            .unwrap(),
-            vec!["update", "--stable", "--force-reinstall"]
-        );
-        assert!(build_update_args(&CliUpdateInstallOpts {
-            channel: Some("beta".into()),
-            ..Default::default()
-        })
-        .is_err());
-    }
-
-    #[test]
-    fn build_update_args_version_pin() {
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts {
-                version: Some("0.2.117".into()),
-                ..Default::default()
-            })
-            .unwrap(),
-            vec!["update", "--version", "0.2.117"]
-        );
-        assert_eq!(
-            build_update_args(&CliUpdateInstallOpts {
-                version: Some("0.1.151-alpha.2".into()),
-                force: true,
-                ..Default::default()
-            })
-            .unwrap(),
-            vec![
-                "update",
-                "--version",
-                "0.1.151-alpha.2",
-                "--force-reinstall"
-            ]
-        );
-        assert!(build_update_args(&CliUpdateInstallOpts {
-            version: Some("--help".into()),
-            ..Default::default()
-        })
-        .is_err());
-        assert!(build_update_args(&CliUpdateInstallOpts {
-            version: Some("../etc/passwd".into()),
-            ..Default::default()
-        })
-        .is_err());
-    }
-
-    #[test]
-    fn build_update_args_rejects_channel_and_version() {
-        assert!(build_update_args(&CliUpdateInstallOpts {
-            channel: Some("alpha".into()),
-            version: Some("0.2.117".into()),
-            ..Default::default()
-        })
-        .is_err());
-    }
-
-    #[test]
-    fn is_valid_cli_version_pin_samples() {
-        assert!(is_valid_cli_version_pin("0.2.117"));
-        assert!(is_valid_cli_version_pin("0.1.151-alpha.2"));
-        assert!(!is_valid_cli_version_pin(""));
-        assert!(!is_valid_cli_version_pin("  "));
-        assert!(!is_valid_cli_version_pin("-alpha"));
-        assert!(!is_valid_cli_version_pin("a b"));
-        assert!(!is_valid_cli_version_pin("no-digits"));
-    }
-
-    #[test]
-    fn app_version_below_cli_upgrade_floor_samples() {
-        assert!(app_version_below_cli_upgrade_floor("0.2.19"));
-        assert!(app_version_below_cli_upgrade_floor("v0.2.19"));
-        assert!(!app_version_below_cli_upgrade_floor("0.2.20"));
-        assert!(!app_version_below_cli_upgrade_floor("0.2.30"));
-        assert!(!app_version_below_cli_upgrade_floor("not-a-version"));
-    }
-
-    #[test]
-    fn enrich_cli_update_check_marks_app_behind() {
-        let mut dto = parse_update_check_json(SAMPLE_AVAILABLE).unwrap();
-        enrich_cli_update_check_app_compat(&mut dto, "0.2.19", Some("0.2.30"), Some(true));
-        assert_eq!(dto.app_version.as_deref(), Some("0.2.19"));
-        assert_eq!(dto.latest_app_version.as_deref(), Some("0.2.30"));
-        assert_eq!(dto.app_update_available, Some(true));
-        assert_eq!(dto.app_behind, Some(true));
-        assert_eq!(
-            dto.min_app_version.as_deref(),
-            Some(min_app_version_for_cli_upgrade_str().as_str())
-        );
-
-        let mut ok = parse_update_check_json(SAMPLE_AVAILABLE).unwrap();
-        enrich_cli_update_check_app_compat(&mut ok, "0.2.30", Some("0.2.30"), Some(false));
-        assert_eq!(ok.app_behind, Some(false));
-    }
-
-    #[test]
-    fn app_behind_install_error_prefixed() {
-        let err = app_behind_install_error("0.2.19", Some("0.2.30"));
-        assert!(err.starts_with(APP_BEHIND_ERROR_PREFIX));
-        assert!(err.contains("0.2.19"));
-        assert!(err.contains("0.2.30"));
-    }
-
-    const UNIFIED_BANNER: &str = "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]";
-
-    #[test]
-    fn unified_check_with_no_channel_uses_local_banner() {
-        let raw = r#"{"currentVersion":"2.0.25","installedVersion":"2.0.25","latestVersion":"2.0.25","updateAvailable":false}"#;
-        let mut dto = parse_update_check_json(raw).unwrap();
-        merge_cli_banner(&mut dto, Some(UNIFIED_BANNER));
-        assert_eq!(dto.channel.as_deref(), Some("unified"));
-        assert_eq!(dto.current_version, "2.0.25");
-        assert_eq!(cli_generation("grok v2.0.3"), CliGeneration::Unified);
-        assert_eq!(
-            cli_generation("grok 1.0.0 [unified]"),
-            CliGeneration::Unified
-        );
-        assert_eq!(
-            cli_generation("grok 1.0.0 (public 2.0.1)"),
-            CliGeneration::Legacy
-        );
-        assert_eq!(cli_generation("unrecognized"), CliGeneration::Unknown);
-        let mut old = parse_update_check_json(r#"{"current":"1.0.0","latest":"2.0.25"}"#).unwrap();
-        merge_cli_banner(&mut old, None);
-        assert_eq!(old.channel, None);
-    }
-
-    #[test]
-    fn switch_uses_correct_flags_and_verifies_new_binary() {
-        for (channel, args, expected, wrong) in [
-            (
-                "unified",
-                vec!["update", "--channel", "unified"],
-                UNIFIED_BANNER,
-                "grok 1.0.116",
-            ),
-            (
-                "legacy-stable",
-                vec!["update", "--legacy-stable"],
-                "grok 1.0.116",
-                UNIFIED_BANNER,
-            ),
-        ] {
-            let opts = CliUpdateInstallOpts {
-                channel: Some(channel.to_owned()),
-                ..Default::default()
-            };
-            assert_eq!(build_update_args(&opts).unwrap(), args);
-            assert!(verify_switch(Some(channel), Some(expected)).is_ok());
-            assert!(verify_switch(Some(channel), Some(wrong)).is_err());
-            assert!(verify_switch(Some(channel), None).is_err());
-            assert!(!allow_legacy_installer(true, Some(wrong), &opts));
-            assert!(!allow_legacy_installer(false, None, &opts));
-        }
-    }
-
-    #[test]
-    fn failed_update_never_downgrades_a_modern_or_unrecognized_binary() {
-        let opts = CliUpdateInstallOpts::default();
-        for banner in [
-            Some(UNIFIED_BANNER),
-            Some("grok 2.0.2"),
-            Some("grok future"),
-            None,
-        ] {
-            assert!(!allow_legacy_installer(true, banner, &opts));
-        }
-        assert!(allow_legacy_installer(true, Some("grok 1.0.100"), &opts));
-        assert!(allow_legacy_installer(false, None, &opts));
-        let pin = CliUpdateInstallOpts {
-            version: Some("1.0.100".into()),
-            ..opts
-        };
-        assert!(!allow_legacy_installer(true, Some("grok 1.0.100"), &pin));
-    }
-}
+mod tests;

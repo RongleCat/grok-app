@@ -422,7 +422,13 @@ pub(crate) fn candidate_paths(manual: Option<&str>) -> Vec<PathBuf> {
     let home = user_home();
     #[cfg(target_os = "windows")]
     {
-        push_bin_in_dir(&mut out, &mut seen, home.join(r".grok\bin"));
+        let bin = home.join(r".grok\bin");
+        // An unconfigured unified install updates agent-host.exe in place.
+        // Prefer the native entry over the terminal-only .cmd forwarding shim.
+        if !bin.join("grok.exe").exists() && bin.join("agent-host.version").is_file() {
+            push_unique(&mut out, &mut seen, bin.join("agent-host.exe"));
+        }
+        push_bin_in_dir(&mut out, &mut seen, bin);
         // Versioned downloads left by installer (before link/copy)
         if let Ok(rd) = std::fs::read_dir(home.join(r".grok\downloads")) {
             for ent in rd.flatten() {
@@ -434,6 +440,7 @@ pub(crate) fn candidate_paths(manual: Option<&str>) -> Vec<PathBuf> {
                     .to_ascii_lowercase();
                 if name.starts_with("grok-")
                     && (name.ends_with(".exe") || !name.contains('.'))
+                    && !name.ends_with(".part.exe")
                     && !name.ends_with(".part")
                     && !name.ends_with(".tmp")
                     && !name.ends_with(".old")

@@ -3,6 +3,7 @@
  * prefs hydrate in useAppSettingsPrefs. This file owns the SettingsPage
  * prop surface.
  */
+import { useRef } from "react";
 import { SettingsPage } from "@/components/SettingsPage";
 import { UiErrorBoundary } from "@/components/UiErrorBoundary";
 import { saveMessageTimestampsPref } from "@/lib/messageTimestampsPref";
@@ -49,7 +50,7 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
   const {
     account, accountBusy, accountHeatmapError, accountLoading, accountProbeError, acpServerAddr,
     activeAccountId, activeProject, agentCatalog, agentIdleMinutes, agentProfilePath, agentsJson,
-    allowUnverifiedCliInstall, allowedTools, applyComposerPrefs, applyGlobalSandboxProfile, applyPermissionPolicy, applySkinChoice,
+    allowedTools, applyComposerPrefs, applyGlobalSandboxProfile, applyPermissionPolicy, applySkinChoice,
     applyThemeChoice, applyThemeScheduleChoice, applyWallpaperAdjustChoice, applyWallpaperChoice, applyWallpaperMediaSize, applyWallpaperScrimChoice, applyWallpaperBlurChoice,
     archivedGroups, askUserTimeoutSec, auditLedgerRetentionDays, autoWakeEnabled, availableModels, backgroundWaitPolicy,
     backgroundWaitTimeoutSec, cancelAccountLogin, cliAgentSkewRepairing, cliInfo, closeToTray, compactionDetail,
@@ -64,7 +65,7 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
     refreshProviderRoute, refreshSessions, refreshVoiceGate, reopenLastSession, replaceProviderBrandLogo, restoreSessions,
     runAccountLogin, runAccountLogout, runAddAccount, runRemoveAccount, runSaveAccount, runSwitchAccount,
     sandboxProfile, savedAccounts, session, sessionDataMode, sessions, setAcpServerAddr,
-    setAgentIdleMinutes, setAgentProfilePath, setAgentsJson, setAllowUnverifiedCliInstall, setAllowedTools, setAppDialog,
+    setAgentIdleMinutes, setAgentProfilePath, setAgentsJson, setAllowedTools, setAppDialog,
     setAskUserTimeoutSec, setAuditLedgerRetentionDays, setAutoWakeEnabled, setBackgroundWaitPolicy, setBackgroundWaitTimeoutSec, setCliAgentSkewRepairing,
     setCliInfo, setCloseToTray, setCompactionDetail, setCompactionMode, setComposerEditor, setDefaultOpenTarget, setDisableWebSearch,
     setDisallowedTools, setExperimentalMemory, setGoalOrchUiEnabled, setIncludePartialMessages, setKeepTrayForSchedules, setLaunchAtLogin,
@@ -87,6 +88,19 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
     welcomeMotionEnabled, setWelcomeMotionEnabled,
     outputMotionEnabled, setOutputMotionEnabled,
   } = p;
+
+  // Profile blur and JSON Apply can arrive in the same click. Each write must
+  // read the preceding write's settings, while its own editor receives errors.
+  const agentWrites = useRef(Promise.resolve());
+  const saveAgentSetting = (key: "agentProfilePath" | "agentsJson", value: string) => {
+    const write = agentWrites.current.then(async () => {
+      const settings = await api.settingsGet();
+      await api.settingsSet({ ...settings, [key]: value.trim() });
+    });
+    agentWrites.current = write.catch(() => {});
+    return write;
+  };
+
   return (
         <div
           className="app-settings-stage is-open"
@@ -287,14 +301,7 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           }));
           });
           }}
-          allowUnverifiedCliInstall={allowUnverifiedCliInstall}
           lastCliChecksumVerified={lastCliChecksumVerified}
-          onAllowUnverifiedCliInstall={(v) => {
-          setAllowUnverifiedCliInstall(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, allowUnverifiedCliInstall: v }),
-          );
-          }}
           acpServerAddr={acpServerAddr}
           onAcpServerAddr={setAcpServerAddr}
           onAcpServerBlur={(v) => {
@@ -420,21 +427,10 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           }}
           agentProfilePath={agentProfilePath}
           onAgentProfilePath={setAgentProfilePath}
-          onAgentProfilePathCommit={(v) => {
-          const next = (v || "").trim();
-          setAgentProfilePath(next);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, agentProfilePath: next }),
-          );
-          }}
+          onAgentProfilePathCommit={(v) => saveAgentSetting("agentProfilePath", v)}
           agentsJson={agentsJson}
           onAgentsJson={setAgentsJson}
-          onAgentsJsonCommit={async (v) => {
-          const next = (v || "").trim();
-          setAgentsJson(next);
-          const s = await api.settingsGet();
-          await api.settingsSet({ ...s, agentsJson: next });
-          }}
+          onAgentsJsonCommit={(v) => saveAgentSetting("agentsJson", v)}
           agentCatalog={agentCatalog}
           experimentalMemory={experimentalMemory}
           onExperimentalMemory={(v) => {

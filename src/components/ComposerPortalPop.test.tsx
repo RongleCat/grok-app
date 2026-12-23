@@ -514,16 +514,21 @@ describe("composer chip portal pops", () => {
   it("distinguishes same-name models and keeps the source visible after filtering to a single ID", async () => {
     const user = userEvent.setup();
     const onModelPick = vi.fn();
-    render(
+    const menu = (providerId?: string) => (
       <ComposerModelMenu
-        modelId="official-id"
+        modelId={providerId ? "custom-id" : "official-id"}
+        activeSource={providerId ? "custom" : "official"}
+        activeProviderId={providerId}
         models={[
           { id: "official-id", label: "Coder" },
           { id: "another-id", label: "Other" },
         ]}
         providers={["east", "west"].map((id) => ({
           id, name: "Relay", model: "custom-id",
-          models: [{ id: "custom-id", name: "Coder" }],
+          models: [
+            { id: "custom-id", name: "Coder" },
+            ...(id === "west" ? [{ id: "extra-id", name: "Research" }] : []),
+          ],
         }))}
         effort="high"
         labels={{
@@ -536,9 +541,11 @@ describe("composer chip portal pops", () => {
         }}
         onModelPick={onModelPick}
         onEffort={vi.fn()}
-      />,
+      />
     );
-    await user.click(screen.getByRole("button", { name: "Model" }));
+    const { rerender } = render(menu());
+    const trigger = screen.getByRole("button", { name: "Model" });
+    await user.click(trigger);
     expect(screen.getByText("official-id")).toBeTruthy();
     expect(screen.getAllByText("custom-id")).toHaveLength(2);
     expect(screen.getByRole("button", { name: /Coder.*official-id.*Official/ }).getAttribute("aria-pressed")).toBe("true");
@@ -550,6 +557,10 @@ describe("composer chip portal pops", () => {
     expect(screen.getByText("Official")).toBeTruthy();
     expect(screen.getByText("another-id")).toBeTruthy();
     await user.clear(search);
+    await user.type(search, "Research");
+    expect(screen.getByText("Relay · west")).toBeTruthy();
+    expect(screen.getByText("extra-id")).toBeTruthy();
+    await user.clear(search);
     await user.type(search, "west");
     expect(screen.getByText("Relay · west")).toBeTruthy();
     expect(screen.getByText("custom-id")).toBeTruthy();
@@ -557,6 +568,13 @@ describe("composer chip portal pops", () => {
     expect(onModelPick).toHaveBeenCalledExactlyOnceWith({
       kind: "custom", providerId: "west", modelId: "custom-id",
     });
+    rerender(menu("west"));
+    await waitFor(() => expect(bodyPop()).toBeNull());
+    await user.click(trigger);
+    const active = screen.getByRole("button", { name: /Coder.*Relay.*west/ });
+    expect(active.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /Coder.*Relay.*east/ }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /Coder.*Official/ }).getAttribute("aria-pressed")).toBe("false");
   });
 
   it("opens a combined model menu with an effort slider and Advanced", async () => {

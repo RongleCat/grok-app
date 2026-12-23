@@ -183,7 +183,7 @@ export function SetupWizard({
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runInstall = useCallback(
-    async (opts?: { allowUnverified?: boolean }) => {
+    async () => {
       if (installing) return;
       setInstalling(true);
       clearError();
@@ -193,9 +193,7 @@ export function SetupWizard({
         percent: 0,
       });
       try {
-        const res = await api.cliInstallLatest(
-          opts?.allowUnverified ? { allowUnverified: true } : undefined,
-        );
+        const res = await api.cliInstallLatest();
         if (!res.ok) {
           reportError(res.message || tr("setup.error"));
           return;
@@ -207,7 +205,6 @@ export function SetupWizard({
               typeof res.checksumVerified === "boolean"
                 ? res.checksumVerified
                 : null,
-            allowUnverified: opts?.allowUnverified === true,
           }),
         );
         const next = await recheck(res.path);
@@ -231,7 +228,6 @@ export function SetupWizard({
     [clearError, installing, recheck, reportError, tr],
   );
 
-  const checksumMissing = !!errorView?.offerUnverifiedInstall;
   const trustBanner = useMemo(
     () => (trustGrade ? resolveCliTrustBanner(trustGrade) : null),
     [trustGrade],
@@ -620,16 +616,6 @@ export function SetupWizard({
                     ) : (
                       tr("setup.install")
                     )}
-                  </button>
-                )}
-                {checksumMissing && !cli.found && !installing && (
-                  <button
-                    type="button"
-                    className="btn btn--primary setup-btn-primary"
-                    disabled={probing}
-                    onClick={() => void runInstall({ allowUnverified: true })}
-                  >
-                    {tr("setup.installUnverified")}
                   </button>
                 )}
                 <div className="setup-actions__row">

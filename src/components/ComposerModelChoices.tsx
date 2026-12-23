@@ -77,10 +77,9 @@ export function ComposerModelChoices({
         ) : groups.map((group) => {
           const pick = group.entries[0]?.pick;
           const sourceId = pick?.kind === "custom" ? pick.providerId : "";
-          const showSourceId = sourceId && sourceId !== group.title && (
-            duplicateSources.has(group.title.trim().toLowerCase()) ||
-            (term && sourceId.toLowerCase().includes(term))
-          );
+          // Filtering can leave just one of two identically named providers.
+          const showSourceId = sourceId && sourceId !== group.title &&
+            (term || duplicateSources.has(group.title.trim().toLowerCase()));
           const source = showSourceId ? `${group.title} · ${sourceId}` : group.title;
           return (
             <div key={group.key} role="group" aria-label={source}>

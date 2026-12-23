@@ -51,7 +51,6 @@ export type AppSettingsPrefsSnapshot = {
   sttCustomModel: string;
   sttCustomLanguage: string;
   sttZhScript: string;
-  allowUnverifiedCliInstall: boolean;
   lastCliChecksumVerified: boolean | null;
   subagentsEnabled: boolean;
   subagentWorktreeSnapshotEnabled: boolean;
@@ -160,7 +159,6 @@ export function parseAppSettingsPrefs(
     sttCustomModel: settings.sttCustomModel || "",
     sttCustomLanguage: settings.sttCustomLanguage || "",
     sttZhScript: (settings.sttZhScript || "auto").trim() || "auto",
-    allowUnverifiedCliInstall: !!settings.allowUnverifiedCliInstall,
     lastCliChecksumVerified:
       typeof settings.lastCliChecksumVerified === "boolean"
         ? settings.lastCliChecksumVerified

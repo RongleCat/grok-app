@@ -56,8 +56,6 @@ export function useAppSettingsPrefs() {
   const [sttCustomModel, setSttCustomModel] = useState("");
   const [sttCustomLanguage, setSttCustomLanguage] = useState("");
   const [sttZhScript, setSttZhScript] = useState("auto");
-  const [allowUnverifiedCliInstall, setAllowUnverifiedCliInstall] =
-    useState(false);
   const [lastCliChecksumVerified, setLastCliChecksumVerified] = useState<
     boolean | null
   >(null);
@@ -130,7 +128,6 @@ export function useAppSettingsPrefs() {
     setSttCustomModel(p.sttCustomModel);
     setSttCustomLanguage(p.sttCustomLanguage);
     setSttZhScript(p.sttZhScript);
-    setAllowUnverifiedCliInstall(p.allowUnverifiedCliInstall);
     setLastCliChecksumVerified(p.lastCliChecksumVerified);
     setSubagentsEnabled(p.subagentsEnabled);
     setSubagentWorktreeSnapshotEnabled(p.subagentWorktreeSnapshotEnabled);
@@ -226,8 +223,6 @@ export function useAppSettingsPrefs() {
     setSttCustomLanguage,
     sttZhScript,
     setSttZhScript,
-    allowUnverifiedCliInstall,
-    setAllowUnverifiedCliInstall,
     lastCliChecksumVerified,
     setLastCliChecksumVerified,
     subagentsEnabled,

@@ -250,11 +250,6 @@ export interface AppSettings {
   proxyUrl?: string | null;
   /** Comma-separated hosts bypassing the proxy. */
   proxyNoProxy?: string | null;
-  /**
-   * Allow CLI install when the mirror has no published SHA-256 (default false).
-   * Mismatch always fails. Prefer fixing the mirror over enabling this.
-   */
-  allowUnverifiedCliInstall?: boolean;
   /** Last App-managed CLI install checksum result (`true` = verified). */
   lastCliChecksumVerified?: boolean | null;
   /**

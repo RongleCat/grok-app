@@ -41,7 +41,7 @@ export type ResolveChecksumTrustGradeOpts = {
   /** `GROK_CLI_REQUIRE_CHECKSUM=1` (or equivalent strict policy). */
   requireChecksum?: boolean | null;
   /**
-   * Settings `allowUnverifiedCliInstall` or install-time escape hatch.
+   * Legacy installations may have an explicit missing-checksum override.
    * Does **not** override mismatch.
    */
   allowUnverified?: boolean | null;

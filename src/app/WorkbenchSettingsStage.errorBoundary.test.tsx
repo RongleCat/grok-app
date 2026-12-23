@@ -7,12 +7,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import type { SettingsPageProps } from "@/components/settings/types";
+import * as api from "@/lib/api";
 
 let throwOnRender = true;
 let renderCount = 0;
+let settingsProps: SettingsPageProps;
 
 vi.mock("@/components/SettingsPage", () => ({
-  SettingsPage: () => {
+  SettingsPage: (props: SettingsPageProps) => {
+    settingsProps = props;
     renderCount += 1;
     if (throwOnRender) {
       throw new Error("boom-settings-render");
@@ -25,8 +29,39 @@ import { WorkbenchSettingsStage } from "./WorkbenchSettingsStage";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   throwOnRender = true;
   renderCount = 0;
+});
+
+it("awaits profile writes before reading settings for JSON, and propagates failures without blocking retry", async () => {
+  throwOnRender = false;
+  let settings = { theme: "dark", agentProfilePath: "old.md" } as api.AppSettings;
+  const get = vi.spyOn(api, "settingsGet").mockImplementation(async () => settings);
+  let finish!: () => void;
+  const blocked = new Promise<void>((resolve) => { finish = resolve; });
+  const set = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+    await blocked;
+    settings = { ...settings, ...next };
+    return settings;
+  });
+  render(<WorkbenchSettingsStage {...(stageProps() as any)} />);
+  const profile = settingsProps.onAgentProfilePathCommit!;
+  const json = settingsProps.onAgentsJsonCommit!;
+  const first = profile(" next.md ");
+  const second = json("{}");
+  await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(1));
+  expect(get).toHaveBeenCalledTimes(1);
+  finish();
+  await Promise.all([first, second]);
+  expect(settings).toEqual({ theme: "dark", agentProfilePath: "next.md", agentsJson: "{}" });
+  get.mockRejectedValueOnce(new Error("read failed"));
+  await expect(profile("another.md")).rejects.toThrow("read failed");
+  expect(set).toHaveBeenCalledTimes(2);
+  set.mockRejectedValueOnce(new Error("write failed"));
+  await expect(profile("another.md")).rejects.toThrow("write failed");
+  await profile("another.md");
+  expect(settings.agentProfilePath).toBe("another.md");
 });
 
 beforeEach(() => {

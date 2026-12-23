@@ -7,12 +7,9 @@
 //! Trust chain:
 //! - HTTPS only, URL must be under a known mirror base
 //! - Streaming SHA-256 of the downloaded bytes
-//! - Published checksum sidecar (`.sha256` / `SHA256SUMS` / `checksums.txt`);
-//!   **mismatch always aborts**. Official x.ai / GCS mirrors currently omit
-//!   sidecars (same as `install.sh` / `install.ps1`), so **missing sidecar
-//!   is allowed by default** and recorded as `checksum_verified: false`.
-//!   Strict fail-closed: `GROK_CLI_REQUIRE_CHECKSUM=1` (override with settings
-//!   allow-unverified or `GROK_CLI_ALLOW_UNVERIFIED=1`).
+//! - Unified builds require a published checksum and matching version.
+//!   Windows builds additionally require a timestamped X Corp. signature.
+//! - Only legacy updates may allow a missing checksum. Mismatch always aborts.
 //! - Architecture match via platform triple; size / `--version` gates after install
 //!
 //! Each mirror is retried a few times before falling through. Progress is emitted
@@ -20,7 +17,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -39,7 +36,9 @@ const MIRROR_BASES: &[&str] = &[
     "https://x.ai/cli",
 ];
 
-const CHANNEL: &str = "stable";
+mod distribution;
+use distribution::{Distribution, StagedBinary};
+
 const MIRROR_ATTEMPTS: u32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -132,10 +131,7 @@ pub fn parse_checksum_for_file(body: &str, filename: &str) -> Option<String> {
         }
         if let Some(name) = parts.next() {
             let name = name.trim_start_matches('*');
-            if name == want
-                || name.ends_with(want)
-                || Path::new(name).file_name().and_then(|s| s.to_str()) == Some(want)
-            {
+            if name == want || Path::new(name).file_name().and_then(|s| s.to_str()) == Some(want) {
                 return Some(hex_part.to_ascii_lowercase());
             }
         } else {
@@ -159,8 +155,7 @@ async fn fetch_published_checksum(
     artifact_name: &str,
 ) -> Option<String> {
     let base = mirror.trim_end_matches('/');
-    // Common sidecar layouts; none are published today, but we fail closed on mismatch
-    // if any of them appears later.
+    // Legacy mirrors have used several checksum layouts.
     let candidates = [
         format!("{base}/{artifact_name}.sha256"),
         format!("{base}/{artifact_name}.sha256sum"),
@@ -174,7 +169,9 @@ async fn fetch_published_checksum(
             continue;
         }
         match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp)
+                if resp.status().is_success() && is_allowed_download_url(resp.url().as_str()) =>
+            {
                 if let Ok(text) = resp.text().await {
                     if let Some(h) = parse_checksum_for_file(&text, artifact_name) {
                         info!("cli_install: checksum for {artifact_name} from {url}");
@@ -188,8 +185,10 @@ async fn fetch_published_checksum(
     None
 }
 
-fn emit(app: &AppHandle, p: CliInstallProgress) {
-    let _ = app.emit("setup://cli-install-progress", &p);
+fn emit(app: Option<&AppHandle>, p: CliInstallProgress) {
+    if let Some(app) = app {
+        let _ = app.emit("setup://cli-install-progress", &p);
+    }
 }
 
 fn progress(
@@ -250,8 +249,12 @@ fn mirror_host(base: &str) -> String {
         .to_string()
 }
 
-async fn fetch_version_text(client: &reqwest::Client, base: &str) -> Result<String, String> {
-    let url = format!("{}/{CHANNEL}", base.trim_end_matches('/'));
+async fn fetch_version_text(
+    client: &reqwest::Client,
+    base: &str,
+    dist: Distribution,
+) -> Result<String, String> {
+    let url = format!("{}/{}", base.trim_end_matches('/'), dist.pointer());
     if !is_allowed_download_url(&url) {
         return Err(format!("version URL not on allowlist: {url}"));
     }
@@ -263,6 +266,9 @@ async fn fetch_version_text(client: &reqwest::Client, base: &str) -> Result<Stri
     if !resp.status().is_success() {
         return Err(format!("version probe {url}: HTTP {}", resp.status()));
     }
+    if !is_allowed_download_url(resp.url().as_str()) {
+        return Err("version pointer redirected outside official mirrors".into());
+    }
     let text = resp.text().await.map_err(|e| e.to_string())?;
     let version = text
         .lines()
@@ -271,21 +277,16 @@ async fn fetch_version_text(client: &reqwest::Client, base: &str) -> Result<Stri
         .trim()
         .trim_matches(|c: char| c.is_whitespace() || c == '\r')
         .to_string();
-    if version.is_empty()
-        || !version
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false)
-    {
-        return Err(format!("invalid version pointer from {url}: {text:?}"));
+    if !dist.valid_version(&version) {
+        return Err(format!("invalid version pointer from {url}"));
     }
     Ok(version)
 }
 
 async fn resolve_version(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     client: &reqwest::Client,
+    dist: Distribution,
 ) -> Result<(String, String), String> {
     emit(
         app,
@@ -314,7 +315,7 @@ async fn resolve_version(
                     None,
                 ),
             );
-            match fetch_version_text(client, base).await {
+            match fetch_version_text(client, base, dist).await {
                 Ok(v) => {
                     info!("cli_install: version {v} via {base}");
                     return Ok((v, (*base).to_string()));
@@ -336,13 +337,13 @@ async fn resolve_version(
 }
 
 async fn download_to_file(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     version: &str,
     mirror: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     // Fail-closed: never fetch from outside the official mirror list.
     if !is_allowed_download_url(url) {
         return Err(format!("download URL not on allowlist: {url}"));
@@ -362,7 +363,8 @@ async fn download_to_file(
     }
     let total = resp.content_length();
     let mut stream = resp.bytes_stream();
-    let mut file = fs::File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    let mut file =
+        fs::File::create_new(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
     let mut downloaded: u64 = 0;
     let mut last_emit = 0u64;
     let mut hasher = Sha256::new();
@@ -422,11 +424,8 @@ async fn download_to_file(
             ));
         }
     }
-    let digest = hex::encode(hasher.finalize());
-    // Persist digest next to the part file for the install step.
-    let side = dest.with_extension("sha256");
-    let _ = fs::write(&side, &digest);
-    Ok(())
+    file.flush().map_err(|e| format!("flush download: {e}"))?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn format_bytes_pair(done: u64, total: Option<u64>) -> String {
@@ -449,7 +448,7 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-fn verify_binary(path: &Path) -> Result<String, String> {
+async fn verify_binary(path: &Path) -> Result<String, String> {
     // Fresh downloads are not yet "looks_runnable":
     // - Windows temp names used to end in `.part` (rejected by extension check)
     // - Unix files from File::create have no +x until we chmod
@@ -472,11 +471,14 @@ fn verify_binary(path: &Path) -> Result<String, String> {
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
     }
-    let mut cmd = std::process::Command::new(path);
-    cmd.arg("--version");
-    process_util::apply_no_window_std(&mut cmd);
-    let out = cmd
-        .output()
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    process_util::apply_no_window_tokio(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "downloaded binary --version timed out".to_string())?
         .map_err(|e| format!("failed to run downloaded binary: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -497,75 +499,14 @@ fn verify_binary(path: &Path) -> Result<String, String> {
     }
 }
 
-fn link_install(download_path: &Path, version: &str) -> Result<PathBuf, String> {
-    let home = user_home();
-    let download_dir = home.join(".grok").join("downloads");
-    let bin_dir = home.join(".grok").join("bin");
-    fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
-
-    let (os, arch) = platform_triple()?;
-    let platform = format!("{os}-{arch}");
-
-    #[cfg(target_os = "windows")]
-    let final_name = format!("grok-{version}-{platform}.exe");
-    #[cfg(not(target_os = "windows"))]
-    let final_name = format!("grok-{version}-{platform}");
-
-    let final_download = download_dir.join(&final_name);
-    if final_download != *download_path {
-        let _ = fs::remove_file(&final_download);
-        if fs::rename(download_path, &final_download).is_err() {
-            fs::copy(download_path, &final_download).map_err(|e| format!("place binary: {e}"))?;
-            let _ = fs::remove_file(download_path);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let grok_exe = bin_dir.join("grok.exe");
-        let agent_exe = bin_dir.join("agent.exe");
-        for target in [&grok_exe, &agent_exe] {
-            let old = PathBuf::from(format!("{}.old", target.display()));
-            let _ = fs::remove_file(&old);
-            if fs::copy(&final_download, target).is_err() {
-                // Locked by running process — rename aside then retry
-                let _ = fs::rename(target, &old);
-                if let Err(e2) = fs::copy(&final_download, target) {
-                    let _ = fs::rename(&old, target);
-                    return Err(format!("install {}: {e2}", target.display()));
-                }
-            }
-        }
-        Ok(grok_exe)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let link_target = if download_dir.parent() == bin_dir.parent() {
-            PathBuf::from(format!("../downloads/{}", final_name))
-        } else {
-            final_download.clone()
-        };
-        let grok_link = bin_dir.join("grok");
-        let agent_link = bin_dir.join("agent");
-        // Remove existing file/symlink then recreate
-        let _ = fs::remove_file(&grok_link);
-        let _ = fs::remove_file(&agent_link);
-        std::os::unix::fs::symlink(&link_target, &grok_link)
-            .map_err(|e| format!("symlink grok: {e}"))?;
-        std::os::unix::fs::symlink(&link_target, &agent_link)
-            .map_err(|e| format!("symlink agent: {e}"))?;
-        Ok(grok_link)
-    }
-}
-
 async fn try_download_all_mirrors(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     client: &reqwest::Client,
     version: &str,
     preferred_mirror: &str,
-) -> Result<(PathBuf, String), String> {
+    dist: Distribution,
+    grok_home: &Path,
+) -> Result<(StagedBinary, String, String), String> {
     let (os, arch) = platform_triple()?;
     let platform = format!("{os}-{arch}");
     let mut bases: Vec<&str> = Vec::new();
@@ -577,43 +518,17 @@ async fn try_download_all_mirrors(
         }
     }
 
-    let tmp_dir = user_home().join(".grok").join("downloads");
+    let tmp_dir = grok_home.join("downloads");
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    // Windows: keep a trailing `.exe` so CreateProcess / probe can run the partial file
-    // after a successful download (extension must not be bare `.part`).
-    let tmp_path = tmp_dir.join(format!(
-        "grok-{}-{}-{}.part{}",
-        version,
-        platform,
-        std::process::id(),
-        if cfg!(target_os = "windows") {
-            ".exe"
-        } else {
-            ""
-        }
-    ));
-
+    let staged = StagedBinary::new(&tmp_dir);
+    let tmp_path = &staged.0;
     let mut errors = Vec::new();
     for base in bases {
-        let artifact = format!(
-            "{}/grok-{version}-{platform}{}",
-            base.trim_end_matches('/'),
-            if cfg!(target_os = "windows") {
-                ".exe"
-            } else {
-                ""
-            }
-        );
-        // Windows also tries extension-less fallback like install.sh
-        let candidates: Vec<String> = if cfg!(target_os = "windows") {
-            vec![
-                artifact.clone(),
-                format!("{}/grok-{version}-{platform}", base.trim_end_matches('/')),
-            ]
-        } else {
-            vec![artifact]
-        };
-
+        let base = dist.base(base);
+        let mut candidates = vec![format!("{}/{}", base, dist.artifact(version, &platform))];
+        if cfg!(windows) && dist == Distribution::Legacy {
+            candidates.push(format!("{base}/grok-{version}-{platform}"));
+        }
         for attempt in 1..=MIRROR_ATTEMPTS {
             for url in &candidates {
                 if !is_allowed_download_url(url) {
@@ -626,20 +541,20 @@ async fn try_download_all_mirrors(
                         "downloading",
                         format!(
                             "Mirror {} · attempt {attempt}/{MIRROR_ATTEMPTS}",
-                            mirror_host(base)
+                            mirror_host(&base)
                         ),
                         Some(5.0),
-                        Some(base.into()),
+                        Some(base.clone()),
                         Some(version.into()),
                     ),
                 );
-                let _ = fs::remove_file(&tmp_path);
-                match download_to_file(app, client, url, &tmp_path, version, base).await {
-                    Ok(()) => return Ok((tmp_path, base.to_string())),
+                let _ = fs::remove_file(tmp_path);
+                match download_to_file(app, client, url, tmp_path, version, &base).await {
+                    Ok(digest) => return Ok((staged, base, digest)),
                     Err(e) => {
                         warn!("cli_install download fail url={url}: {e}");
                         errors.push(e);
-                        let _ = fs::remove_file(&tmp_path);
+                        let _ = fs::remove_file(tmp_path);
                     }
                 }
             }
@@ -656,16 +571,13 @@ async fn try_download_all_mirrors(
 
 /// Whether a published checksum is **required** when the mirror has none.
 ///
-/// Default **false**: official x.ai / GCS CLI mirrors do not publish SHA-256
-/// sidecars today (and the official install scripts do not verify them).
-/// Requiring a missing sidecar made first-run install fail on every platform
-/// (#227). Mismatch always fails regardless of this flag.
+/// Compatibility with legacy builds only (#227). Unified always requires SHA-256.
 ///
 /// Fail-closed on **missing** sidecar only when:
 /// - env `GROK_CLI_REQUIRE_CHECKSUM` is 1/true/yes/on, **and**
-/// - neither `allow_unverified` (Settings) nor `GROK_CLI_ALLOW_UNVERIFIED` is set
-pub fn require_published_checksum(allow_unverified: bool) -> bool {
-    if env_flag_truthy("GROK_CLI_ALLOW_UNVERIFIED") || allow_unverified {
+/// - `GROK_CLI_ALLOW_UNVERIFIED` is not set.
+fn require_published_checksum() -> bool {
+    if env_flag_truthy("GROK_CLI_ALLOW_UNVERIFIED") {
         return false;
     }
     env_flag_truthy("GROK_CLI_REQUIRE_CHECKSUM")
@@ -680,19 +592,35 @@ fn env_flag_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Download latest stable Grok Build and install into `~/.grok`.
-///
-/// `allow_unverified`: when true, continue if the mirror has no published
-/// checksum (still fail on mismatch). Default path should pass `false`.
-pub async fn install_cli_latest(
-    app: AppHandle,
-    allow_unverified: bool,
+/// Fresh installs and explicit repairs use the official unified feed.
+/// The old opt-in cannot weaken the integrity requirements of the new feed.
+pub async fn install_cli_latest(app: AppHandle) -> Result<CliInstallResult, String> {
+    install(
+        Some(&app),
+        Distribution::Unified,
+        &user_home().join(".grok"),
+    )
+    .await
+}
+
+pub async fn install_legacy_cli(app: AppHandle) -> Result<CliInstallResult, String> {
+    install(Some(&app), Distribution::Legacy, &user_home().join(".grok")).await
+}
+
+async fn install(
+    app: Option<&AppHandle>,
+    dist: Distribution,
+    grok_home: &Path,
 ) -> Result<CliInstallResult, String> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = INSTALL
+        .try_lock()
+        .map_err(|_| "CLI installation already in progress")?;
     let client = http_client()?;
-    let (version, preferred) = resolve_version(&app, &client).await?;
+    let (version, preferred) = resolve_version(app, &client, dist).await?;
 
     emit(
-        &app,
+        app,
         progress(
             "downloading",
             format!("Found Grok Build v{version}"),
@@ -702,31 +630,15 @@ pub async fn install_cli_latest(
         ),
     );
 
-    let (tmp_path, mirror_used) =
-        try_download_all_mirrors(&app, &client, &version, &preferred).await?;
-
-    let digest = sha256_file(&tmp_path).unwrap_or_else(|_| {
-        // Fallback: side file written during download
-        fs::read_to_string(tmp_path.with_extension("sha256"))
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    });
-    if digest.len() != 64 {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("failed to compute SHA-256 of downloaded CLI binary".into());
-    }
-
+    let (staged, mirror_used, digest) =
+        try_download_all_mirrors(app, &client, &version, &preferred, dist, grok_home).await?;
+    let tmp_path = &staged.0;
     let (os, arch) = platform_triple()?;
     let platform = format!("{os}-{arch}");
-    let artifact_name = if cfg!(target_os = "windows") {
-        format!("grok-{version}-{platform}.exe")
-    } else {
-        format!("grok-{version}-{platform}")
-    };
+    let artifact_name = dist.artifact(&version, &platform);
 
     emit(
-        &app,
+        app,
         CliInstallProgress {
             phase: "verifying".into(),
             message: format!("SHA-256 {digest:.12}… — checking published checksum…"),
@@ -739,40 +651,44 @@ pub async fn install_cli_latest(
         },
     );
 
-    let published =
-        fetch_published_checksum(&client, &mirror_used, &version, &platform, &artifact_name).await;
-    let checksum_verified = match published {
-        Some(expected) => {
-            if expected != digest {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "SHA-256 mismatch for {artifact_name}: got {digest}, expected {expected}"
-                ));
-            }
-            info!("cli_install: published checksum matched for {artifact_name}");
-            true
+    let published = if dist == Distribution::Unified {
+        let url = format!("{mirror_used}/{artifact_name}.sha256");
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("checksum request failed: {e}"))?;
+        if !response.status().is_success() || !is_allowed_download_url(response.url().as_str()) {
+            return Err(format!("No published SHA-256 for {artifact_name}"));
         }
-        None => {
-            // Fail-closed: no published sidecar → refuse unless user opted in.
-            if require_published_checksum(allow_unverified) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "No published SHA-256 for {artifact_name}. Refusing install \
-                     (GROK_CLI_REQUIRE_CHECKSUM is set). Enable “Allow unverified CLI install” \
-                     in Settings → Runtime, set GROK_CLI_ALLOW_UNVERIFIED=1, or unset \
-                     GROK_CLI_REQUIRE_CHECKSUM. hash={digest}"
-                ));
-            }
-            warn!(
-                "cli_install: no published checksum for {artifact_name}; \
-                 continuing with allowlist + binary probe (unverified, hash={digest})"
-            );
-            false
-        }
+        parse_checksum_for_file(
+            &response.text().await.map_err(|e| e.to_string())?,
+            &artifact_name,
+        )
+    } else {
+        fetch_published_checksum(&client, &mirror_used, &version, &platform, &artifact_name).await
     };
+    let checksum_verified = dist.verify_digest(
+        &artifact_name,
+        published.as_deref(),
+        &digest,
+        !require_published_checksum(),
+    )?;
+    // Verify bytes on disk before executing, without blocking the async executor.
+    let file = tmp_path.clone();
+    let disk = tauri::async_runtime::spawn_blocking(move || sha256_file(&file))
+        .await
+        .map_err(|e| e.to_string())??;
+    if digest != disk {
+        return Err("SHA-256 mismatch after writing CLI to disk".into());
+    }
+    #[cfg(windows)]
+    if dist == Distribution::Unified {
+        distribution::verify_windows_signature(tmp_path).await?;
+    }
 
     emit(
-        &app,
+        app,
         CliInstallProgress {
             phase: "verifying".into(),
             message: if checksum_verified {
@@ -789,16 +705,13 @@ pub async fn install_cli_latest(
         },
     );
 
-    let ver_line = match verify_binary(&tmp_path) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
+    let ver_line = verify_binary(tmp_path).await?;
+    if cli_probe::extract_version_token(&ver_line).as_deref() != Some(version.as_str()) {
+        return Err(format!("downloaded CLI does not report version {version}"));
+    }
 
     emit(
-        &app,
+        app,
         CliInstallProgress {
             phase: "linking".into(),
             message: "Installing to ~/.grok/bin…".into(),
@@ -811,14 +724,19 @@ pub async fn install_cli_latest(
         },
     );
 
-    let linked = link_install(&tmp_path, &version)?;
-    let _ = fs::remove_file(tmp_path.with_extension("sha256"));
-    let probe = cli_probe::probe_cli(Some(linked.to_string_lossy().as_ref()));
-    let path = probe.path.or_else(|| Some(linked.display().to_string()));
-    let version_out = probe.version.or(Some(ver_line));
+    let home = grok_home.to_owned();
+    let release = version.clone();
+    let linked = tauri::async_runtime::spawn_blocking(move || {
+        dist.link(&home, &staged.0, &artifact_name, &release)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let path = Some(linked.display().to_string());
+    let version_out = Some(ver_line);
+    crate::models_catalog::invalidate_unified();
 
     emit(
-        &app,
+        app,
         CliInstallProgress {
             phase: "done".into(),
             message: format!(
@@ -851,18 +769,18 @@ pub fn install_commands() -> serde_json::Value {
     #[cfg(target_os = "windows")]
     {
         serde_json::json!({
-            "primary": "irm https://x.ai/cli/install.ps1 | iex",
+            "primary": "irm https://x.ai/cli/unified/install.ps1 | iex",
             "shell": "powershell",
-            "docsUrl": "https://docs.x.ai/build/overview",
+            "docsUrl": "https://docs.grok.com/build/overview",
             "mirrors": MIRROR_BASES,
         })
     }
     #[cfg(not(target_os = "windows"))]
     {
         serde_json::json!({
-            "primary": "curl -fsSL https://x.ai/cli/install.sh | bash",
+            "primary": "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
             "shell": "bash",
-            "docsUrl": "https://docs.x.ai/build/overview",
+            "docsUrl": "https://docs.grok.com/build/overview",
             "mirrors": MIRROR_BASES,
         })
     }
@@ -951,15 +869,13 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other-file
         // Official mirrors omit sidecars; default must not block install (#227).
         std::env::remove_var("GROK_CLI_ALLOW_UNVERIFIED");
         std::env::remove_var("GROK_CLI_REQUIRE_CHECKSUM");
-        assert!(!require_published_checksum(false));
-        assert!(!require_published_checksum(true));
+        assert!(!require_published_checksum());
 
-        // Strict env fails closed unless allow_unverified / ALLOW_UNVERIFIED.
+        // Strict legacy mode fails closed unless the environment explicitly overrides it.
         std::env::set_var("GROK_CLI_REQUIRE_CHECKSUM", "1");
-        assert!(require_published_checksum(false));
-        assert!(!require_published_checksum(true));
+        assert!(require_published_checksum());
         std::env::set_var("GROK_CLI_ALLOW_UNVERIFIED", "1");
-        assert!(!require_published_checksum(false));
+        assert!(!require_published_checksum());
 
         std::env::remove_var("GROK_CLI_REQUIRE_CHECKSUM");
         std::env::remove_var("GROK_CLI_ALLOW_UNVERIFIED");

@@ -3,7 +3,6 @@ import type { CliInstallProgress, CliProbeInfo } from "@/lib/api";
 import * as api from "@/lib/api";
 import type { SettingsViewModel } from "@/components/settings/types";
 type Props = {
-  allowUnverifiedCliInstall?: boolean;
   onCliInfoRefresh?: (cli: CliProbeInfo) => void;
   showSettingsToast?: SettingsViewModel["showSettingsToast"];
   t: SettingsViewModel["t"];
@@ -11,7 +10,6 @@ type Props = {
 
 /** One-click reinstall shown in Runtime → CLI only when the binary is missing. */
 export function CliRepairPanel({
-  allowUnverifiedCliInstall,
   onCliInfoRefresh,
   showSettingsToast,
   t,
@@ -71,9 +69,7 @@ export function CliRepairPanel({
     setError(null);
     setProgress({ phase: "resolving", message: t("setup.detecting"), percent: 0 });
     try {
-      const result = await api.cliInstallLatest(
-        allowUnverifiedCliInstall ? { allowUnverified: true } : undefined,
-      );
+      const result = await api.cliInstallLatest();
       if (!result.ok) {
         const message = result.message || t("settings.cliUpdateNeedCli");
         setError(t("settings.cliUpdateInstallFailed", { error: message }));
@@ -96,7 +92,7 @@ export function CliRepairPanel({
     } finally {
       if (alive.current) setInstalling(false);
     }
-  }, [allowUnverifiedCliInstall, installing, refreshCli, showSettingsToast, t]);
+  }, [installing, refreshCli, showSettingsToast, t]);
 
   return (
     <div

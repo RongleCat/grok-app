@@ -55,7 +55,6 @@ export type WorkbenchSettingsStageProps = {
   agentIdleMinutes: number;
   agentProfilePath: string;
   agentsJson: string;
-  allowUnverifiedCliInstall: boolean;
   allowedTools: string[];
   applyComposerPrefs: (prefs: ComposerPrefs, catalog: ModelOption[]) => void;
   applyGlobalSandboxProfile: (nextRaw: string) => void;
@@ -154,7 +153,6 @@ export type WorkbenchSettingsStageProps = {
   setAgentIdleMinutes: Dispatch<SetStateAction<number>>;
   setAgentProfilePath: Dispatch<SetStateAction<string>>;
   setAgentsJson: Dispatch<SetStateAction<string>>;
-  setAllowUnverifiedCliInstall: Dispatch<SetStateAction<boolean>>;
   setAllowedTools: Dispatch<SetStateAction<string[]>>;
   setAppDialog: Dispatch<SetStateAction<AppDialog>>;
   setAskUserTimeoutSec: Dispatch<SetStateAction<number>>;

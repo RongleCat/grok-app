@@ -133,8 +133,6 @@ export interface SettingsPageProps {
   onCliBlur: (v: string) => void;
   /** Refresh CLI probe card after WSL backend / path changes. */
   onCliInfoRefresh?: (cli: import("@/lib/api").CliProbeInfo) => void;
-  allowUnverifiedCliInstall?: boolean;
-  onAllowUnverifiedCliInstall?: (v: boolean) => void;
   lastCliChecksumVerified?: boolean | null;
   acpServerAddr: string;
   onAcpServerAddr: (v: string) => void;
@@ -166,7 +164,7 @@ export interface SettingsPageProps {
   onPreferredAgent?: (v: string) => void;
   agentProfilePath?: string;
   onAgentProfilePath?: (v: string) => void;
-  onAgentProfilePathCommit?: (v: string) => void;
+  onAgentProfilePathCommit?: (v: string) => void | Promise<void>;
   agentsJson?: string;
   onAgentsJson?: (v: string) => void;
   onAgentsJsonCommit?: (v: string) => void | Promise<void>;

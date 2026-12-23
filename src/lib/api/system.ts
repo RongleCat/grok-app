@@ -334,16 +334,10 @@ export interface CliInstallCommands {
 /**
  * Download + install latest Grok Build (multi-mirror).
  * Progress via setup://cli-install-progress.
- * When `allowUnverified` is omitted, Host uses Settings `allowUnverifiedCliInstall`.
- * Missing published checksums are allowed by default; pass `allowUnverified: true`
- * to override strict `GROK_CLI_REQUIRE_CHECKSUM` mode.
+ * Unified installers require a published checksum.
  */
-export async function cliInstallLatest(opts?: {
-  allowUnverified?: boolean | null;
-}) {
-  return invoke<CliInstallResult>("cli_install_latest", {
-    allowUnverified: opts?.allowUnverified ?? null,
-  });
+export async function cliInstallLatest() {
+  return invoke<CliInstallResult>("cli_install_latest");
 }
 
 export async function cliInstallCommands() {

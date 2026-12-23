@@ -54,45 +54,91 @@ export function AgentProfileRow() {
   const { t, agentProfilePath = "", onAgentProfilePath, onAgentProfilePathCommit } =
     useSettingsModel();
   const beforeEdit = useRef("");
+  const revision = useRef(0);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<{ message: string; retryPath?: string } | null>(null);
   if (!onAgentProfilePath) return null;
 
-  const commit = (path: string) => {
+  const commit = async (path: string) => {
+    const write = ++revision.current;
     const next = path.trim();
-    onAgentProfilePath(next);
-    onAgentProfilePathCommit?.(next);
+    setSaving(true);
+    setFailure(null);
+    try {
+      await onAgentProfilePathCommit?.(next);
+      // A Clear click can follow blur before the first write completes.
+      if (write !== revision.current) return;
+      beforeEdit.current = next;
+      onAgentProfilePath(next);
+    } catch (error) {
+      if (write === revision.current) {
+        setFailure({ message: String(error || t("error.deck.generic.problem")), retryPath: next });
+      }
+    } finally {
+      if (write === revision.current) setSaving(false);
+    }
   };
+  const browse = async () => {
+    try {
+      const path = await api.pickAgentProfile();
+      if (!path) return;
+      // Keep the selected file visible for correction if persisting it fails.
+      onAgentProfilePath(path);
+      await commit(path);
+    } catch (error) {
+      setFailure({ message: String(error || t("error.deck.generic.problem")) });
+    }
+  };
+  const retryPath = failure?.retryPath;
+  const summary = saving ? t("resources.saving")
+    : retryPath !== undefined ? t("resources.unsaved")
+    : agentProfilePath.trim().split(/[\\/]/).pop();
   return (
     <AgentDefinitionRow
       id="settings-anchor-agentProfilePath"
       label={t("settings.agentProfilePath")}
       description={t("settings.agentProfilePathDesc")}
-      summary={agentProfilePath.trim().split(/[\\/]/).pop()}
+      summary={summary}
+      error={failure?.message}
     >
       <input
         className="settings-input"
         value={agentProfilePath}
+        readOnly={saving}
         placeholder={t("settings.agentProfilePathPlaceholder")}
-        onChange={(e) => onAgentProfilePath(e.target.value)}
+        onChange={(e) => {
+          setFailure(null);
+          onAgentProfilePath(e.target.value);
+        }}
         onFocus={(e) => { beforeEdit.current = e.currentTarget.value; }}
         onBlur={(e) => {
-          if (e.currentTarget.value !== beforeEdit.current) commit(e.currentTarget.value);
+          if (e.currentTarget.value !== beforeEdit.current) void commit(e.currentTarget.value);
         }}
         spellCheck={false}
         autoComplete="off"
         aria-label={t("settings.agentProfilePath")}
+        aria-describedby={failure ? "agent-profile-error" : undefined}
       />
+      {failure && (
+        <div className="settings-row__hint is-danger" role="alert" id="agent-profile-error">
+          {failure.message}
+        </div>
+      )}
       <div className="settings-row__actions">
+        {retryPath !== undefined && (
+          <button type="button" className="btn btn--ghost btn--sm" onClick={() => void commit(retryPath)}>
+            {t("error.action.retry")}
+          </button>
+        )}
         <button
           type="button"
           className="btn btn--ghost btn--sm"
-          onClick={() => {
-            void api.pickAgentProfile().then((path) => { if (path) commit(path); });
-          }}
+          onClick={() => void browse()}
         >
           {t("settings.agentProfilePathBrowse")}
         </button>
         {agentProfilePath && (
-          <button type="button" className="btn btn--ghost btn--sm" onClick={() => commit("")}>
+          <button type="button" className="btn btn--ghost btn--sm" onClick={() => void commit("")}>
             {t("settings.agentProfilePathClear")}
           </button>
         )}
@@ -123,9 +169,7 @@ export function AgentsJsonRow() {
       onAgentsJson(next);
       setDirty(false);
     } catch (error) {
-      // The commit callback can update the parent before persisting to disk.
-      onAgentsJson(agentsJson);
-      setAgentsJsonError(String(error || t("settings.agentsJsonInvalid")));
+      setAgentsJsonError(String(error || t("error.deck.generic.problem")));
     } finally {
       setAgentsJsonSaving(false);
     }
@@ -156,9 +200,10 @@ export function AgentsJsonRow() {
         autoCapitalize="off"
         aria-label={t("settings.agentsJson")}
         aria-invalid={agentsJsonError ? true : undefined}
+        aria-describedby={agentsJsonError ? "agents-json-error" : undefined}
       />
       {agentsJsonError && (
-        <div className="settings-row__hint is-danger" role="alert">{agentsJsonError}</div>
+        <div className="settings-row__hint is-danger" role="alert" id="agents-json-error">{agentsJsonError}</div>
       )}
       <div className="settings-row__actions">
         <button

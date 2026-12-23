@@ -83,7 +83,7 @@ describe("CliRepairPanel", () => {
       screen.getByRole("button", { name: "setup.install" }),
     );
 
-    expect(installSpy).toHaveBeenCalledWith(undefined);
+    expect(installSpy).toHaveBeenCalledWith();
     await waitFor(() => {
       expect(onCliInfoRefresh).toHaveBeenCalledWith(FOUND_CLI);
     });

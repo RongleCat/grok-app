@@ -1911,8 +1911,6 @@ export function AppWorkbench() {
     setSttCustomLanguage,
     sttZhScript,
     setSttZhScript,
-    allowUnverifiedCliInstall,
-    setAllowUnverifiedCliInstall,
     lastCliChecksumVerified,
     subagentsEnabled,
     setSubagentsEnabled,
@@ -11845,7 +11843,6 @@ export function AppWorkbench() {
         agentIdleMinutes={agentIdleMinutes}
         agentProfilePath={agentProfilePath}
         agentsJson={agentsJson}
-        allowUnverifiedCliInstall={allowUnverifiedCliInstall}
         allowedTools={allowedTools}
         applyComposerPrefs={applyComposerPrefs}
         applyGlobalSandboxProfile={applyGlobalSandboxProfile}
@@ -11944,7 +11941,6 @@ export function AppWorkbench() {
         setAgentIdleMinutes={setAgentIdleMinutes}
         setAgentProfilePath={setAgentProfilePath}
         setAgentsJson={setAgentsJson}
-        setAllowUnverifiedCliInstall={setAllowUnverifiedCliInstall}
         setAllowedTools={setAllowedTools}
         setAppDialog={setAppDialog}
         setAskUserTimeoutSec={setAskUserTimeoutSec}

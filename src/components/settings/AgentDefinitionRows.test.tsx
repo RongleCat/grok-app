@@ -14,7 +14,7 @@ vi.mock("@/lib/api", () => ({ pickAgentProfile: vi.fn() }));
 const t = createT("en");
 function Rows({ hit, commitProfile, commitJson }: {
   hit?: string;
-  commitProfile?: (path: string) => void;
+  commitProfile?: (path: string) => void | Promise<void>;
   commitJson?: (json: string) => Promise<void>;
 }) {
   const [agentProfilePath, onAgentProfilePath] = useState("C:\\private\\writer.md");
@@ -70,6 +70,33 @@ it("shows only a filename and count, then opens the exact search hit without com
   await user.click(profile);
   rerender(<Rows hit={json.id} commitProfile={commitProfile} />);
   expect(screen.getByRole("textbox").getAttribute("aria-label")).toBe(t("settings.agentsJson"));
+});
+
+it("handles a rejected picker, then retries a failed Clear by keyboard without losing the path", async () => {
+  const user = userEvent.setup();
+  const commitProfile = vi.fn().mockRejectedValueOnce(new Error("write refused")).mockResolvedValue(undefined);
+  const hit = "settings-anchor-agentProfilePath";
+  render(<Rows hit={hit} commitProfile={commitProfile} />);
+  const input = screen.getByRole<HTMLInputElement>("textbox");
+  vi.mocked(api.pickAgentProfile).mockRejectedValueOnce(new Error("picker unavailable"));
+  await user.click(screen.getByText(t("settings.agentProfilePathBrowse")));
+  expect(screen.getByRole("alert").textContent).toContain("picker unavailable");
+  expect(commitProfile).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: t("settings.agentProfilePathClear") }));
+  expect(screen.getByRole("alert").textContent).toContain("write refused");
+  expect(input.value).toContain("writer.md");
+  expect(input.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  const retry = screen.getByRole("button", { name: t("error.action.retry") });
+  retry.focus();
+  await user.keyboard("{Enter}");
+  expect(commitProfile.mock.calls).toEqual([[""], [""]]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(input.value).toBe("");
+  vi.mocked(api.pickAgentProfile).mockResolvedValueOnce("/new/worker.md");
+  commitProfile.mockRejectedValueOnce(new Error("read failed"));
+  await user.click(screen.getByText(t("settings.agentProfilePathBrowse")));
+  expect(screen.getByRole("alert").textContent).toContain("read failed");
+  expect(input.value).toBe("/new/worker.md");
 });
 
 it("keeps an invalid draft on collapse and only submits a validated JSON object", async () => {

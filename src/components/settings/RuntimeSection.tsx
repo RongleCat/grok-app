@@ -53,7 +53,6 @@ export function RuntimeSection() {
     acpServerAddr,
     activeTab,
     agentIdleMinutes,
-    allowUnverifiedCliInstall,
     auditLedgerRetentionDays,
     cliInfo,
     cliAgentSkewRepairing,
@@ -71,7 +70,6 @@ export function RuntimeSection() {
     onAcpServerAddr,
     onAcpServerBlur,
     onAgentIdleMinutes,
-    onAllowUnverifiedCliInstall,
     onAuditLedgerRetentionDays,
     onCliBlur,
     onDoctor,
@@ -236,7 +234,6 @@ export function RuntimeSection() {
                 </div>
                 {!cliInfo.found ? (
                   <CliRepairPanel
-                    allowUnverifiedCliInstall={allowUnverifiedCliInstall}
                     onCliInfoRefresh={onCliInfoRefresh}
                     showSettingsToast={showSettingsToast}
                     t={t}
@@ -265,31 +262,6 @@ export function RuntimeSection() {
                           }
                         })();
                       }}
-                    />
-                  </div>
-                ) : null}
-                {onAllowUnverifiedCliInstall ? (
-                  <div
-                    className={
-                      "settings-row" +
-                      rowHighlight("settings-anchor-allowUnverifiedCli")
-                    }
-                    id="settings-anchor-allowUnverifiedCli"
-                  >
-                    <div className="settings-row__text">
-                      <div className="settings-row__label">
-                        {t("settings.allowUnverifiedCli")}
-                      </div>
-                      <div className="settings-row__desc">
-                        {t("settings.allowUnverifiedCliDesc")}
-                      </div>
-                    </div>
-                    <UiCheck
-                      checked={!!allowUnverifiedCliInstall}
-                      onChange={() =>
-                        onAllowUnverifiedCliInstall(!allowUnverifiedCliInstall)
-                      }
-                      ariaLabel={t("settings.allowUnverifiedCli")}
                     />
                   </div>
                 ) : null}

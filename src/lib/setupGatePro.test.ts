@@ -15,7 +15,6 @@ import {
   resolveSetupGateError,
   setupGateErrorHintKey,
   setupGateErrorTitleKey,
-  setupGateOfferUnverifiedInstall,
 } from "./setupGatePro";
 
 describe("classifySetupGateError", () => {
@@ -91,7 +90,7 @@ describe("classifySetupGateError", () => {
   });
 });
 
-describe("setupGateError keys / offer unverified", () => {
+describe("setupGateError keys", () => {
   it("maps kinds to i18n title keys", () => {
     expect(setupGateErrorTitleKey("checksum_missing")).toBe(
       "setup.error.checksumMissing",
@@ -100,10 +99,10 @@ describe("setupGateError keys / offer unverified", () => {
     expect(setupGateErrorTitleKey("other")).toBe("setup.error");
   });
 
-  it("offers unverified install only for checksum_missing", () => {
-    expect(setupGateOfferUnverifiedInstall("checksum_missing")).toBe(true);
-    expect(setupGateOfferUnverifiedInstall("checksum_mismatch")).toBe(false);
-    expect(setupGateOfferUnverifiedInstall("network")).toBe(false);
+  it("keeps the unified installer closed on a missing checksum", () => {
+    const error = resolveSetupGateError("No published SHA-256 for agent-host");
+    expect(error.hintKey).toBe("setup.manualHint");
+    expect(error).not.toHaveProperty("offerUnverifiedInstall");
   });
 
   it("hints network recovery for mirror/download", () => {
@@ -117,9 +116,8 @@ describe("setupGateError keys / offer unverified", () => {
       "No published SHA-256 for artifact; GROK_CLI_REQUIRE_CHECKSUM",
     );
     expect(v.kind).toBe("checksum_missing");
-    expect(v.offerUnverifiedInstall).toBe(true);
     expect(v.titleKey).toBe("setup.error.checksumMissing");
-    expect(v.hintKey).toBe("setup.checksumMissingHint");
+    expect(v.hintKey).toBe("setup.manualHint");
     expect(v.silent).toBe(false);
     expect(v.detail.length).toBeGreaterThan(0);
   });

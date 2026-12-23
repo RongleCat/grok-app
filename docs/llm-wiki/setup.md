@@ -36,9 +36,11 @@ Mirrors (order):
 
 Each mirror is tried multiple times before failing over.
 
-**Checksum trust:** download is HTTPS-allowlisted; streamed SHA-256 is always computed. If the mirror publishes a sidecar, **mismatch aborts**. Official mirrors currently omit sidecars (same as `install.sh` / `install.ps1`), so **missing checksum is allowed by default** and stored as `checksum_verified: false`. Strict fail-closed: `GROK_CLI_REQUIRE_CHECKSUM=1` (override with Settings → Runtime “Allow unverified CLI install” or `GROK_CLI_ALLOW_UNVERIFIED=1`).
+**Checksum trust:** Fresh installs and repairs use the [official unified feed](https://docs.grok.com/build/overview) (`unified/latest`, or `unified/latest-windows`). The installer checks the downloaded and on-disk SHA-256 against the published artifact digest, checks the version before activation and requires a valid timestamped X Corp. Authenticode signature on Windows. Missing or mismatched checksums stop installation. The setup and runtime screens have no unverified install override. Manual commands point to the official unified installers.
 
-**Trust grades (UI):** pure `src/lib/cliTrustSupplyChain.ts` maps install outcomes to grades `verified` · `missing_sidecar` · `mismatch` · `unverified_allowed` · `unknown` — never invents sidecar presence. Setup shows a risk chip on missing sidecar / mismatch (hard-fail honesty; no force on mismatch). Settings → Runtime shows a trust chip for the last App-managed install; Doctor adds a `cli_checksum` finding when `lastCliChecksumVerified` is known.
+**Upgrade compatibility:** A plain update that fails on a known 1.x binary may use the old stable feed. Only that fallback tolerates missing legacy sidecars (#227), subject to the existing `GROK_CLI_REQUIRE_CHECKSUM` and `GROK_CLI_ALLOW_UNVERIFIED` environment flags. An explicit channel change or version pin never falls back. A 2.x CLI with no configured agent-host channel can retry its specific missing-channel error once using `GROK_UPDATE_CHANNEL=unified` for that child only. Never rewrite shared `config.toml` or overwrite an explicit channel. On Unix the launchers link to `agent-host`. On Windows the app runs `agent-host.exe` directly for fresh installs so its path follows the native updater.
+
+**Trust grades (UI):** pure `src/lib/cliTrustSupplyChain.ts` maps install outcomes to grades `verified` · `missing_sidecar` · `mismatch` · `unverified_allowed` · `unknown` — never invents sidecar presence. Setup shows the checksum error and manual recovery options. Settings → Runtime shows a trust chip for the last App-managed install; Doctor adds a `cli_checksum` finding when `lastCliChecksumVerified` is known.
 
 ### Step 2 — Account (skippable)
 

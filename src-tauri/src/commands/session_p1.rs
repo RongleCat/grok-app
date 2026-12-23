@@ -415,24 +415,12 @@ pub async fn acp_server_probe(
 
 /// Download + install latest Grok Build (multi-mirror, progress via `setup://cli-install-progress`).
 ///
-/// `allow_unverified`: optional; when omitted, uses Settings
-/// `allowUnverifiedCliInstall`. Missing published checksums are allowed by
-/// default; this flag (or env) only overrides `GROK_CLI_REQUIRE_CHECKSUM`.
-/// Checksum **mismatch** always aborts.
+/// Unified downloads require a published, matching SHA-256.
 #[tauri::command]
 pub async fn cli_install_latest(
     app: tauri::AppHandle,
-    allow_unverified: Option<bool>,
 ) -> Result<crate::cli_install::CliInstallResult, String> {
-    let allow = match allow_unverified {
-        Some(v) => v,
-        None => {
-            store::load_settings_async()
-                .await
-                .allow_unverified_cli_install
-        }
-    };
-    let result = crate::cli_install::install_cli_latest(app, allow).await?;
+    let result = crate::cli_install::install_cli_latest(app).await?;
     // Remember last install verification for Doctor.
     let mut s = store::load_settings_async().await;
     s.last_cli_checksum_verified = result.checksum_verified;
