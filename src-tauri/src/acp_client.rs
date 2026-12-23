@@ -72,6 +72,7 @@ pub enum AcpEvent {
         raw: Value,
     },
     PromptComplete {
+        turn: Option<PromptTurn>,
         stop_reason: String,
         /// True only for the `session/prompt` RPC result — the real end of the
         /// turn, ordered after every chunk the agent sent.
@@ -266,6 +267,7 @@ pub enum StreamKind {
 }
 
 struct Pending {
+    turn: Option<PromptTurn>,
     method: String,
     tx: oneshot::Sender<Result<Value, String>>,
     /// Owning agent session (for session/prompt) — lets the prompt_complete
@@ -575,6 +577,8 @@ impl Default for SpawnOptions {
 }
 
 mod model_config;
+mod prompt_result;
+pub use prompt_result::PromptTurn;
 mod spawn_flags;
 mod subagent_activity;
 use spawn_flags::apply_grok_build_proxy_env;
@@ -1619,18 +1623,14 @@ impl AcpClient {
         // Response to our request (result or error present)
         if let Some(id) = json_id_u64(msg.get("id")) {
             if msg.get("result").is_some() || msg.get("error").is_some() {
-                let mut pending_method: Option<String> = None;
-                let mut pending_session: Option<String> = None;
-                if let Some(p) = self.pending.lock().remove(&id) {
-                    pending_method = Some(p.method.clone());
-                    pending_session = p.session_id.clone();
+                let pending = self.pending.lock().remove(&id);
+                if let Some(p) = pending {
                     if let Some(err) = msg.get("error") {
                         let full = format_jsonrpc_error(err);
                         warn!("acp ← {} id={id} error: {}", p.method, full);
                         let _ = p.tx.send(Err(full));
                     } else {
-                        let _ =
-                            p.tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        self.resolve_result(p, msg["result"].clone());
                     }
                 } else if let Some(err) = msg.get("error") {
                     // Race: prompt_complete fallback already resolved pending, but the
@@ -1651,81 +1651,8 @@ impl AcpClient {
                             .map(|o| o.keys().cloned().collect::<Vec<_>>())
                     );
                 }
-                // Authoritative turn end for session/prompt (#522):
-                // Some CLI builds omit `result.stopReason` even after a successful
-                // RPC. Always emit PromptComplete so Host clears prompt_in_flight
-                // and leaves Streaming/busy. Prefer stopReason → stop_reason → end_turn.
-                let is_prompt = pending_method
-                    .as_deref()
-                    .is_some_and(|m| m == "session/prompt")
-                    || msg.pointer("/result/stopReason").is_some()
-                    || msg.pointer("/result/stop_reason").is_some();
-                if is_prompt && msg.get("result").is_some() {
-                    let sr = msg
-                        .pointer("/result/stopReason")
-                        .or_else(|| msg.pointer("/result/stop_reason"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("end_turn");
-                    let _ = self.event_tx.send((
-                        pending_session.clone(),
-                        AcpEvent::PromptComplete {
-                            stop_reason: sr.to_string(),
-                            authoritative: true,
-                        },
-                    ));
-                }
-                // session/prompt result.usage is a **billing aggregate** for the
-                // turn (often summed across modelCalls). Frontend must NOT use it
-                // as context-window occupancy — that lives on stream
-                // params._meta.totalTokens (source: context_size).
-                if let Some(usage) = msg
-                    .pointer("/result/usage")
-                    .or_else(|| msg.pointer("/result/_meta/usage"))
-                {
-                    let u64_field = |camel: &str, snake: &str| {
-                        usage
-                            .get(camel)
-                            .or_else(|| usage.get(snake))
-                            .and_then(|v| v.as_u64())
-                            .filter(|n| *n > 0)
-                    };
-                    let _ = self.event_tx.send((
-                        None,
-                        AcpEvent::UsageReported {
-                            total_tokens: u64_field("totalTokens", "total_tokens"),
-                            input_tokens: u64_field("inputTokens", "input_tokens"),
-                            output_tokens: u64_field("outputTokens", "output_tokens"),
-                            system_tokens: None,
-                            tools_tokens: None,
-                            history_tokens: None,
-                            cached_read_tokens: u64_field(
-                                "cachedReadTokens",
-                                "cache_read_input_tokens",
-                            ),
-                            cache_creation_tokens: u64_field(
-                                "cacheCreationTokens",
-                                "cache_creation_input_tokens",
-                            ),
-                            reasoning_tokens: u64_field("reasoningTokens", "reasoning_tokens"),
-                            cost_usd_ticks: u64_field("costUsdTicks", "cost_usd_ticks"),
-                            model_calls: u64_field("modelCalls", "model_calls"),
-                            api_duration_ms: u64_field("apiDurationMs", "api_duration_ms"),
-                            cost_is_partial: usage
-                                .get("costIsPartial")
-                                .or_else(|| usage.get("cost_is_partial"))
-                                .and_then(|v| v.as_bool()),
-                            usage_is_incomplete: usage
-                                .get("usageIsIncomplete")
-                                .or_else(|| usage.get("usage_is_incomplete"))
-                                .and_then(|v| v.as_bool()),
-                            context_window: None,
-                            percentage: None,
-                            // Distinct from sessionUpdate `turn_completed` so
-                            // the UI does not double-count the same turn.
-                            source: "prompt_result".to_string(),
-                        },
-                    ));
-                }
+                // A late result may belong to a cancelled or already settled
+                // turn. It must never complete whichever chat is now in focus.
                 return;
             }
         }
@@ -1733,13 +1660,21 @@ impl AcpClient {
         // Server request / notification
         if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
             let req_id = json_id_u64(msg.get("id"));
+            let owner = || {
+                msg.pointer("/params/sessionId")
+                    .or_else(|| msg.pointer("/params/session_id"))
+                    .and_then(Value::as_str)
+                    .filter(|sid| !sid.is_empty())
+                    .map(str::to_owned)
+            };
+            let gate_owner = || owner().map(|wire| self.subagent_activity.lock().gate_owner(&wire));
 
             if method == "session/request_permission" {
                 let rpc_id = req_id.unwrap_or(0);
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let _ = self
                     .event_tx
-                    .send((None, decode_permission_request(rpc_id, &params)));
+                    .send((gate_owner(), decode_permission_request(rpc_id, &params)));
                 return;
             }
 
@@ -1766,7 +1701,7 @@ impl AcpClient {
                             plan_content.as_ref().map(|s| s.len()).unwrap_or(0)
                         );
                         let _ = self.event_tx.send((
-                            None,
+                            gate_owner(),
                             AcpEvent::Plan {
                                 entries: params.get("entries").cloned().unwrap_or(json!([])),
                                 body: plan_content,
@@ -1795,7 +1730,7 @@ impl AcpClient {
                             }
                         } else {
                             let _ = self.event_tx.send((
-                                None,
+                                gate_owner(),
                                 AcpEvent::AskUserQuestion {
                                     rpc_id,
                                     tool_call_id: parsed.tool_call_id,
@@ -1830,14 +1765,11 @@ impl AcpClient {
                     // The notification envelope carries the owning sessionId —
                     // with concurrent turns on one process the fallback must
                     // only free that session's pending prompt.
-                    let sid = msg
-                        .pointer("/params/sessionId")
-                        .or_else(|| msg.pointer("/params/session_id"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                    let sid = owner();
                     let _ = self.event_tx.send((
                         sid.clone(),
                         AcpEvent::PromptComplete {
+                            turn: None,
                             stop_reason: stop.clone(),
                             authoritative: false,
                         },
@@ -1949,7 +1881,7 @@ impl AcpClient {
             info!(
                 "acp completing session/prompt id={id} via delayed prompt_complete fallback (no RPC result yet)"
             );
-            let _ = p.tx.send(Ok(json!({ "stopReason": stop_reason })));
+            self.resolve_result(p, json!({ "stopReason": stop_reason }));
         }
     }
 
@@ -2373,6 +2305,7 @@ impl AcpClient {
         self.pending.lock().insert(
             id,
             Pending {
+                turn: None,
                 method: method.to_string(),
                 tx,
                 session_id,
@@ -2420,7 +2353,11 @@ impl AcpClient {
     /// `session/prompt` wait: idle-based silence timeout, re-armed by every
     /// `session/update`. No absolute turn-age ceiling — a fixed wall clock
     /// killed healthy multi-image / multi-tool turns past 4 hours.
-    async fn request_prompt(&self, params: Value) -> Result<Value, String> {
+    async fn request_prompt(
+        &self,
+        params: Value,
+        turn: Option<PromptTurn>,
+    ) -> Result<Value, String> {
         let method = "session/prompt";
         if !self.reader_alive.load(Ordering::SeqCst) {
             return Err(format!(
@@ -2440,6 +2377,7 @@ impl AcpClient {
         self.pending.lock().insert(
             id,
             Pending {
+                turn,
                 method: method.to_string(),
                 tx,
                 session_id: prompt_sid.clone(),
@@ -3247,50 +3185,27 @@ impl AcpClient {
             .lock()
             .clone()
             .ok_or_else(|| AgentError::new(AgentErrorCode::AgentCrashed, "no session"))?;
-        self.prompt_for(&sid, text).await
+        self.prompt_for(&sid, text, None).await
     }
 
     /// Prompt an explicit agent session (`session/prompt`).
     /// Shared-process multi-session: callers MUST pass the session they mean.
-    pub async fn prompt_for(&self, session_id: &str, text: &str) -> Result<(), AgentError> {
-        let sid = session_id.to_string();
-
+    pub async fn prompt_for(
+        &self,
+        session_id: &str,
+        text: &str,
+        turn_id: Option<&str>,
+    ) -> Result<(), AgentError> {
         self.stopped.store(false, Ordering::SeqCst);
-
-        // Fire and wait for completion in background via request future
-        let this_params = wire_session_prompt_params(&sid, text);
-
-        let result = self
-            .request_prompt(this_params)
+        let turn = turn_id.map(PromptTurn::new);
+        self.request_prompt(wire_session_prompt_params(session_id, text), turn.clone())
             .await
             .map_err(|e| classify_rpc_error(&e))?;
-
-        let stop = result
-            .get("stopReason")
-            .or_else(|| result.get("stop_reason"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("end_turn")
-            .to_string();
-
-        let _ = self.event_tx.send((
-            Some(sid.clone()),
-            AcpEvent::Stream {
-                kind: StreamKind::Assistant,
-                text: String::new(),
-                message_id: None,
-                done: true,
-            },
-        ));
-        // Belt-and-suspenders with handle_line's unconditional PromptComplete
-        // for session/prompt Ok (#522). Duplicate authoritative completes are
-        // safe: second pass finds prompt_in_flight already false.
-        let _ = self.event_tx.send((
-            Some(sid),
-            AcpEvent::PromptComplete {
-                stop_reason: stop,
-                authoritative: true,
-            },
-        ));
+        // The reader must stay free to answer reverse requests. Only the
+        // chat task waits for its own final event to pass through the pump.
+        if let Some(turn) = turn {
+            turn.wait_for_dispatch().await;
+        }
         Ok(())
     }
 
@@ -6708,6 +6623,7 @@ mod prompt_fallback_tests {
         pending.insert(
             4,
             Pending {
+                turn: None,
                 method: "session/prompt".into(),
                 tx: first_tx,
                 session_id: Some("sidA".into()),
@@ -6724,6 +6640,7 @@ mod prompt_fallback_tests {
         pending.insert(
             5,
             Pending {
+                turn: None,
                 method: "session/prompt".into(),
                 tx: second_tx,
                 session_id: Some("sidA".into()),

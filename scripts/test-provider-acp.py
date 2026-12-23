@@ -2,6 +2,8 @@
 """Exercise Grok Build 2's real ACP tools against a loopback-only model stub.
 
 Run manually with python3 scripts/test-provider-acp.py [--cli /path/to/grok].
+Use --app /path/to/grok-app to test a freshly built native hook (required on
+Windows). With --case pipe this needs only the binary, not the CLI or a relay.
 Each case uses an empty home, a temporary project and deterministic tool calls.
 No external inference endpoint, user settings or credentials are required.
 """
@@ -13,12 +15,14 @@ from pathlib import Path
 from queue import Empty, Queue
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOOKS = Path(__file__).resolve().parents[1] / "src-tauri" / "src" / "official_aux"
+HOOK_FLAG = "--grok-app-native-media-hook"
 TASK_CASES = ("parallel", "cancel")
 CASES = ("allow", "deny", "timeout") + TASK_CASES
 
@@ -161,7 +165,7 @@ def relay(project, tasks):
     return server
 
 
-def fixture(root, port, slow):
+def fixture(root, port, slow, app):
     home = root / "grok"
     hooks = home / "hooks"
     hooks.mkdir(parents=True)
@@ -180,33 +184,26 @@ hooks = false
 hooks = false
 """, encoding="utf-8")
 
-    # Run the checked-in hook through the CLI's own launcher. Rust unit tests
-    # separately check the generated manifest, deny messages and migration.
-    suffix = ".ps1" if os.name == "nt" else ".py"
-    guard = hooks / ("grok-app-block-native-imagine" + suffix)
-    shutil.copyfile(HOOKS / ("native_media_hook" + suffix), guard)
-    guard.chmod(0o700)
-    commands = [{"type": "command", "command": guard.name, "timeout": 2, "failClosed": False}]
-    if os.name == "nt":
-        shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-        if not shell:
-            raise RuntimeError("Missing PowerShell for Windows media hook")
-        commands[0].update(command=shell, args=[
-            "-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
-            "-ExecutionPolicy", "Bypass", "-File", str(guard),
-        ])
+    guard = hooks / "grok-app-block-native-imagine.py"
+    commands = [{"type": "command", "timeout": 2, "failClosed": False}]
+    if app:
+        commands[0].update(command=app, args=[HOOK_FLAG])
+    else:
+        shutil.copyfile(HOOKS / "native_media_hook.py", guard)
+        guard.chmod(0o700)
+        commands[0].update(command=guard.name)
     if slow:
-        sleeper = hooks / ("slow" + suffix)
-        sleeper.write_text("Start-Sleep -Seconds 10\n" if os.name == "nt" else
-                           "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n",
-                           encoding="utf-8")
-        sleeper.chmod(0o700)
-        commands.append({"type": "command", "command": sleeper.name, "timeout": 1})
+        commands.append({"type": "command", "command": sys.executable,
+                         "args": ["-I", "-S", "-c", "import time; time.sleep(10)"], "timeout": 1})
     doc = {"hooks": {"PreToolUse": [{
         "matcher": "^(image_gen|image_edit|image_to_video|reference_to_video|read_file|Read|NotebookRead|hashline_read)$",
         "hooks": commands,
     }]}}
     guard.with_suffix(".json").write_text(json.dumps(doc), encoding="utf-8")
+    return isolated_env(root, home)
+
+
+def isolated_env(root, home):
     env = {key: os.environ[key] for key in
            ("PATH", "SystemRoot", "ComSpec", "PATHEXT", "LANG") if key in os.environ}
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP"):
@@ -215,6 +212,37 @@ hooks = false
                GROK_CURSOR_MCPS_ENABLED="false", NO_PROXY="127.0.0.1,localhost",
                HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
     return env
+
+
+def check_pipe(app):
+    # Never close stdin until the child has exited. communicate(input=...) would
+    # hide EOF hangs. The launcher must return within its production deadline.
+    samples = [
+        (b'{"toolName":"read_file","toolInput":{"target_file":"MEMORY.md"}}', False),
+        (b'{"tool_name":"Read","tool_input":{"path":"image.PNG"}}', True),
+        (b'{"toolName":"image_gen"}', True),
+        (b'{"toolName":"official-aux__image_gen"}', False),
+        (b'{"toolName":', False),
+        (b'', False),
+    ]
+    with tempfile.TemporaryDirectory(prefix="grok hook ") as directory:
+        root = Path(directory)
+        env = isolated_env(root, root / "grok")
+        for data, deny in samples:
+            with subprocess.Popen([app, HOOK_FLAG], env=env, cwd=root, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                try:
+                    child.stdin.write(data)
+                    child.stdin.flush()
+                    child.wait(timeout=2)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                output = child.stdout.read()
+                valid = json.loads(output).get("decision") == "deny" if deny else not output
+                if child.returncode or not valid:
+                    raise RuntimeError(f"Bad native hook decision for {data!r}")
+    print(f"PASS pipe — {len(samples)} native calls completed with stdin held open")
 
 
 def exercise(process, project, case, inbox, tasks):
@@ -323,7 +351,7 @@ def exercise(process, project, case, inbox, tasks):
     print(f"PASS {case} — {reads} reads, {timed_out} timeouts, disk verified")
 
 
-def run(cli, case):
+def run(cli, case, app):
     with tempfile.TemporaryDirectory(prefix="grok acp ") as directory:
         root = Path(directory)
         project = root / "project"
@@ -333,7 +361,7 @@ def run(cli, case):
         inbox = Queue()
         tasks = Tasks(inbox, case == "cancel") if case in TASK_CASES else None
         with relay(project, tasks) as server:
-            env = fixture(root, server.server_port, case == "timeout")
+            env = fixture(root, server.server_port, case == "timeout", app)
             Thread(target=server.serve_forever, daemon=True).start()
             try:
                 args = [cli, "--no-auto-update", "--trust", "--permission-mode", "default",
@@ -357,10 +385,20 @@ def run(cli, case):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", default="grok", help="Grok Build 2 executable")
-    parser.add_argument("--case", choices=CASES, help="Run just one case")
+    parser.add_argument("--app", help="Freshly built Grok App binary (required on Windows)")
+    parser.add_argument("--case", choices=CASES + ("pipe",), help="Run just one case")
     args = parser.parse_args()
+    app = os.path.abspath(args.app) if args.app else None
+    if app and not os.path.isfile(app):
+        parser.error("Grok App binary not found")
+    if not app and (os.name == "nt" or args.case == "pipe"):
+        parser.error("--app is required for the native media hook")
+    if app and args.case in (None, "pipe"):
+        check_pipe(app)
+        if args.case == "pipe":
+            sys.exit(0)
     executable = shutil.which(args.cli)
     if not executable:
         parser.error("Grok Build CLI not found")
     for scenario in ([args.case] if args.case else CASES):
-        run(os.path.abspath(executable), scenario)
+        run(os.path.abspath(executable), scenario, app)

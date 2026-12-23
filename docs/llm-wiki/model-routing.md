@@ -71,7 +71,7 @@ ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.
 
 1. **硬拦截原生 Imagine**（两道）：  
    - CLI `--disallowed-tools image_gen,image_edit,image_to_video,reference_to_video`（**仅 headless `grok -p` 生效**；ACP `agent stdio` 常忽略）。  
-   - **PreToolUse hook** 只安装在本地自定义进程的 `agent-proc/<id>/hooks/` 中。Windows 使用 PowerShell 的 `.ps1`，macOS 和 Linux 直接执行 Python 3 脚本。脚本读取标准输入，命中原生媒体调用时返回 `deny` 并指向 `official-aux__*`。仅纯文本主模型需要匹配文件读取。脚本超时上限为 2 秒，执行失败由 CLI 按无决策处理，原有工具权限仍有效。
+   - **PreToolUse hook** 只安装在本地自定义进程的 `agent-proc/<id>/hooks/` 中。Windows 由 CLI 以绝对路径调用应用本身，参数为 `--grok-app-native-media-hook`。该子进程在窗口和单实例检查前读取一条 JSON，随后退出。macOS 和 Linux 直接执行 Python 3 脚本。两种实现读取标准输入时都限制为 1 MiB 和 500 毫秒，收到完整事件即可处理。命中原生媒体调用时返回 `deny` 并指向 `official-aux__*`。仅纯文本主模型需要匹配文件读取。CLI 对钩子的超时上限为 2 秒，执行失败由 CLI 按无决策处理，原有工具权限仍有效。
 2. 模型必须 `use_tool` → MCP `official-aux__image_*` / `image_to_video` / `reference_to_video`，侧信道 `GROK_HOME=agent-home-official`：  
    - 有 Settings 官方 API Key → 写入 `[model.grok-4.7] api_key`  
    - 仅 SuperGrok OIDC → 同步 `~/.grok/auth.json`，并 **去掉** 过期/错误 api_key，强制用订阅凭证  
@@ -88,7 +88,7 @@ ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.
 
 升级后首次启动本地独立进程会清理旧版托管的 `.json` 和 `.sh`，保留其他钩子。若需排除应用钩子影响，在账户设置里关闭「注入官方工具能力」并重连。此操作不会关闭 Claude、Cursor 或项目自己的钩子。
 
-运行 `python3 scripts/test-provider-acp.py` 可用临时项目验证 CLI 读写、用户拒绝和钩子超时。脚本只对接本机的模拟中转服务，不需要真实凭据。
+运行 `python3 scripts/test-provider-acp.py` 可用临时项目验证 CLI 读写、用户拒绝和钩子超时。脚本只对接本机的模拟中转服务，不需要真实凭据。验证 Windows 路径时请传入 `--app <新构建的应用可执行文件>`，也可加 `--case pipe` 单独检查标准输入未关闭时的正常读取、媒体拒绝与超时退出。
 
 ## 相关
 

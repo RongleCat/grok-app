@@ -39,6 +39,21 @@ impl Activity {
         }
     }
 
+    /// A child may request a tool with its own wire session id. Only the
+    /// enclosing chat has a permission surface. Never guess between parents.
+    pub(super) fn gate_owner(&mut self, wire: &str) -> String {
+        self.expire(Instant::now());
+        let mut parents = self
+            .active
+            .keys()
+            .filter(|(_, child)| child == wire)
+            .map(|(parent, _)| parent);
+        match (parents.next(), parents.next()) {
+            (Some(parent), None) => parent.clone(),
+            _ => wire.to_owned(),
+        }
+    }
+
     pub(super) fn cancel(&mut self, session_id: &str) {
         self.active.retain(|(parent, _), _| parent != session_id);
     }
@@ -80,13 +95,17 @@ mod tests {
         let progress = event("subagent_progress");
         let finish = event("subagent_finished");
         client.note_subagent("one", &spawn);
+        assert_eq!(client.subagent_activity.lock().gate_owner("child"), "one");
         client.note_subagent("two", &spawn);
+        assert_eq!(client.subagent_activity.lock().gate_owner("child"), "child");
         client.subagent_activity.lock().cancel("one");
         assert!(client.has_active_subagents());
+        assert_eq!(client.subagent_activity.lock().gate_owner("child"), "two");
         client.note_subagent("two", &finish);
         client.note_subagent("one", &progress);
         client.note_subagent("two", &progress);
         assert!(!client.has_active_subagents());
+        assert_eq!(client.subagent_activity.lock().gate_owner("child"), "child");
     }
 
     #[test]

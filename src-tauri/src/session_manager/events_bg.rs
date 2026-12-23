@@ -136,6 +136,7 @@ impl SessionManager {
                 }
             }
             AcpEvent::PromptComplete {
+                turn,
                 stop_reason,
                 authoritative,
             } => {
@@ -144,34 +145,20 @@ impl SessionManager {
                 let finished = {
                     let mut bg = self.background.lock();
                     if let Some(s) = bg.get_mut(app_session_id) {
-                        if let Some(p) = Self::take_pending_stream_emit(s) {
-                            pending_emits.push(p);
+                        if turn
+                            .as_ref()
+                            .is_some_and(|t| !t.owns(s.active_turn_id.as_deref()))
+                        {
+                            return;
                         }
-                        Self::touch_stream_progress_locked(s);
-                        if authoritative {
-                            s.prompt_in_flight = false;
-                        }
-                        if !Self::should_rearm_deferred_prompt_complete(s) {
-                            false
-                        } else {
-                            s.deferred_prompt_complete = Some(stop_reason.clone());
-                            // Keep turn open while tools still running (long find / subagent).
-                            match Self::try_finish_deferred_prompt_complete(
-                                s,
-                                Some(&mut pending_emits),
-                                Some(&mut pending_persists),
-                            ) {
-                                None => {
-                                    tracing::info!(
-                                        "background prompt_complete deferred sid={} tools={}",
-                                        app_session_id,
-                                        s.open_tool_ids.len()
-                                    );
-                                    false
-                                }
-                                Some(_) => true,
-                            }
-                        }
+                        Self::finish_prompt_event(
+                            s,
+                            stop_reason,
+                            authoritative,
+                            &mut pending_emits,
+                            &mut pending_persists,
+                        )
+                        .is_some()
                     } else {
                         false
                     }

@@ -17,6 +17,8 @@
 //! relay is active (OIDC pollution).
 
 mod native_media_hook;
+mod native_media_hook_stdio;
+pub use native_media_hook_stdio::dispatch_native_media_hook;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -504,7 +506,10 @@ No repo edits. Prefer built-in tools. Keep the final answer concise and complete
                         });
                     }
                 }
-                AcpEvent::PromptComplete { .. } => break,
+                AcpEvent::PromptComplete {
+                    authoritative: true,
+                    ..
+                } => break,
                 AcpEvent::ProcessExited { .. } | AcpEvent::Error { .. } => break,
                 AcpEvent::PermissionRequest { rpc_id, .. } => {
                     // Always-approve path: CLI wire optionId (#523).
@@ -1264,12 +1269,7 @@ pub fn should_load_user_mcp_with_official_aux() -> bool {
 /// agent-home has no official auth). Imagine / X / vision must go through
 /// MCP `official-aux` under `agent-home-official` (OIDC or official API key).
 pub fn native_media_tools_to_disallow_on_custom_main() -> &'static [&'static str] {
-    &[
-        "image_gen",
-        "image_edit",
-        "image_to_video",
-        "reference_to_video",
-    ]
+    native_media_hook_stdio::IMAGINE_TOOLS
 }
 
 /// Merge settings denylist with official-aux inject denylist (custom main only).

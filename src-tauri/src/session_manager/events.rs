@@ -20,6 +20,38 @@ use crate::store::{self, ChatMessageStored};
 use super::*;
 
 impl SessionManager {
+    /// Both live and background chats preserve the final buffered text and
+    /// wait for open tools and human decisions before becoming ready (#52).
+    pub(super) fn finish_prompt_event(
+        s: &mut LiveSession,
+        stop_reason: String,
+        authoritative: bool,
+        pending_emits: &mut Vec<StreamEmitPayload>,
+        pending_persists: &mut Vec<PendingSessionPersist>,
+    ) -> Option<Option<(String, String, String)>> {
+        if let Some(p) = Self::take_pending_stream_emit(s) {
+            pending_emits.push(p);
+        }
+        Self::touch_stream_progress_locked(s);
+        if authoritative {
+            s.prompt_in_flight = false;
+        }
+        if !Self::should_rearm_deferred_prompt_complete(s) {
+            return None;
+        }
+        s.deferred_prompt_complete = Some(stop_reason);
+        let result = Self::try_finish_deferred_prompt_complete(
+            s,
+            Some(pending_emits),
+            Some(pending_persists),
+        );
+        if result.is_none() {
+            tracing::debug!(session = %s.app_session_id, tools = s.open_tool_ids.len(),
+                pending_prompt = s.prompt_in_flight, "prompt completion deferred");
+        }
+        result
+    }
+
     /// App session of a parked chat that should wake for this follow-up.
     ///
     /// A cue does not wake it. An end wakes it only when that prompt is already
@@ -334,8 +366,7 @@ impl SessionManager {
                         };
                         // I04: throttled mid-stream journal (force on terminal done chunk).
                         let para = is_paragraph_break(&text);
-                        // prompt_for emits an empty done tick when the RPC
-                        // returns — often while tools are still open. Do not
+                        // A stream can end while tools are still open. Do not
                         // paint 工作了 / copy-retry until the turn can finish.
                         let emit_done = done
                             && crate::turn_complete::should_emit_stream_done(
@@ -386,6 +417,7 @@ impl SessionManager {
                 }
             }
             AcpEvent::PromptComplete {
+                turn,
                 stop_reason,
                 authoritative,
             } => {
@@ -394,40 +426,20 @@ impl SessionManager {
                 let empty_run = {
                     let mut guard = self.inner.lock();
                     if let Some(s) = guard.as_mut() {
-                        // Take any buffered stream before turn-end signals.
-                        if let Some(p) = Self::take_pending_stream_emit(s) {
-                            pending_emits.push(p);
+                        if turn
+                            .as_ref()
+                            .is_some_and(|t| !t.owns(s.active_turn_id.as_deref()))
+                        {
+                            return;
                         }
-                        Self::touch_stream_progress_locked(s);
-                        // Only the RPC result ends the turn. It is ordered after
-                        // every chunk, so clearing here cannot truncate output.
-                        if authoritative {
-                            s.prompt_in_flight = false;
-                        }
-                        if !Self::should_rearm_deferred_prompt_complete(s) {
-                            None
-                        } else {
-                            s.deferred_prompt_complete = Some(stop_reason.clone());
-                            // #52: do not Ready the UI while tools / permission / ask_user / plan
-                            // are still open — agent often fires prompt_complete early.
-                            match Self::try_finish_deferred_prompt_complete(
-                                s,
-                                Some(&mut pending_emits),
-                                Some(&mut pending_persists),
-                            ) {
-                                None => {
-                                    tracing::info!(
-                                        "acp prompt_complete deferred stop={stop_reason} tools={} perm={} plan={} ask={}",
-                                        s.open_tool_ids.len(),
-                                        s.fsm.state() == SessionState::AwaitingPermission,
-                                        s.pending_plan_rpc_id.is_some(),
-                                        s.pending_ask_user_rpc_id.is_some(),
-                                    );
-                                    None
-                                }
-                                Some(empty) => empty,
-                            }
-                        }
+                        Self::finish_prompt_event(
+                            s,
+                            stop_reason,
+                            authoritative,
+                            &mut pending_emits,
+                            &mut pending_persists,
+                        )
+                        .flatten()
                     } else {
                         None
                     }

@@ -127,6 +127,7 @@ mod models_aux;
 mod models_catalog;
 
 mod official_aux;
+pub use official_aux::dispatch_native_media_hook;
 
 mod path_scope;
 

@@ -1356,7 +1356,7 @@ impl SessionManager {
             AcpClient::spawn_with_options(cli_path, cwd, spawn_opts),
         )
         .await;
-        let (client, mut events) = match spawn_result {
+        let (client, events) = match spawn_result {
             Ok(Ok(v)) => {
                 tracing::info!(
                     target: "session",
@@ -1414,20 +1414,7 @@ impl SessionManager {
             acp: client.clone(),
         });
 
-        // Event pump tagged with process_id (multi-process routing). Events
-        // carry the CLI's owning sessionId when known so a reused process
-        // never cross-routes another session's stream into the live chat.
-        {
-            let mgr = Arc::clone(self);
-            let app_ev = app.clone();
-            let pid = process_id.clone();
-            tokio::spawn(async move {
-                while let Some((sid, ev)) = events.recv().await {
-                    mgr.handle_acp_event(&app_ev, &pid, sid.as_deref(), ev)
-                        .await;
-                }
-            });
-        }
+        self.start_event_pump(app.clone(), process_id.clone(), events);
 
         // Bind ACP before initialize so Stop / wall-clock abort can kill a
         // hung handshake (otherwise LiveSession.acp is None until Ready).
@@ -1948,8 +1935,7 @@ impl SessionManager {
             ..Default::default()
         };
         let scanned_at = chrono::Utc::now();
-        let (client, mut events) = match AcpClient::spawn_with_options(cli_path, cwd, spawn_opts)
-            .await
+        let (client, events) = match AcpClient::spawn_with_options(cli_path, cwd, spawn_opts).await
         {
             Ok(v) => v,
             Err(e) => {
@@ -1959,17 +1945,7 @@ impl SessionManager {
             }
         };
         let process_id = Uuid::new_v4().to_string();
-        // Drain the event stream (prewarm has no session; events are dropped by
-        // sid routing — but the reader must still consume stdout).
-        {
-            let mgr = Arc::clone(self);
-            let pid = process_id.clone();
-            tokio::spawn(async move {
-                while let Some((_sid, ev)) = events.recv().await {
-                    mgr.handle_acp_event(&app, &pid, None, ev).await;
-                }
-            });
-        }
+        self.start_event_pump(app, process_id.clone(), events);
         if let Err(e) = client.initialize_and_auth().await {
             tracing::warn!(code = e.code.as_str(), error = %e.message, "prewarm init failed");
             Self::kill_acp_bounded(&client).await;
@@ -2116,6 +2092,30 @@ impl SessionManager {
             return true;
         }
         crate::cli_sessions::cwd_paths_match(process_spawn_cwd, target_cwd)
+    }
+
+    // A prewarmed process keeps this same reader after adoption. Always
+    // preserve the wire session ID, including on permission and task events.
+    fn start_event_pump(
+        self: &Arc<Self>,
+        app: AppHandle,
+        process_id: String,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<(Option<String>, AcpEvent)>,
+    ) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some((sid, ev)) = events.recv().await {
+                let receipt = match &ev {
+                    AcpEvent::PromptComplete { turn, .. } => turn.clone(),
+                    _ => None,
+                };
+                mgr.handle_acp_event(&app, &process_id, sid.as_deref(), ev)
+                    .await;
+                if let Some(turn) = receipt {
+                    turn.dispatched();
+                }
+            }
+        });
     }
 
     pub(super) fn event_kind_name(ev: &AcpEvent) -> &'static str {

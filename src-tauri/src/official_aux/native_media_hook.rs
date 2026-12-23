@@ -1,7 +1,10 @@
 //! Keep the media guard private to one local, custom ACP process. Grok dispatches
-//! PreToolUse itself. In particular, a bare .sh on Windows can never read the
-//! event from PowerShell and can stall subsequent tool calls (#1420).
+//! PreToolUse itself. On Windows use the app's early stdio entry point so
+//! PowerShell startup cannot stall ordinary file reads (#1420).
 
+use super::native_media_hook_stdio::{
+    FLAG, IMAGINE_REASON, IMAGINE_TOOLS, READ_REASON, READ_TOOLS,
+};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
@@ -9,47 +12,29 @@ use std::path::Path;
 
 const MANIFEST: &str = "grok-app-block-native-imagine.json";
 const LEGACY_SCRIPT: &str = "grok-app-block-native-imagine.sh";
-const SCRIPT_PS: &str = "grok-app-block-native-imagine.ps1";
 const SCRIPT_PY: &str = "grok-app-block-native-imagine.py";
 const LEGACY_MARKER: &str =
     "# Managed by Grok App — do not edit; recreated on spawn when inject is on.";
-const READ_TOOLS: &str = "read_file|Read|NotebookRead|hashline_read";
-const IMAGINE_REASON: &str = "Use official-aux__image_gen, official-aux__image_edit, official-aux__image_to_video or official-aux__reference_to_video instead. Native Imagine is unavailable on this route.";
-const READ_REASON: &str = "This text-only model cannot accept image_url. Report generated paths directly or use official-aux__vision_describe.";
 
-fn manifest(dir: &Path, windows: bool, text_only: bool) -> serde_json::Value {
-    let mut tools = super::native_media_tools_to_disallow_on_custom_main().join("|");
+fn manifest(windows: bool, text_only: bool) -> io::Result<serde_json::Value> {
+    let mut tools = IMAGINE_TOOLS.join("|");
     if text_only {
         tools.push('|');
-        tools.push_str(READ_TOOLS);
+        tools.push_str(&READ_TOOLS.join("|"));
     }
     let mut handler = json!({
         "type": "command", "command": SCRIPT_PY, "timeout": 2, "failClosed": false
     });
     if windows {
-        // Windows PowerShell 5.1 can consume redirected pipeline input before
-        // -File starts. Disable that reader so the script owns the raw pipe.
-        // Grok passes args directly, without a shell or path interpolation.
-        let shell = which::which("powershell.exe")
-            .or_else(|_| which::which("pwsh.exe"))
-            .unwrap_or_else(|_| "powershell.exe".into());
-        handler["command"] = json!(shell.to_string_lossy());
-        handler["args"] = json!([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-InputFormat",
-            "None",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            dir.join(SCRIPT_PS).to_string_lossy()
-        ]);
+        let exe = std::env::current_exe()?;
+        let path = exe.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        handler["command"] = json!(path);
+        handler["args"] = json!([FLAG]);
     }
-    json!({"hooks": {"PreToolUse": [{
+    Ok(json!({"hooks": {"PreToolUse": [{
         "matcher": format!("^({tools})$"),
         "hooks": [handler]
-    }]}})
+    }]}}))
 }
 
 fn legacy_manifest() -> serde_json::Value {
@@ -105,35 +90,28 @@ pub(super) fn remove_legacy(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn script_body(windows: bool) -> String {
-    let template = if windows {
-        include_str!("native_media_hook.ps1")
-    } else {
-        include_str!("native_media_hook.py")
-    };
-    template
-        .replace("__IMAGINE_REASON__", IMAGINE_REASON)
-        .replace("__READ_REASON__", READ_REASON)
-}
-
-/// Called only after copying to a fresh agent-proc directory. Write the script
-/// first and register it last. Never replace a user's same-named file.
+/// Called only after copying to a fresh agent-proc directory. Never replace
+/// a user's same-named file. The Windows hook needs no script on disk.
 fn install(home: &Path, text_only: bool, windows: bool) -> io::Result<()> {
     let dir = home.join("hooks");
     fs::create_dir_all(&dir)?;
     if dir.join(MANIFEST).try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let script = if windows { SCRIPT_PS } else { SCRIPT_PY };
-    let mut file = fs::File::create_new(dir.join(script))?;
-    file.write_all(script_body(windows).as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let handler = manifest(windows, text_only)?;
+    if !windows {
+        let script = include_str!("native_media_hook.py")
+            .replace("__IMAGINE_REASON__", IMAGINE_REASON)
+            .replace("__READ_REASON__", READ_REASON);
+        let mut file = fs::File::create_new(dir.join(SCRIPT_PY))?;
+        file.write_all(script.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
     }
-    fs::File::create_new(dir.join(MANIFEST))?
-        .write_all(manifest(&dir, windows, text_only).to_string().as_bytes())
+    fs::File::create_new(dir.join(MANIFEST))?.write_all(handler.to_string().as_bytes())
 }
 
 pub(super) fn configure(home: &Path, inject: bool, route: &str, model: &str) -> io::Result<()> {
@@ -161,8 +139,6 @@ pub(super) fn configure(home: &Path, inject: bool, route: &str, model: &str) -> 
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     struct Home(PathBuf);
 
@@ -206,16 +182,12 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
         let group = &doc["hooks"]["PreToolUse"][0];
         let hook = &group["hooks"][0];
-        let exe = Path::new(hook["command"].as_str().unwrap());
-        assert!(exe.ends_with("powershell.exe") || exe.ends_with("pwsh.exe"));
-        assert_eq!(hook["args"][3], "-InputFormat");
-        assert_eq!(hook["args"][4], "None");
-        assert_eq!(hook["args"][7], "-File");
-        assert_eq!(hook["args"][8], json!(home.hooks().join(SCRIPT_PS)));
+        assert_eq!(hook["command"], json!(std::env::current_exe().unwrap()));
+        assert_eq!(hook["args"], json!([FLAG]));
         assert_eq!(hook["failClosed"], false);
         assert_eq!(hook["timeout"], 2);
         assert!(group["matcher"].as_str().unwrap().contains("read_file"));
-        assert!(home.hooks().join(SCRIPT_PS).is_file());
+        assert_eq!(home.hooks().read_dir().unwrap().count(), 2);
         assert!(!home.hooks().join(LEGACY_SCRIPT).exists());
         assert!(!body.contains(".sh"));
         assert_eq!(fs::read_to_string(user).unwrap(), "{}");
@@ -224,7 +196,7 @@ mod tests {
     #[test]
     fn vision_route_never_starts_a_script_on_read() {
         for windows in [true, false] {
-            let doc = manifest(Path::new("hooks"), windows, false);
+            let doc = manifest(windows, false).unwrap();
             let matcher = doc["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
             assert_eq!(
                 matcher,
@@ -250,7 +222,7 @@ mod tests {
         remove_legacy(&home.0).unwrap();
         assert!(install(&home.0, true, true).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "{}");
-        assert!(!home.hooks().join(SCRIPT_PS).exists());
+        assert!(!home.hooks().join(SCRIPT_PY).exists());
         let shell = home.hooks().join(LEGACY_SCRIPT);
         home.seed_legacy();
         fs::write(&shell, "#!/bin/sh\nexit 0\n").unwrap();
@@ -271,35 +243,17 @@ mod tests {
         assert!(other.hooks().join(MANIFEST).is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn installed_script_denies_only_media_even_when_stdin_stays_open() {
-        check_open_pipe(cfg!(windows), None);
-    }
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
 
-    #[test]
-    fn powershell_core_uses_the_same_open_pipe_contract_when_available() {
-        if let Ok(program) = which::which("pwsh") {
-            check_open_pipe(true, Some(&program));
-        }
-    }
-
-    fn check_open_pipe(windows: bool, program: Option<&Path>) {
         let home = Home::fresh();
-        install(&home.0, true, windows).unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_slice(&fs::read(home.hooks().join(MANIFEST)).unwrap()).unwrap();
-        let handler = &doc["hooks"]["PreToolUse"][0]["hooks"][0];
-        let command = handler["command"].as_str().unwrap();
-        let installed = if windows {
-            PathBuf::from(command)
-        } else {
-            home.hooks().join(command)
-        };
-        let exe = program.unwrap_or(&installed);
-        let args: Vec<String> = serde_json::from_value(handler["args"].clone()).unwrap_or_default();
+        install(&home.0, true, false).unwrap();
+        let exe = home.hooks().join(SCRIPT_PY);
         let check = |input: &str, expected: Option<&str>| {
-            let mut child = Command::new(exe)
-                .args(&args)
+            let mut child = Command::new(&exe)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()

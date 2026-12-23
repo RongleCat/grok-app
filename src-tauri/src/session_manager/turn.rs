@@ -516,7 +516,9 @@ impl SessionManager {
             // Explicit session id: on a shared process the CLI's “recently
             // bound” id may belong to another App session — prompts must
             // target this chat's own agent session.
-            let outcome = acp.prompt_for(&agent_sid, &agent_prompt).await;
+            let outcome = acp
+                .prompt_for(&agent_sid, &agent_prompt, Some(&turn_id))
+                .await;
             match outcome {
                 Err(e) => {
                     // Route by session id: this chat may have been demoted to
@@ -596,15 +598,13 @@ impl SessionManager {
                             Some(&mut pending_persists),
                         )
                             .is_some();
-                        } else if sticky_streaming {
+                        } else if sticky_streaming && s.deferred_prompt_complete.is_none() {
                             tracing::warn!(
                                 target: "session",
                                 session = %turn_sid,
                                 "prompt RPC Ok but FSM still Streaming with prompt_in_flight=false — force-finish sticky stream"
                             );
-                            if s.deferred_prompt_complete.is_none() {
-                                s.deferred_prompt_complete = Some("end_turn".into());
-                            }
+                            s.deferred_prompt_complete = Some("end_turn".into());
                             need_emit = SessionManager::try_finish_deferred_prompt_complete(
                             s,
                             Some(&mut pending_emits),
