@@ -15,6 +15,16 @@ function css(file: string): string {
 }
 
 describe("chat answer overlap guard", () => {
+  it("counts spacing once inside each measured row, never between spacer chunks", () => {
+    const src = css("lobe-chat.part1.css");
+    const thread = css("ConversationThread.tsx");
+    expect(thread).toContain("data-virtualized={virtualized || undefined}");
+    expect(thread).toContain("data-virt-paint={paint}");
+    expect(src).toMatch(/\.lobe-chat__inner\[data-virtualized\]\s*\{[^}]*gap:\s*0;/);
+    expect(src).toMatch(/\[data-virt-paint="rich"\]:not\(:empty\)::after\s*\{[^}]*height:\s*var\(--chat-list-gap/);
+    expect(src).toMatch(/\.lobe-chat-item--shell\s*\{[^}]*padding-block:\s*0;/);
+  });
+
   it("keeps transcript rows from flex-shrinking inside .lobe-chat__inner", () => {
     const src = css("lobe-chat.part1.css");
     expect(src).toMatch(/\.lobe-chat-item\s*\{[^}]*flex-shrink:\s*0/s);

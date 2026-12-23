@@ -820,6 +820,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
         key={m.id}
         ref={measureRef(msgIndex)}
         data-virt-index={msgIndex}
+        data-virt-paint={paint}
       >
         {node}
       </div>
@@ -2809,7 +2810,7 @@ export function ConversationThread({
         className="lobe-chat__scroll"
         onContextMenu={onTranscriptContextMenu}
       >
-        <div ref={contentRef} className="lobe-chat__inner">
+        <div ref={contentRef} className="lobe-chat__inner" data-virtualized={virtualized || undefined}>
           {emptyCopy ? (
             <div
               className="lobe-chat-empty"

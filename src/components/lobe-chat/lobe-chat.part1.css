@@ -214,6 +214,19 @@
   contain: layout style;
 }
 
+/* A flex gap between every 4096px spacer, hidden tool and mounted row
+ * adds unmeasured height above the viewport. Include spacing in the
+ * measured rich row instead. Shells already reuse that complete height. */
+.lobe-chat__inner[data-virtualized] {
+  gap: 0;
+}
+
+.lobe-chat__inner > [data-virt-paint="rich"]:not(:empty)::after {
+  content: "";
+  display: block;
+  height: var(--chat-list-gap, 4px);
+}
+
 /*
  * Real box in the scroll height (not only padding-bottom on this column) —
  * keep it a spacer, just a small breathing gap now: the composer sits in
@@ -288,6 +301,7 @@ html[data-chat-width="full"] .lobe-chat__inner,
 
 .lobe-chat-item--shell {
   contain: strict;
+  padding-block: 0;
   pointer-events: none;
   box-sizing: border-box;
   margin-inline: 12px;
