@@ -145,9 +145,17 @@ impl SessionFsm {
         }
     }
 
-    /// Disconnect with a classified error (timeout → NETWORK, auth → AUTH, etc.).
+    /// The turn boundary already persists a provider refusal. A healthy ACP
+    /// can accept a different request without reconnecting or replaying it.
     pub fn fail_with(&mut self, err: AgentError) -> Result<(), FsmError> {
         match self.state {
+            SessionState::Ready | SessionState::Streaming | SessionState::AwaitingPermission
+                if err.code == AgentErrorCode::RequestDeclined =>
+            {
+                self.state = SessionState::Ready;
+                self.last_error = None;
+                Ok(())
+            }
             SessionState::Ready
             | SessionState::Streaming
             | SessionState::AwaitingPermission
@@ -265,6 +273,24 @@ mod tests {
     fn cannot_stream_from_idle() {
         let mut fsm = SessionFsm::new();
         assert!(fsm.begin_stream().is_err());
+    }
+
+    #[test]
+    fn provider_refusal_ends_only_the_turn() {
+        let declined = || AgentError::new(AgentErrorCode::RequestDeclined, "declined");
+        let mut fsm = SessionFsm::new();
+        fsm.start_connect().unwrap();
+        fsm.handshake_ok().unwrap();
+        fsm.begin_stream().unwrap();
+        fsm.fail_with(declined()).unwrap();
+        assert_eq!(fsm.state(), SessionState::Ready);
+        assert!(fsm.last_error().is_none());
+        fsm.begin_stream().unwrap();
+        fsm.crash("EOF").unwrap();
+        assert_eq!(fsm.state(), SessionState::Disconnected);
+        fsm.start_connect().unwrap();
+        fsm.fail_with(declined()).unwrap();
+        assert_eq!(fsm.state(), SessionState::Disconnected);
     }
 
     #[test]

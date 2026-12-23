@@ -301,3 +301,40 @@ it("hides the single-account row when the top quota card is already shown", asyn
   expect(screen.queryByTestId("user-menu-accounts")).toBeNull();
   expect(screen.getByTestId("user-menu-quota").textContent).toContain("25%");
 });
+
+it("shows unified live quota and logout without legacy account rows", () => {
+  const onLogout = vi.fn();
+  render(
+    <UserMenu
+      open
+      onClose={vi.fn()}
+      theme="dark"
+      themePreference="dark"
+      labels={labels}
+      account={{ profile: { signedIn: true, authMode: "unified" } } as never}
+      activeProvider={null}
+      accountBusy={false}
+      officialQuota={{
+        plan: "Pro",
+        resetText: null,
+        remainLabel: "72%",
+        usedPercent: 28,
+        barFillClass: "",
+      }}
+      savedAccounts={[
+        { id: "old", label: "Old", updatedAt: "" },
+        { id: "older", label: "Older", updatedAt: "" },
+      ]}
+      activeAccountId="old"
+      onTheme={vi.fn()}
+      onLogin={vi.fn()}
+      onLogout={onLogout}
+    >
+      <button type="button">Account</button>
+    </UserMenu>,
+  );
+  expect(screen.queryByTestId("user-menu-accounts")).toBeNull();
+  expect(screen.getByTestId("user-menu-quota").textContent).toContain("72%");
+  fireEvent.click(screen.getByRole("menuitem", { name: labels.logout }));
+  expect(onLogout).toHaveBeenCalledOnce();
+});

@@ -30,6 +30,7 @@ import { useSubagents } from "@/hooks/useSubagents";
 import { useViewingMessages } from "@/hooks/useSessionTranscript";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import {
+  applyLiveFleetAgents,
   applyLiveSubagentTokens,
   phaseGroups,
   presentFleet,
@@ -558,9 +559,13 @@ export function BackgroundTasksPane({
     [snapshot, sessionId, liveSubagents],
   );
 
+  const liveRows = useMemo(
+    () => applyLiveFleetAgents(fleet.rows, liveSubagents),
+    [fleet.rows, liveSubagents],
+  );
   const presented = useMemo(
-    () => presentFleet(fleet.rows, runsWithTokens, nowMs),
-    [fleet.rows, runsWithTokens, nowMs],
+    () => presentFleet(liveRows, runsWithTokens, nowMs),
+    [liveRows, runsWithTokens, nowMs],
   );
 
   useEffect(() => {

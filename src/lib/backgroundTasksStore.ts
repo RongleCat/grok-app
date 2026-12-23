@@ -4,16 +4,20 @@
  * Subscribed from that pane. Not App or AppWorkbench state.
  */
 import { useSyncExternalStore } from "react";
+import { buildBackgroundFleet, type FleetWireEvent } from "./backgroundFleet";
 
-export type FleetWireEvent = {
-  kind: string;
-  body: unknown;
-};
+export type { FleetWireEvent } from "./backgroundFleet";
 
 type Listener = () => void;
 
 const EMPTY: FleetWireEvent[] = [];
-const MAX_EVENTS = 200;
+const MAX_PENDING_EVENTS = 32;
+const MAX_COMPLETED_TASKS = 128;
+const MAX_SEEN_KEYS = 600;
+const MAX_SESSIONS = 64;
+// Off-screen transcript rows may get no terminal observation until reopened.
+// Protect recent activity, without pinning abandoned transcript caches forever.
+const ACTIVE_TRANSCRIPT_GRACE_MS = 30 * 60_000;
 /** Pane id for a new chat that does not have a session id yet. */
 export const FLEET_DRAFT_ID = "__draft__";
 
@@ -21,15 +25,69 @@ let focusId: string | null = null;
 let revision = 0;
 let chatSessionId: string | null = null;
 let chatStreaming = false;
-/** Per open chat. A missing key means the user has not opened that chat's pane. */
-const openBySession = new Map<string, boolean>();
-const eventsBySession = new Map<string, FleetWireEvent[]>();
-/**
- * Row ids already shown for a chat, including finished ones. Lives here, not
- * in the pane, so closing the pane still sticks if the chat view remounts.
- * Only a later running row that is not already here reopens it.
- */
-const seenRowsBySession = new Map<string, Set<string>>();
+type SessionFleet = {
+  open?: boolean;
+  events: FleetWireEvent[];
+  /** Cache only until the next event, used when choosing a cold victim. */
+  liveWire?: boolean;
+  seen: Set<string>;
+  activeUntil: number;
+};
+
+const sessions = new Map<string, SessionFleet>();
+
+/** Keep the session's events, dismissals and pane state together. Evict
+ * completed, least-recently-used sessions before any running work. */
+function touch(sid: string): SessionFleet {
+  const session: SessionFleet = sessions.get(sid) ?? {
+    events: [],
+    seen: new Set<string>(),
+    activeUntil: 0,
+  };
+  sessions.delete(sid);
+  sessions.set(sid, session);
+  if (sessions.size > MAX_SESSIONS) {
+    for (const [id, candidate] of sessions) {
+      if (id === sid || id === chatSessionId || id === FLEET_DRAFT_ID || candidate.activeUntil > Date.now()) continue;
+      candidate.liveWire ??= candidate.events.length > 0 &&
+        buildBackgroundFleet({ events: candidate.events }).rows.some((row) => row.running);
+      if (candidate.liveWire) continue;
+      sessions.delete(id);
+      if (sessions.size <= MAX_SESSIONS) break;
+    }
+  }
+  return session;
+}
+
+/** Fold bursts into one bounded snapshot using the same shell projection
+ * as the drawer. Never discard a live task because newer history arrived. */
+function compactEvents(events: FleetWireEvent[]): FleetWireEvent[] {
+  const rows = buildBackgroundFleet({ events }).rows;
+  const live = rows.filter((row) => row.running);
+  const history = rows.filter((row) => !row.running);
+  if (history.length > MAX_COMPLETED_TASKS) {
+    // The projection keeps original spawn order. A long-lived task that
+    // just finished must stay ahead of older history, despite its early id.
+    const changed = new Set(buildBackgroundFleet({ events: events.slice(1) }).rows.map((row) => row.id));
+    history.sort((a, b) => Number(changed.has(a.id)) - Number(changed.has(b.id)));
+  }
+  const recent = history.slice(-MAX_COMPLETED_TASKS);
+  const tasks = [...live, ...recent].map((row) => ({
+    task_id: row.id,
+    tool_call_id: row.toolCallId,
+    kind: row.shellKind,
+    status: row.running ? "running" : "finished",
+    command: row.title === row.id ? undefined : row.title,
+    output: row.lastLine,
+    output_file: row.outputFile,
+    exit_code: row.exitCode,
+    tokens: row.tokens,
+    started_at: row.startedAtMs == null ? undefined : { secs_since_epoch: row.startedAtMs / 1000 },
+    ended_at: row.endedAtMs == null ? undefined : { secs_since_epoch: row.endedAtMs / 1000 },
+  }));
+  return [{ kind: "background_tasks", body: { tasks } }];
+}
+
 const listeners = new Set<Listener>();
 
 export type BackgroundTasksSnapshot = {
@@ -50,7 +108,7 @@ let snapshot: BackgroundTasksSnapshot = {
 
 function sessionPaneOpen(sessionId: string | null): boolean {
   if (!sessionId) return false;
-  return openBySession.get(sessionId) === true;
+  return sessions.get(sessionId)?.open === true;
 }
 
 function publish(): void {
@@ -72,18 +130,16 @@ function publish(): void {
  */
 export function adoptDraftFleet(sessionId: string): void {
   const sid = sessionId.trim();
-  if (!sid || sid === FLEET_DRAFT_ID || openBySession.has(sid)) {
-    openBySession.delete(FLEET_DRAFT_ID);
-    return;
+  const draft = sessions.get(FLEET_DRAFT_ID);
+  sessions.delete(FLEET_DRAFT_ID);
+  if (sid && sid !== FLEET_DRAFT_ID && draft?.open != null && sessions.get(sid)?.open == null) {
+    touch(sid).open = draft.open;
   }
-  openBySession.set(sid, openBySession.get(FLEET_DRAFT_ID) === true);
-  openBySession.delete(FLEET_DRAFT_ID);
 }
 
 /** Drop the new-chat pane so it does not leak onto another chat. */
 export function clearDraftFleet(): void {
-  if (!openBySession.has(FLEET_DRAFT_ID)) return;
-  openBySession.delete(FLEET_DRAFT_ID);
+  sessions.delete(FLEET_DRAFT_ID);
 }
 
 function rowKeys(row: {
@@ -114,36 +170,53 @@ export function noteFleetRowsForAutoOpen(
     toolCallId?: string;
     childSessionId?: string;
     running?: boolean;
+    kind?: string;
   }[],
 ): boolean {
   const sid = sessionId.trim();
   if (!sid || rows.length === 0) return false;
-  let seen = seenRowsBySession.get(sid);
-  if (!seen) {
-    seen = new Set();
-    seenRowsBySession.set(sid, seen);
-  }
-  const bag = seen;
+  const session = touch(sid);
+  const { seen } = session;
+  const active = new Set<string>();
   let open = false;
   for (const row of rows) {
     const keys = rowKeys(row);
     if (keys.length === 0) continue;
-    if (!keys.some((key) => bag.has(key)) && row.running === true) open = true;
-    for (const key of keys) bag.add(key);
+    if (row.running && !keys.some((key) => seen.has(key))) open = true;
+    for (const key of keys) {
+      seen.add(key);
+      if (row.running) active.add(key);
+    }
+  }
+  // Shell liveness is tracked by wire snapshots even if an off-screen
+  // completion arrived after the pane last rendered.
+  session.activeUntil = rows.some((row) => row.running && row.kind !== "shell")
+    ? Date.now() + ACTIVE_TRANSCRIPT_GRACE_MS
+    : 0;
+  if (seen.size > MAX_SEEN_KEYS) {
+    for (const key of seen) {
+      if (!active.has(key)) seen.delete(key);
+      if (seen.size <= MAX_SEEN_KEYS) break;
+    }
   }
   return open;
 }
 
 /** Forget remembered row ids. Tests use this so auto-open starts clean. */
 export function forgetFleetAutoOpen(): void {
-  seenRowsBySession.clear();
+  for (const session of sessions.values()) {
+    session.seen.clear();
+    session.activeUntil = 0;
+  }
 }
 
 /** Which open chat the right-hand list belongs to. */
 export function setFleetChatContext(sessionId: string | null, streaming: boolean): void {
   const sid = (sessionId || "").trim() || null;
   if (chatSessionId === sid && chatStreaming === streaming) return;
+  if (chatSessionId !== sid) focusId = null;
   chatSessionId = sid;
+  if (sid) touch(sid);
   chatStreaming = streaming;
   publish();
 }
@@ -168,30 +241,30 @@ export function useBackgroundTasks(): BackgroundTasksSnapshot {
 }
 
 export function backgroundFleetEvents(sessionId: string): readonly FleetWireEvent[] {
-  return eventsBySession.get(sessionId) ?? EMPTY;
+  return sessions.get(sessionId)?.events ?? EMPTY;
 }
 
 export function pushFleetEvent(sessionId: string, kind: string, body: unknown): void {
   const sid = sessionId.trim();
   const eventKind = kind.trim();
   if (!sid || !eventKind) return;
-  const prev = eventsBySession.get(sid) ?? EMPTY;
-  const next = prev.length >= MAX_EVENTS ? prev.slice(prev.length - (MAX_EVENTS - 1)) : prev.slice();
-  next.push({ kind: eventKind, body });
-  eventsBySession.set(sid, next);
-  publish();
+  const session = touch(sid);
+  const events = [...session.events, { kind: eventKind, body }];
+  session.events = events.length > MAX_PENDING_EVENTS ? compactEvents(events) : events;
+  session.liveWire = undefined;
+  if (sid === chatSessionId) publish();
 }
 
 export function setBackgroundTasksOpen(next: boolean): void {
   if (!chatSessionId) return;
   if (sessionPaneOpen(chatSessionId) === next) return;
-  openBySession.set(chatSessionId, next);
+  touch(chatSessionId).open = next;
   publish();
 }
 
 export function toggleBackgroundTasks(): void {
   if (!chatSessionId) return;
-  openBySession.set(chatSessionId, !sessionPaneOpen(chatSessionId));
+  touch(chatSessionId).open = !sessionPaneOpen(chatSessionId);
   publish();
 }
 
@@ -199,9 +272,9 @@ export function toggleBackgroundTasks(): void {
 export function focusFleetRow(sessionId: string, id: string): void {
   const rowId = id.trim();
   const sid = sessionId.trim();
-  if (!rowId) return;
+  if (!rowId || !sid || sid !== chatSessionId) return;
   focusId = rowId;
-  if (sid) openBySession.set(sid, true);
+  touch(sid).open = true;
   publish();
 }
 

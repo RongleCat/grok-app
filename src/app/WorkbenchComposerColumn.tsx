@@ -1019,6 +1019,8 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                     effortLow: tr("effort.low"),
                     effortXhigh: tr("effort.xhigh"),
                     effortMax: tr("effort.max"),
+                    effortMinimal: tr("effort.minimal"),
+                    effortNone: tr("effort.none"),
                     modelSearchPlaceholder: tr(
                       "composer.modelSearchPlaceholder",
                     ),

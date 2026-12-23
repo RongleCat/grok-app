@@ -56,6 +56,7 @@ mod cc_switch_import;
 mod cli_install;
 
 mod cli_probe;
+mod cli_unified;
 
 mod cli_sessions;
 
@@ -557,6 +558,8 @@ pub fn run() {
                     );
                 }
                 WindowEvent::Focused(focused) if window.label() == "main" => {
+                    #[cfg(windows)]
+                    win_webview_recovery::on_main_focus(window.app_handle(), *focused);
                     // Launch first-interaction dead-zone diagnosis: trace every
                     // key-window transition so a lost activation race is visible
                     // in the log (first click / ⌘, eaten = no Focused(true)).

@@ -29,6 +29,18 @@ function toolUnit(
 }
 
 describe("collectTurnModifiedPaths", () => {
+  it("excludes non-successes and resolves completed target input (#1401)", () => {
+    const units = ["failed", "denied", "cancelled", "rejected", "in_progress", "completed"]
+      .map((status, i): TimelineUnit => ({
+        kind: "tool", si: i,
+        tool: {
+          kind: "tool", toolCallId: String(i), toolKind: "write",
+          status, input: status + ".txt", title: "Write",
+        },
+      }));
+    expect(collectTurnModifiedPaths(units)).toEqual(["completed.txt"]);
+  });
+
   it("collects unique edit paths in encounter order", () => {
     const units: TimelineUnit[] = [
       toolUnit("r1", "read_file", "/p/a.ts"),
@@ -125,6 +137,15 @@ function change(
 }
 
 describe("buildTurnChangedFileCards", () => {
+  it("does not borrow failed proposals or unrelated same-name patches", () => {
+    const cards = buildTurnChangedFileCards(["a.ts", "src/a.ts", "src/b.ts"], [
+      change({ path: "lib/a.ts", after: "one" }),
+      change({ path: "test/a.ts", after: "two" }),
+      change({ path: "src/b.ts", status: "denied", after: "proposal" }),
+    ]);
+    expect(cards.every((card) => !card.hasSnippet)).toBe(true);
+  });
+
   it("attaches unified patch and deltas when before/after exist", () => {
     const cards = buildTurnChangedFileCards(
       ["/proj/a.ts", "/proj/b.ts"],

@@ -42,7 +42,12 @@ export function AboutSection() {
           }
           id="settings-anchor-aboutCli"
         >
-          <CliUpdateRow t={t} cliFound={cliInfo.found} autoCheck />
+          <CliUpdateRow
+            t={t}
+            cliFound={cliInfo.found}
+            searchHit={!!rowHighlight("settings-anchor-aboutCli")}
+            autoCheck
+          />
         </div>
       </div>
       <DeveloperModeSection t={t} rowHighlight={rowHighlight} />

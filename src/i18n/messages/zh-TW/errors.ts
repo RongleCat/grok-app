@@ -30,6 +30,8 @@ export const zhTWErrors = {
   "error.deck.authCustom.cause": "目前通道是自訂中轉。官方重新登入修不好中轉金鑰。請到「服務商」更新金鑰、切換官方，或對通道做 Ping。",
   "error.deck.network.problem": "網路或模型服務異常",
   "error.deck.network.cause": "DNS/逾時、中轉 5xx、base URL 錯誤，或模型 ID 不可用。受限網路請到「設定 → 網路」設定代理——短連線探測通過不代表串流請求不逾時。",
+  "error.deck.declined.problem": "模型拒絕了這次請求",
+  "error.deck.declined.cause": "對話已保留，可以繼續提問。",
   "error.deck.crash.problem": "Agent 處理程序異常結束",
   "error.deck.crash.cause": "Agent 當掉或通訊中斷。對話紀錄仍保留，可重新連線後繼續。",
   "error.deck.quota.problem": "已達到免費用量上限",

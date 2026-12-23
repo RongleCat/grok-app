@@ -156,7 +156,7 @@ export const zhAutomations = {
   "automations.confirmUnexpected.message": "对话里出现了定时配置「{title}」（{frequency} · {time}）。若你只是在设目标/原则而不是闹钟，请取消。确认后才会写入已安排。",
   "automations.confirmUnexpected.confirm": "创建定时任务",
   "automations.confirmUnexpected.dismissed": "已跳过，未创建定时任务",
-  "automations.emptySession": "此会话暂无消息（可能创建后连接 Agent 失败）。可删除后重试，或新建会话。",
+  "automations.emptySession": "暂无消息，发送一条消息即可继续。",
   "automations.connectFailed": "已安排任务无法连接 Agent：{detail}",
   "automations.msgTag": "已安排",
   "mirror.connect": "连接设备",

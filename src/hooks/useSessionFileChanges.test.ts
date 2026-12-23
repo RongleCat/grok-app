@@ -31,6 +31,19 @@ describe("useSessionFileChanges", () => {
     expect(result.current.changesFor("")).toEqual([]);
   });
 
+  it("keeps failed and pending proposals out of Review and the dirty count", () => {
+    const { result } = renderHook(() => useSessionFileChanges());
+    act(() => {
+      result.current.setSessionChangesById({
+        s1: [change("ok.ts"), { ...change("pending.ts"), status: "pending" },
+          { ...change("no.ts"), status: "denied" }],
+      });
+    });
+    const rows = result.current.changesFor("s1");
+    expect(rows.map((item) => item.path)).toEqual(["ok.ts"]);
+    expect(result.current.changesFor("s1")).toBe(rows);
+  });
+
   it("returns recorded changes per session id", () => {
     const { result } = renderHook(() => useSessionFileChanges());
     act(() => {

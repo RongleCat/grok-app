@@ -40,6 +40,7 @@ import {
 import { isSshRemoteProject } from "@/lib/projectPath";
 import { sessionShellStore } from "@/lib/sessionShellStore";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
+import { cancelSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { useSessionShellActions } from "@/hooks/useSessionShell";
 import { useSessionMruNav } from "@/hooks/useSessionMruNav";
 
@@ -331,6 +332,7 @@ export function useSessionNavigation(opts: {
 
       const leavingId = leavingBeforeOpen;
       if (leavingId) {
+        cancelSessionJournalPoll(leavingId);
         sessionTranscriptStore.cacheSession(
           leavingId,
           snapshotOutgoingMessages(
@@ -535,6 +537,7 @@ export function useSessionNavigation(opts: {
       invalidateOpenPipelines();
 
       if (leavingId) {
+        cancelSessionJournalPoll(leavingId);
         sessionTranscriptStore.cacheSession(
           leavingId,
           snapshotOutgoingMessages(

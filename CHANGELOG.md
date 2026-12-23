@@ -15,23 +15,53 @@ See `docs/llm-wiki/release.md`.
 
 ### Added
 
+- Grok Build 2.0 now shows your signed-in models, context sizes and remaining quota.
+- Search and switch models directly from the composer with the keyboard.
 - Background tasks now show workflow phases, agents and token usage as they run.
 
 **中文 · 新增**
 
+- 支持 Grok Build 2.0，可查看当前账号的模型、上下文长度和剩余额度。
+- 在输入框旁打开模型菜单即可搜索，按回车切换。
 - 后台任务面板会显示工作流阶段、子代理和用量。
+
+### Improved
+
+- Long chats reuse unchanged history and release older saved conversations from memory.
+- Settings search opens matching controls, including folded options.
+- Permission settings use one selector and advanced update options stay folded.
+
+**中文 · 优化**
+
+- 长对话同步时复用未变的历史，并释放较早会话占用的缓存。
+- 设置搜索支持键盘选择，命中折叠项时自动展开。
+- 权限设置合并为一个选择器，更新的高级选项默认收起。
 
 ### Fixed
 
 - Background agents stay marked as running after the launch call returns.
 - A new run with the same workflow name keeps its own progress.
-- Legacy plugin sign-in no longer waits on Windows for a stdin close that may never arrive.
+- You can send again after rewinding the first message in a chat.
+- Cancelled subagents stop appearing as active even when a final tool update is missing.
+- File previews and rejected edits no longer count as completed changes.
+- Reading files and signing into older plugins no longer hang on Windows.
+- Model refusals leave the conversation ready for another message.
+- Clicking the title bar after restoring a Mac window keeps it in place.
+- Markdown exports preserve blank lines and search highlights align with Unicode text.
+- Files dropped from Windows network shares keep their original paths.
 
 **中文 · 修复**
 
 - 后台子代理启动后会继续显示为运行中，直到任务结束。
 - 同名工作流每次运行的进度分开显示。
-- 旧版插件登录在 Windows 上不再等待可能不会到来的标准输入关闭。
+- 回退到首条消息后可以直接按回车继续对话。
+- 取消子代理后，即使缺少最后一条工具回执，任务也会结束。
+- 文件预览和被拒绝的写入不再显示为已修改。
+- 修复 Windows 读取文件和旧版插件登录时卡住的问题。
+- 模型拒绝请求后可以继续对话，界面不再误报崩溃。
+- 修复 Mac 窗口恢复后点击标题栏发生偏移的问题。
+- 导出 Markdown 时保留空行，搜索高亮能对齐 Unicode 文本。
+- 从 Windows 网络共享拖入的文件保留完整路径。
 
 ## [0.2.51] - 2026-11-14
 

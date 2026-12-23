@@ -515,12 +515,8 @@ pub async fn cli_doctor_fix(id: String) -> Result<serde_json::Value, String> {
 /// installing a newer CLI while the App bundle is behind.
 #[tauri::command]
 pub async fn cli_update_check() -> Result<crate::cli_update::CliUpdateCheck, String> {
-    let mut dto = tauri::async_runtime::spawn_blocking(|| {
-        let settings = store::load_settings();
-        crate::cli_update::check_cli_update(settings.manual_cli_path.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let manual = store::load_settings().manual_cli_path;
+    let mut dto = crate::cli_update::check_cli_update(manual).await?;
 
     let app_ver = env!("CARGO_PKG_VERSION");
     let (latest_app, app_update_available) =
@@ -541,9 +537,9 @@ pub async fn cli_update_check() -> Result<crate::cli_update::CliUpdateCheck, Str
 
 /// Install CLI update / switch channel / pin version.
 ///
-/// Optional `channel` (`stable`|`alpha`), `version` pin, and `force` reinstall.
+/// Optional `channel` (`stable`|`alpha`|`unified`|`legacy-stable`), `version` pin, and `force` reinstall.
 /// Channel switch and version pin are mutually exclusive; unknown channels error
-/// (never invented). Plain update still falls back to App install trust-chain.
+/// (never invented). The legacy installer is disabled on 2.x.
 ///
 /// When the App is behind (#1009), pass `acknowledge_app_behind: true` after the
 /// UI warning; otherwise Host soft-fails with an `APP_BEHIND:` error.

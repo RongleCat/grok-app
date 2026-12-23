@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::acp_client::{AcpClient, AskUserOutcome, PermissionOutcome};
-use crate::error::{AgentError, AgentErrorCode};
+use crate::error::AgentErrorCode;
 use crate::journal_throttle::is_paragraph_break;
 use crate::mock_acp::{self, StreamChunk};
 use crate::session_fsm::SessionState;
@@ -16,6 +16,31 @@ use crate::store::{self, ChatMessageStored, MessageAttachmentStored};
 use super::*;
 
 impl SessionManager {
+    /// Validate *before* opening a turn or appending the user row. An alive
+    /// process with no route (e.g. after rewind) needs the same single
+    /// reconnect as a reclaimed process, not an asynchronous crash (#1407).
+    pub(super) fn prompt_binding(
+        s: &LiveSession,
+    ) -> Result<Option<(Arc<AcpClient>, String)>, String> {
+        if s.backend == "mock_acp" {
+            return Ok(None);
+        }
+        let client = s.acp.as_ref().filter(|c| c.is_alive());
+        let sid = s
+            .meta
+            .agent_session_id
+            .as_ref()
+            .filter(|id| !id.trim().is_empty());
+        match (client, sid) {
+            (Some(client), Some(sid)) => Ok(Some((Arc::clone(client), sid.clone()))),
+            _ => Err(format!(
+                "{}: chat {} has no live agent process — reconnect and retry",
+                AgentErrorCode::ConnectFailed.as_str(),
+                s.app_session_id
+            )),
+        }
+    }
+
     pub async fn send_message(
         self: &Arc<Self>,
         app: AppHandle,
@@ -56,6 +81,16 @@ impl SessionManager {
         // agent_prompt after history bootstrap (see below). Do not rewrite
         // here only — bootstrap can reintroduce @image paths from the journal.
 
+        // Take this chat's lock first. A slow rewind in A must not hold
+        // connect_lock while B is trying to open a turn.
+        let app_sid = session_id
+            .clone()
+            .or_else(|| self.inner.lock().as_ref().map(|s| s.app_session_id.clone()))
+            .ok_or("no active session")?;
+        let journal_lock = self.post_turn_journal_lock(&app_sid);
+        let journal_guard = journal_lock.lock().await;
+        let (goal_cmd, request_text) = detach_current_goal_command(&stripped_text);
+
         // Serialize against connect for the whole focus + turn-open window, so
         // the slot cannot move between the target check and `begin_stream`.
         let Some(_focus_guard) = self
@@ -81,24 +116,6 @@ impl SessionManager {
             }
         }
 
-        // Open the turn on the target wherever it sits (live **or** background).
-        // Multi-window: a secondary send must not require stealing the live focus
-        // from a main-window mid-turn when the target already has a warm agent.
-        let target_sid = session_id
-            .clone()
-            .or_else(|| self.inner.lock().as_ref().map(|s| s.app_session_id.clone()));
-        let Some(app_sid) = target_sid else {
-            return Err("no active session".into());
-        };
-
-        // A delayed reconcile from the preceding turn performs a journal
-        // read-modify-write. Keep this user append mutually exclusive with
-        // each reconcile attempt so neither can overwrite the other's rows.
-        // Capture this send's `/goal` before attach, history, or the lookup
-        // hint are prepended. Those blocks can contain the same line.
-        let (goal_cmd, request_text) = detach_current_goal_command(&stripped_text);
-        let journal_lock = self.post_turn_journal_lock(&app_sid);
-        let journal_guard = journal_lock.lock().await;
         let open = self.with_session_mut(&app_sid, |s| {
             if let Some(target) = session_id.as_deref() {
                 if s.app_session_id != target {
@@ -120,6 +137,7 @@ impl SessionManager {
                 ));
             }
 
+            let binding = Self::prompt_binding(s)?;
             let mut agent_prompt = crate::session_attach::agent_prompt_after_attach(
                 &request_text,
                 &attached,
@@ -227,32 +245,22 @@ impl SessionManager {
                     "turn-start session metadata update failed after user journal: {e}"
                 );
             }
-            Ok((
-                s.backend.clone(),
-                s.app_session_id.clone(),
-                s.acp.clone(),
-                s.meta.agent_session_id.clone(),
-                agent_prompt,
-                mid,
-                turn_id,
-                user_row,
-            ))
+            Ok((binding, agent_prompt, mid, turn_id, user_row))
         });
         drop(journal_guard);
-        let (backend, app_sid, acp, agent_sid, agent_prompt, message_id, turn_id, user_row) =
-            match open {
-                Some(Ok(v)) => v,
-                Some(Err(e)) => {
-                    self.emit_for_session(&app, &app_sid);
-                    return Err(e);
-                }
-                None => {
-                    return Err(format!(
-                        "{}: chat {app_sid} has no live agent process — reconnect and retry",
-                        AgentErrorCode::ConnectFailed.as_str()
-                    ));
-                }
-            };
+        let (binding, agent_prompt, message_id, turn_id, user_row) = match open {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                self.emit_for_session(&app, &app_sid);
+                return Err(e);
+            }
+            None => {
+                return Err(format!(
+                    "{}: chat {app_sid} has no live agent process — reconnect and retry",
+                    AgentErrorCode::ConnectFailed.as_str()
+                ));
+            }
+        };
         // The session slot is now in `Streaming` and owns its ACP client. Do
         // not hold the global connect/park lock while host vision or another
         // side-channel performs network/CLI work (official vision can take
@@ -424,7 +432,7 @@ impl SessionManager {
             ));
         }
 
-        if backend == "mock_acp" || AcpClient::use_mock() {
+        let Some((acp, agent_sid)) = binding else {
             let mgr = Arc::clone(self);
             let app_done = app.clone();
             let turn_sid = app_sid.clone();
@@ -499,23 +507,8 @@ impl SessionManager {
                 return Ok(snap);
             }
             return Ok(self.snapshot());
-        }
-
-        // Bail *after* the turn was opened → roll it back, or the chat is stuck
-        // forever: `prompt_in_flight` blocks both parking and the next send.
-        let Some(acp) = acp else {
-            self.with_session_mut(&app_sid, |s| {
-                s.prompt_in_flight = false;
-                s.streaming_message_id = None;
-                s.active_turn_id = None;
-                s.stream_message_id_locked = false;
-                if s.fsm.state() == SessionState::Streaming {
-                    let _ = s.fsm.end_stream();
-                }
-            });
-            self.emit_for_session(&app, &app_sid);
-            return Err("ACP client missing".into());
         };
+
         let mgr = Arc::clone(self);
         let app2 = app.clone();
         let turn_sid = app_sid.clone();
@@ -523,13 +516,7 @@ impl SessionManager {
             // Explicit session id: on a shared process the CLI's “recently
             // bound” id may belong to another App session — prompts must
             // target this chat's own agent session.
-            let outcome = match agent_sid {
-                Some(sid) => acp.prompt_for(&sid, &agent_prompt).await,
-                None => Err(AgentError::new(
-                    AgentErrorCode::AgentCrashed,
-                    "chat has no agent session id (reconnect)",
-                )),
-            };
+            let outcome = acp.prompt_for(&agent_sid, &agent_prompt).await;
             match outcome {
                 Err(e) => {
                     // Route by session id: this chat may have been demoted to
@@ -540,6 +527,10 @@ impl SessionManager {
                     let mut pending_emits = Vec::new();
                     let mut pending_persists = Vec::new();
                     mgr.with_session_mut(&turn_sid, |s| {
+                        // Stop → rewind → send can already own a different turn.
+                        if s.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                            return;
+                        }
                         // The RPC failed, so no authoritative PromptComplete will
                         // arrive. Release the turn or the chat stays un-parkable
                         // and refuses further sends.
@@ -583,6 +574,9 @@ impl SessionManager {
                     let mut pending_emits = Vec::new();
                     let mut pending_persists = Vec::new();
                     mgr.with_session_mut(&turn_sid, |s| {
+                        if s.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                            return;
+                        }
                         // Only heal sticky *Streaming* here — leave
                         // AwaitingPermission alone (user gate still live).
                         let sticky_streaming = s.fsm.state() == SessionState::Streaming;

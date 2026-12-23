@@ -61,8 +61,6 @@ import {
 } from "@/lib/grokCatalog";
 import type { ComposerPrefsScope, PermissionPolicyId } from "@/lib/grokCatalog";
 import {
-  CLI_PERMISSION_MODES,
-  cliPermissionModeToPolicy,
   isPolicyCliOneToOne,
   policyToCliPermissionMode,
 } from "@/lib/permissionModeMap";
@@ -85,6 +83,8 @@ import { MemoryEmbedPanel } from "@/components/MemoryEmbedPanel";
 import { CodebaseIndexingPanel } from "@/components/CodebaseIndexingPanel";
 import { CodebaseSearchPanel } from "@/components/CodebaseSearchPanel";
 import { AgentConfigTomlPanel } from "@/components/AgentConfigTomlPanel";
+import { AvailableModelsRow } from "./AvailableModelsRow";
+import { BackgroundWaitRow } from "./BackgroundWaitRow";
 import { CliSessionsPanel } from "./CliSessionsPanel";
 import { SettingsTabStrip, UiCheck } from "./shared";
 import { resolveLocale } from "@/i18n";
@@ -111,9 +111,6 @@ export function GeneralSection() {
     alwaysQuitWithoutAsking,
     askUserTimeoutSec,
     autoWakeEnabled,
-    availableModels = [],
-    backgroundWaitPolicy,
-    backgroundWaitTimeoutSec = 600,
     clearMemoryBusy,
     cliInfo,
     closeToTray,
@@ -151,8 +148,6 @@ export function GeneralSection() {
     onAllowedTools,
     onAskUserTimeoutSec,
     onAutoWakeEnabled,
-    onBackgroundWaitPolicy,
-    onBackgroundWaitTimeoutSec,
     onCliSessionsImported,
     onCloseToTray,
     onCompactionDetail,
@@ -318,39 +313,7 @@ export function GeneralSection() {
                   />
                 </div>
               )}
-              <div
-                className={"settings-row settings-row--stack" + rowHighlight("settings-anchor-availableModels")}
-                id="settings-anchor-availableModels"
-              >
-                <div className="settings-row__text">
-                  <div className="settings-row__label">
-                    {t("settings.availableModels")}
-                  </div>
-                  <div className="settings-row__desc">
-                    {t("settings.availableModelsDesc")}
-                  </div>
-                </div>
-                <div className="settings-models-list" role="list">
-                  {availableModels.length === 0 ? (
-                    <span className="settings-row__desc">
-                      {t("settings.availableModelsEmpty")}
-                    </span>
-                  ) : (
-                    availableModels.map((m) => (
-                      <div
-                        key={m.id}
-                        className="settings-models-list__item"
-                        role="listitem"
-                      >
-                        <span className="settings-models-list__name">
-                          {m.label}
-                        </span>
-                        <span className="settings-models-list__id">{m.id}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
+              <AvailableModelsRow />
               <div
                 className={
                   "settings-row" +
@@ -493,7 +456,11 @@ export function GeneralSection() {
             <>
             <div className="settings-card" id="settings-anchor-permissionRules">
               <div
-                className={"settings-row settings-row--stack" + rowHighlight("settings-anchor-permissionPolicy")}
+                className={
+                  "settings-row settings-row--stack" +
+                  (rowHighlight("settings-anchor-permissionPolicy") ||
+                    rowHighlight("settings-anchor-cliPermissionModeAdvanced"))
+                }
                 id="settings-anchor-permissionPolicy"
               >
                 <div className="settings-row__text">
@@ -506,6 +473,8 @@ export function GeneralSection() {
                   </div>
                 </div>
                 <Select
+                  aria-label={t("settings.permissionDeep")}
+                  title={t("settings.permissionCliAdvancedDesc")}
                   value={policy}
                   onChange={(v) => onPolicy(v as PermissionPolicyId)}
                   options={PERMISSION_POLICIES.map((p) => ({
@@ -528,62 +497,17 @@ export function GeneralSection() {
                   className="settings-row__desc"
                   id="settings-anchor-cliPermissionMode"
                 >
-                  {t("settings.permissionCliMode", {
-                    mode: policyToCliPermissionMode(policy),
-                  })}
+                  <span id="settings-anchor-cliPermissionModeAdvanced">
+                    {t("settings.permissionCliMode", {
+                      mode: policyToCliPermissionMode(policy),
+                    })}
+                  </span>
                   {!isPolicyCliOneToOne(policy) ? (
                     <>
                       {" "}
                       {t("settings.permissionCliModeNotOneToOne")}
                     </>
                   ) : null}
-                </div>
-              </div>
-              <div
-                className={
-                  "settings-row settings-row--stack" +
-                  rowHighlight("settings-anchor-cliPermissionModeAdvanced")
-                }
-                id="settings-anchor-cliPermissionModeAdvanced"
-              >
-                <div className="settings-row__text">
-                  <div className="settings-row__label">
-                    {t("settings.permissionCliAdvanced")}
-                  </div>
-                  <div className="settings-row__desc">
-                    {t("settings.permissionCliAdvancedDesc")}
-                  </div>
-                </div>
-                <Select
-                  value={policyToCliPermissionMode(policy)}
-                  onChange={(v) => {
-                    if (v === "plan") {
-                      // Plan is a product session mode, not a stored policy.
-                      // Keep current policy; user switches Plan from the composer.
-                      return;
-                    }
-                    onPolicy(cliPermissionModeToPolicy(v));
-                  }}
-                  options={CLI_PERMISSION_MODES.map((mode) => ({
-                    value: mode,
-                    label: t(
-                      (
-                        {
-                          default: "cliPermission.default",
-                          acceptEdits: "cliPermission.acceptEdits",
-                          auto: "cliPermission.auto",
-                          dontAsk: "cliPermission.dontAsk",
-                          bypassPermissions: "cliPermission.bypassPermissions",
-                          plan: "cliPermission.plan",
-                        } as const
-                      )[mode],
-                    ),
-                  }))}
-                />
-                <div className="settings-row__desc">
-                  {t("settings.permissionCliAdvancedHint", {
-                    mode: policyToCliPermissionMode(policy),
-                  })}
                 </div>
               </div>
               <div
@@ -882,82 +806,6 @@ export function GeneralSection() {
                       onMaxAgentTurns(Math.min(200, Math.max(0, Math.round(n))));
                     }}
                   />
-                </div>
-              ) : null}
-              {onBackgroundWaitPolicy ? (
-                <div
-                  className={
-                    "settings-row settings-row--stack" +
-                    rowHighlight("settings-anchor-backgroundWait")
-                  }
-                  id="settings-anchor-backgroundWait"
-                >
-                  <div className="settings-row__text">
-                    <div className="settings-row__label">
-                      {t("settings.backgroundWaitPolicy")}
-                    </div>
-                    <div className="settings-row__desc">
-                      {t("settings.backgroundWaitPolicyDesc")}
-                    </div>
-                  </div>
-                  <Select
-                    value={
-                      backgroundWaitPolicy === "no_wait" ||
-                      backgroundWaitPolicy === "timeout"
-                        ? backgroundWaitPolicy
-                        : "wait"
-                    }
-                    onChange={(v) => onBackgroundWaitPolicy(v)}
-                    options={[
-                      {
-                        value: "wait",
-                        label: t("settings.backgroundWait.wait"),
-                      },
-                      {
-                        value: "no_wait",
-                        label: t("settings.backgroundWait.noWait"),
-                      },
-                      {
-                        value: "timeout",
-                        label: t("settings.backgroundWait.timeout"),
-                      },
-                    ]}
-                    aria-label={t("settings.backgroundWaitPolicy")}
-                  />
-                  {backgroundWaitPolicy === "timeout" &&
-                  onBackgroundWaitTimeoutSec ? (
-                    <>
-                      <div className="settings-row__text">
-                        <div className="settings-row__label">
-                          {t("settings.backgroundWaitTimeout")}
-                        </div>
-                        <div className="settings-row__desc">
-                          {t("settings.backgroundWaitTimeoutDesc")}
-                        </div>
-                      </div>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min={1}
-                        max={3600}
-                        step={1}
-                        value={
-                          backgroundWaitTimeoutSec > 0
-                            ? backgroundWaitTimeoutSec
-                            : 600
-                        }
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          const n = Number(raw);
-                          if (!Number.isFinite(n)) return;
-                          onBackgroundWaitTimeoutSec(
-                            Math.min(3600, Math.max(1, Math.round(n))),
-                          );
-                        }}
-                        aria-label={t("settings.backgroundWaitTimeout")}
-                      />
-                    </>
-                  ) : null}
                 </div>
               ) : null}
               {onPreferredAgent ? (
@@ -1910,6 +1758,7 @@ export function GeneralSection() {
                   ) : null}
                 </div>
               ) : null}
+              <BackgroundWaitRow />
               <div className={rowHighlight("settings-anchor-configTomlEdit")}>
                 <AgentConfigEditPanel locale={resolveLocale(locale)} />
               </div>

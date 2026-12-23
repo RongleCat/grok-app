@@ -179,6 +179,11 @@ impl SessionManager {
         app_session_id: &str,
     ) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.post_turn_journal_locks.lock();
+        // A day of opening distinct chats used to retain every session id
+        // and mutex forever. A sole map reference means no owner or waiter.
+        if locks.len() >= 64 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         Arc::clone(
             locks
                 .entry(app_session_id.to_string())

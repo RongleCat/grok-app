@@ -450,6 +450,67 @@ describe("composer chip portal pops", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("hides unsupported effort controls for Auto without hiding other choices", async () => {
+    const user = userEvent.setup();
+    const onModel = vi.fn();
+    render(
+      <ComposerModelMenu
+        modelId="default"
+        models={[{id:"default",label:"Auto",supportsEffort:false},{id:"other",label:"Other"}]}
+        effort="high"
+        labels={{
+          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
+          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
+          modelGroupOfficial: "Official", contextWindow: "Context window",
+          contextWindowOfficial: "official", contextWindowCustom: "custom",
+          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
+          contextWindowOfficialHint: "unknown", advanced: "Advanced",
+        }}
+        onModel={onModel}
+        onEffort={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Model" });
+    await user.click(trigger);
+    expect(trigger.textContent).not.toContain("High");
+    expect(screen.queryByRole("slider")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Other" }));
+    expect(onModel).toHaveBeenCalledWith("other");
+  });
+
+  it("filters and switches models from the first screen with the keyboard", async () => {
+    const user = userEvent.setup();
+    const onModel = vi.fn();
+    render(
+      <ComposerModelMenu
+        modelId="grok-4.7"
+        effort="high"
+        labels={{
+          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
+          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
+          modelGroupOfficial: "Official", contextWindow: "Context window",
+          contextWindowOfficial: "official", contextWindowCustom: "custom",
+          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
+          contextWindowOfficialHint: "unknown", advanced: "Advanced",
+        }}
+        onModel={onModel}
+        onEffort={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Model" });
+    await user.click(trigger);
+    const search = screen.getByRole("searchbox");
+    expect(screen.getByRole("button", { name: "Grok 4.7" }).getAttribute("aria-pressed")).toBe("true");
+    await user.type(search, "missing{Enter}");
+    expect(screen.getByRole("status").textContent).toBe("No models");
+    expect(onModel).not.toHaveBeenCalled();
+    await user.clear(search);
+    await user.type(search, "4.6{ArrowDown}{Enter}");
+    expect(onModel).toHaveBeenCalledExactlyOnceWith("grok-4.6");
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("opens a combined model menu with an effort slider and Advanced", async () => {
     const user = userEvent.setup();
     render(
@@ -675,7 +736,7 @@ describe("composer chip portal pops", () => {
     const pop = bodyPop();
     expect(pop).not.toBeNull();
     expect(pop!.querySelector('[role="slider"]')).not.toBeNull();
-    expect(screen.queryByRole("searchbox", { name: "Search models" })).toBeNull();
+    expect(screen.getByRole("searchbox", { name: "Search models" })).toBeTruthy();
   });
 
   it("keeps context-window Save reachable in the Advanced flyout", async () => {

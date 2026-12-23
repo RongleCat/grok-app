@@ -474,6 +474,23 @@ fn enrich_recovers_mcp_tool_name_from_sparse_completed() {
 }
 
 #[test]
+fn enrich_recovers_subagent_identity_from_unified_other_update() {
+    let raw = json!({
+        "sessionUpdate": "tool_call_update",
+        "kind": "other",
+        "rawInput": { "variant": "Task", "run_in_background": false },
+        "_meta": { "x.ai/tool": { "name": "spawn_subagent", "kind": "task" } }
+    });
+    let (kind, title) = enrich_tool_identity_from_raw(&raw, "Review files", "other");
+    assert_eq!(kind, "spawn_subagent");
+    assert_eq!(title, "Review files");
+    assert_eq!(
+        enrich_tool_identity_from_raw(&raw, "Review files", "read").0,
+        "read"
+    );
+}
+
+#[test]
 fn enrich_recovers_search_tool_from_variant() {
     let raw = json!({
         "status": "completed",

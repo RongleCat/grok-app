@@ -126,6 +126,13 @@ Signature UI status (pure `deriveSignatureStatus` / `buildSignatureView`):
 
 The App **does not re-verify cryptographic signatures**; path presence and `managedSettingsActive` never invent `verify_ok`. CLI rejects bad signatures before writing. Soft-fail when CLI/inspect is missing.
 
+## Grok Build CLI updates
+
+- Runtime and About share the CLI update controls. Search also opens the advanced channel and version controls. Doctor offers the compact check and update flow.
+- A 2.x version or a `[unified]` banner identifies the unified CLI even when `grok update --check --json` omits the channel. Use the first version token, since the banner can also mention the public 1.x build.
+- Confirm the exact command before changing generations. The [Grok Build migration guide](https://docs.grok.com/build/whats-new) documents `grok update --channel unified` and `grok update --legacy-stable`. Re-probe the installed binary before reporting a successful switch.
+- An update failure on 2.x or an unrecognized installed version must never launch the legacy installer. A version pin or explicit channel switch also fails without that fallback.
+
 ## OS install caveats (before the wizard)
 
 The setup gate assumes the **desktop package already launches**. OS blocks and update-channel honesty are documented for users in the README — do not invent signature / SmartScreen status in the wizard:

@@ -498,7 +498,7 @@ pub(crate) fn prefer_auth_profile(
     }
 }
 
-fn signed_out_profile() -> AccountProfile {
+pub(crate) fn signed_out_profile() -> AccountProfile {
     AccountProfile {
         signed_in: false,
         auth_mode: None,
@@ -1583,7 +1583,21 @@ pub async fn account_status_opts(
     refresh_billing: bool,
     include_local_usage: bool,
 ) -> AccountStatus {
-    let profile = read_auth_profile();
+    let manual = manual_cli.map(str::to_owned);
+    let probe = tokio::task::spawn_blocking(move || cli_probe::probe_cli(manual.as_deref()))
+        .await
+        .unwrap_or_else(|_| cli_probe::probe_cli(manual_cli));
+    let unified = probe
+        .version
+        .as_deref()
+        .is_some_and(crate::cli_unified::is_unified);
+    let profile = if unified {
+        crate::cli_unified::profile(probe.path.as_deref().unwrap_or_default())
+            .await
+            .unwrap_or_else(signed_out_profile)
+    } else {
+        read_auth_profile()
+    };
     let secrets = store::load_secrets();
     let has_official = secrets
         .official_api_key
@@ -1595,10 +1609,23 @@ pub async fn account_status_opts(
         .as_ref()
         .map(|k| !k.is_empty())
         .unwrap_or(false);
-    let probe = cli_probe::probe_cli(manual_cli);
     let channel = channel_label(&profile, has_official, has_relay);
 
-    let billing = if refresh_billing {
+    // Do not attach a previous 1.x identity's quota to a different 2.x login.
+    let billing = if unified {
+        let current = crate::cli_unified::usage(
+            probe.path.as_deref().unwrap_or_default(),
+            &profile,
+            refresh_billing,
+        )
+        .await;
+        BillingSnapshot {
+            source: "unified".into(),
+            manage_url: USAGE_MANAGE_URL.into(),
+            subscribe_url: SUBSCRIBE_URL.into(),
+            ..current.unwrap_or_default()
+        }
+    } else if refresh_billing {
         if let Some(token) = read_access_token() {
             // Quota + subscription in parallel (settings/user are cheap vs gRPC billing).
             let (snap, sub_meta) = tokio::join!(
@@ -1675,12 +1702,17 @@ pub async fn account_status_opts(
         (Vec::new(), Vec::new())
     };
 
+    let cli_auth_present = if unified {
+        profile.signed_in
+    } else {
+        probe.cli_auth_present
+    };
     AccountStatus {
         profile,
         has_official_key: has_official,
         has_relay_key: has_relay,
         relay_base_url: secrets.relay_base_url,
-        cli_auth_present: probe.cli_auth_present,
+        cli_auth_present,
         cli_found: probe.found,
         cli_path: probe.path,
         channel,
@@ -1917,7 +1949,8 @@ If the browser showed a code to paste into Grok Build, start sign-in again and p
 
     // Wait briefly for auth.json to update if process returned quickly after browser flow.
     // OAuth/device can take longer; poll up to ~30s for credentials.
-    if exit_success || before_mtime.is_some() || device_url.is_some() {
+    let unified = crate::cli_unified::uses_unified(&cli).await;
+    if !unified && (exit_success || before_mtime.is_some() || device_url.is_some()) {
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let after = auth_json_path().metadata().and_then(|m| m.modified()).ok();
@@ -1931,8 +1964,14 @@ If the browser showed a code to paste into Grok Build, start sign-in again and p
         }
     }
 
-    let profile = read_auth_profile();
-    let ok = profile.signed_in;
+    let profile = if unified {
+        crate::cli_unified::profile(&cli)
+            .await
+            .unwrap_or_else(signed_out_profile)
+    } else {
+        read_auth_profile()
+    };
+    let ok = profile.signed_in && (!unified || exit_success);
 
     // Bind agent-home to the *current* route. Official mirrors OIDC;
     // custom must not receive auth.json (Grok Build would send OIDC to
@@ -1940,11 +1979,14 @@ If the browser showed a code to paste into Grok Build, start sign-in again and p
     // agents after ok so connect cannot reuse a process that initialized
     // with empty/stale auth.
     if ok {
+        crate::models_catalog::invalidate_unified();
+    }
+    if ok && !unified {
         crate::providers::prepare_route_auth_for_agent();
         crate::account_profiles::auto_snapshot_after_login();
     }
 
-    let message = if profile.signed_in {
+    let message = if ok {
         format!(
             "Signed in as {}",
             profile
@@ -1962,7 +2004,7 @@ If the browser showed a code to paste into Grok Build, start sign-in again and p
             .to_string();
         // Never echo tokens if CLI printed any.
         let detail = if detail.len() > 240 {
-            format!("{}…", &detail[..240])
+            format!("{}…", &detail[..detail.floor_char_boundary(240)])
         } else {
             detail
         };
@@ -1987,17 +2029,32 @@ Try another network/VPN, use device-code login, or configure a custom provider i
         message,
         device_url,
         device_code,
-        profile: if profile.signed_in {
-            Some(profile)
-        } else {
-            None
-        },
+        profile: if ok { Some(profile) } else { None },
         timed_out: false,
     }
 }
 
 pub async fn account_logout(manual_cli: Option<&str>) -> Result<AccountProfile, String> {
+    crate::models_catalog::invalidate_unified();
     if let Some(cli) = resolve_cli_path(manual_cli) {
+        if crate::cli_unified::uses_unified(&cli).await {
+            let mut cmd = crate::process_util::tokio_command(&cli);
+            crate::process_util::apply_cli_env_tokio(&mut cmd);
+            crate::proxy::apply_to_tokio_command(&mut cmd);
+            cmd.arg("logout")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let status = tokio::time::timeout(Duration::from_secs(15), cmd.status())
+                .await
+                .map_err(|_| "grok logout timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("grok logout: {status}"));
+            }
+            return Ok(signed_out_profile());
+        }
         let res = tokio::task::spawn_blocking(move || {
             let mut cmd = Command::new(&cli);
             cmd.arg("logout")

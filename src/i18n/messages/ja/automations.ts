@@ -155,7 +155,7 @@ export const jaAutomations = {
   "automations.confirmUnexpected.message": "チャットにスケジュール設定「{title}」（{frequency} · {time}）が現れました。目標や常設ルールだけで、タイマーではない場合はキャンセルしてください。確定するとスケジュールに保存します。",
   "automations.confirmUnexpected.confirm": "スケジュールタスクを作成",
   "automations.confirmUnexpected.dismissed": "スキップしました — スケジュールタスクは作成していません",
-  "automations.emptySession": "このセッションにはまだメッセージがありません（エージェント接続に失敗した可能性があります）。削除するか、新しいチャットを始めてください。",
+  "automations.emptySession": "メッセージはありません。送信すると会話を続けられます。",
   "automations.connectFailed": "スケジュールタスクがエージェントに接続できませんでした: {detail}",
   "automations.msgTag": "スケジュール",
   "mirror.connect": "デバイスを接続",

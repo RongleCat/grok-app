@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FleetRow } from "./backgroundFleet";
 import {
+  applyLiveFleetAgents,
   applyLiveSubagentTokens,
   phaseGroups,
   presentFleet,
@@ -168,6 +169,44 @@ describe("presentFleet", () => {
     const second = presentFleet([], [sample], 11_000);
     expect(first.rows[0]?.startedAtMs).toBe(8_500);
     expect(second.rows[0]?.startedAtMs).toBe(8_500);
+  });
+});
+
+describe("live subagent completion", () => {
+  it("closes the exact detached child without a terminal tool update", () => {
+    const agent: FleetRow = { id: "tool-call", kind: "agent", running: true, childSessionId: "a2", title: "same" };
+    const sibling = { ...agent, id: "sibling", childSessionId: "a20" };
+    const unmatched = { ...agent, id: "a2", childSessionId: undefined };
+    const result = applyLiveFleetAgents([agent, sibling, unmatched], [
+      { subagentId: "a2", finished: true, status: "cancelled", tokensUsed: 0, durationMs: 279 },
+    ]);
+    expect(result[0]).toMatchObject({ running: false, tokens: 0, durationMs: 279 });
+    expect(result[0]?.completion).toBeUndefined();
+    expect(result[1]).toBe(sibling);
+    expect(result[2]).toBe(unmatched);
+    expect(applyLiveFleetAgents([agent], [])[0]?.running).toBe(true);
+  });
+
+  it("settles a workflow child without waiting for new state.json or token counts", () => {
+    const next = applyLiveSubagentTokens(run(), [
+      { subagentId: "a2", finished: true, status: "cancelled", durationMs: 245 },
+    ]);
+    expect(next.running).toBe(true);
+    expect(next.agents[1]).toMatchObject({ running: false, state: "cancelled", durationMs: 245 });
+    expect(next.agents[0]?.state).toBe("completed");
+  });
+
+  it("expires old fallback clocks but keeps the active agent's elapsed time", () => {
+    const agent = run().agents[1]!;
+    const old = { ...agent, agentId: "cold" };
+    expect(workflowAgentElapsedMs(old, 10)).toBe(0);
+    expect(workflowAgentElapsedMs(agent, 10)).toBe(0);
+    for (let i = 0; i < 2000; i++) {
+      workflowAgentElapsedMs({ ...agent, agentId: `archive-${i}` }, i + 10);
+      workflowAgentElapsedMs(agent, i + 10);
+    }
+    expect(workflowAgentElapsedMs(agent, 3010)).toBe(3000);
+    expect(workflowAgentElapsedMs(old, 3010)).toBe(0);
   });
 });
 

@@ -1,14 +1,15 @@
 /**
  * Check / install Grok Build CLI updates (`grok update --check --json`).
- * Channel switch (`--alpha` / `--stable`) and version pin (`--version`) for CLI ≥ 0.2.117.
+ * Unified / legacy switches, channel selection and version pins.
  * Used in Settings → Runtime / About and Doctor → Advanced.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import type { MessageKey } from "@/i18n";
 import * as api from "@/lib/api";
 import {
   canSwitchCliChannel,
+  cliSwitchCommand,
   cliChannelLabelKey,
   formatCliUpdateStatus,
   isValidCliVersionPin,
@@ -20,13 +21,13 @@ import {
   isCliUpdateAppBehind,
   stripAppBehindErrorPrefix,
 } from "@/lib/cliUpdateAppBehind";
+import { IconChevronDown } from "@/components/icons";
 import { GlassModal } from "@/components/GlassModal";
 
 type BusyKind =
   | "check"
   | "install"
-  | "switch-stable"
-  | "switch-alpha"
+  | `switch-${CliSwitchableChannel}`
   | "pin"
   | null;
 
@@ -45,6 +46,7 @@ export function CliUpdateRow({
   cliFound,
   onAfterInstall,
   compact,
+  searchHit = false,
   /** Auto-run check once when CLI is available (About / Runtime). */
   autoCheck = false,
 }: {
@@ -53,6 +55,7 @@ export function CliUpdateRow({
   onAfterInstall?: () => void;
   /** Tighter layout for Doctor advanced section. */
   compact?: boolean;
+  searchHit?: boolean;
   autoCheck?: boolean;
 }) {
   const [busy, setBusy] = useState<BusyKind>(null);
@@ -61,6 +64,13 @@ export function CliUpdateRow({
   const [installMsg, setInstallMsg] = useState<string | null>(null);
   const [needsRestart, setNeedsRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [advanced, setAdvanced] = useState(searchHit);
+  const [installError, setInstallError] = useState(false);
+  const pinId = useId();
+  const advancedId = useId();
+  useEffect(() => {
+    if (searchHit) setAdvanced(true);
+  }, [searchHit]);
   const [pinInput, setPinInput] = useState("");
   const [confirm, setConfirm] = useState<ConfirmAction | null>(null);
 
@@ -74,10 +84,12 @@ export function CliUpdateRow({
     : null;
 
   const channel = status?.channel ?? "unknown";
+  const generationTarget = channel === "unified" ? "legacy-stable" : "unified";
 
   const check = useCallback(async () => {
+    setInstallError(false);
     if (!api.isTauri()) {
-      setError("not in Tauri");
+      setError(t("settings.cliUpdateNeedCli"));
       return;
     }
     if (cliFound === false) {
@@ -114,8 +126,9 @@ export function CliUpdateRow({
     busyKind: BusyKind = "install",
     acknowledgedAppBehind = false,
   ) => {
+    setInstallError(true);
     if (!api.isTauri()) {
-      setError("not in Tauri");
+      setError(t("settings.cliUpdateNeedCli"));
       return;
     }
     // Soft gate: warn when App is behind before pulling a newer CLI (#1009).
@@ -134,7 +147,7 @@ export function CliUpdateRow({
     try {
       const r = await api.cliUpdateInstall(installOpts);
       if (r.ok === false) {
-        const failMsg = r.message || r.error || "update failed";
+        const failMsg = r.message || r.error || t("setup.error");
         if (isAppBehindInstallError(failMsg) && !acknowledgedAppBehind) {
           setConfirm({ kind: "app-behind", opts: opts ?? null, busyKind });
           return;
@@ -204,7 +217,9 @@ export function CliUpdateRow({
   };
 
   const restartSessions = async () => {
+    setInstallError(true);
     setRestarting(true);
+    setError(null);
     try {
       await api.agentsRecycleAll();
       setNeedsRestart(false);
@@ -221,6 +236,7 @@ export function CliUpdateRow({
   };
 
   const requestPin = () => {
+    setInstallError(true);
     const v = pinInput.trim();
     if (!isValidCliVersionPin(v)) {
       setError(t("settings.cliChannel.invalidVersion"));
@@ -245,9 +261,7 @@ export function CliUpdateRow({
 
   const confirmBody =
     confirm?.kind === "switch"
-      ? t("settings.cliChannel.switchConfirmMsg", {
-          channel: t(cliChannelLabelKey(confirm.channel)),
-        })
+      ? t("settings.cliChannel.switchConfirmMsg")
       : confirm?.kind === "pin"
         ? t("settings.cliChannel.pinConfirmMsg", {
             version: confirm.version,
@@ -290,9 +304,9 @@ export function CliUpdateRow({
                 "settings-cli-update__channel" +
                 (channel === "alpha"
                   ? " is-alpha"
-                  : channel === "stable"
-                    ? " is-stable"
-                    : " is-unknown")
+                  : channel === "unknown"
+                    ? " is-unknown"
+                    : " is-stable")
               }
             >
               {t("settings.cliChannel.label", {
@@ -306,18 +320,18 @@ export function CliUpdateRow({
           <button
             type="button"
             className="btn btn--solid"
-            disabled={busy !== null}
+            disabled={busy !== null || restarting || cliFound === false}
             onClick={() => void check()}
           >
             {busy === "check"
               ? t("settings.cliUpdateChecking")
               : t("settings.cliUpdateCheck")}
           </button>
-          {result?.updateAvailable ? (
+          {result?.updateAvailable && !result.error ? (
             <button
               type="button"
               className="btn btn--ghost"
-              disabled={busy !== null}
+              disabled={busy !== null || restarting || cliFound === false}
               onClick={() => void runInstall(null, "install")}
             >
               {busy === "install"
@@ -325,55 +339,69 @@ export function CliUpdateRow({
                 : t("settings.cliUpdateInstall")}
             </button>
           ) : null}
+          {!compact && status && cliFound !== false ? (
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={busy !== null || restarting}
+              onClick={() => requestSwitch(generationTarget)}
+            >
+              {busy === `switch-${generationTarget}`
+                ? t("settings.cliUpdateInstalling")
+                : t("settings.cliChannel.switchTo", {
+                    channel: t(cliChannelLabelKey(generationTarget)),
+                  })}
+            </button>
+          ) : null}
+          {!compact && cliFound !== false ? (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              aria-expanded={advanced}
+              aria-controls={advancedId}
+              onClick={() => setAdvanced((open) => !open)}
+            >
+              {t("settings.cliChannel.advanced")}
+              <IconChevronDown size={14} />
+            </button>
+          ) : null}
         </div>
 
-        {!compact ? (
-          <>
-            <div className="settings-cli-update__channel-actions">
-              <span className="settings-cli-update__channel-hint">
-                {t("settings.cliChannel.switchHint")}
-              </span>
-              <div className="settings-cli-update__actions">
+        {!compact && cliFound !== false && advanced ? (
+          <div className="settings-cli-update__channel-actions" id={advancedId}>
+            <span className="settings-cli-update__channel-hint">
+              {t("settings.cliChannel.switchHint")}
+            </span>
+            <div className="settings-cli-update__actions">
+              {(["alpha", "stable"] as const).map((target) => (
                 <button
+                  key={target}
                   type="button"
                   className="btn btn--ghost btn--sm"
                   disabled={
-                    busy !== null || !canSwitchCliChannel(channel, "alpha")
+                    busy !== null || restarting || !canSwitchCliChannel(channel, target)
                   }
-                  onClick={() => requestSwitch("alpha")}
-                  title={t("settings.cliChannel.switchToAlpha")}
+                  onClick={() => requestSwitch(target)}
                 >
-                  {busy === "switch-alpha"
+                  {busy === `switch-${target}`
                     ? t("settings.cliUpdateInstalling")
-                    : t("settings.cliChannel.switchToAlpha")}
+                    : target === "alpha"
+                      ? t("settings.cliChannel.switchToAlpha")
+                      : t("settings.cliChannel.switchToStable")}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
-                  disabled={
-                    busy !== null || !canSwitchCliChannel(channel, "stable")
-                  }
-                  onClick={() => requestSwitch("stable")}
-                  title={t("settings.cliChannel.switchToStable")}
-                >
-                  {busy === "switch-stable"
-                    ? t("settings.cliUpdateInstalling")
-                    : t("settings.cliChannel.switchToStable")}
-                </button>
-              </div>
+              ))}
             </div>
-
             <div className="settings-cli-update__pin">
-              <label className="settings-cli-update__pin-label" htmlFor="cli-version-pin">
+              <label className="settings-cli-update__pin-label" htmlFor={pinId}>
                 {t("settings.cliChannel.pinLabel")}
               </label>
               <div className="settings-cli-update__pin-row">
                 <input
-                  id="cli-version-pin"
+                  id={pinId}
                   className="settings-input settings-cli-update__pin-input"
                   value={pinInput}
                   placeholder={t("settings.cliChannel.pinPlaceholder")}
-                  disabled={busy !== null}
+                  disabled={busy !== null || restarting}
                   onChange={(e) => setPinInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -388,7 +416,7 @@ export function CliUpdateRow({
                   type="button"
                   className="btn btn--ghost btn--sm"
                   disabled={
-                    busy !== null || !isValidCliVersionPin(pinInput)
+                    busy !== null || restarting || !isValidCliVersionPin(pinInput)
                   }
                   onClick={() => requestPin()}
                 >
@@ -401,12 +429,12 @@ export function CliUpdateRow({
                 {t("settings.cliChannel.pinHint")}
               </div>
             </div>
-          </>
+          </div>
         ) : null}
 
         {error ? (
           <div className="settings-cli-update__err" role="alert">
-            {result?.updateAvailable || busy === "install"
+            {installError
               ? t("settings.cliUpdateInstallFailed", { error })
               : t("settings.cliUpdateFailed", { error })}
           </div>
@@ -416,7 +444,7 @@ export function CliUpdateRow({
             {installMsg}
           </div>
         ) : null}
-        {needsRestart && !error ? (
+        {needsRestart ? (
           <div className="settings-cli-update__status" role="status">
             <span className="settings-cli-update__status-text">
               {t("settings.cliUpdateRestartHint")}
@@ -424,7 +452,7 @@ export function CliUpdateRow({
             <button
               type="button"
               className="btn btn--ghost btn--sm"
-              disabled={restarting}
+              disabled={restarting || busy !== null}
               onClick={() => void restartSessions()}
             >
               {restarting
@@ -475,15 +503,13 @@ export function CliUpdateRow({
             <button
               type="button"
               className="btn btn--solid"
-              disabled={busy !== null}
+              disabled={busy !== null || restarting || cliFound === false}
               onClick={() => {
                 if (!confirm) return;
                 if (confirm.kind === "switch") {
                   void runInstall(
                     { channel: confirm.channel },
-                    confirm.channel === "alpha"
-                      ? "switch-alpha"
-                      : "switch-stable",
+                    `switch-${confirm.channel}`,
                   );
                 } else if (confirm.kind === "pin") {
                   void runInstall(
@@ -509,6 +535,11 @@ export function CliUpdateRow({
         <p className="settings-row__desc" style={{ margin: 0 }}>
           {confirmBody}
         </p>
+        {confirm?.kind === "switch" ? (
+          <code className="settings-cli-update__meta-item">
+            {cliSwitchCommand(confirm.channel)}
+          </code>
+        ) : null}
       </GlassModal>
     </div>
   );

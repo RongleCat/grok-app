@@ -30,6 +30,8 @@ export const koErrors = {
   "error.deck.authCustom.cause": "활성 경로는 사용자 지정 릴레이입니다. 공식 브라우저 로그인은 잘못된 릴레이 키를 고치지 않습니다. 공급자에서 키를 업데이트하거나, 공식으로 전환하거나, 채널을 Ping하세요.",
   "error.deck.network.problem": "네트워크 또는 모델 공급자 오류",
   "error.deck.network.cause": "DNS/시간 초과, 릴레이 5xx, 잘못된 base URL, 또는 사용할 수 없는 모델 ID입니다. 제한된 네트워크에서는 설정 → 네트워크에서 프록시를 구성하세요.",
+  "error.deck.declined.problem": "모델이 요청을 거부했습니다",
+  "error.deck.declined.cause": "대화가 저장되었습니다. 다른 질문을 할 수 있습니다.",
   "error.deck.crash.problem": "에이전트 프로세스가 충돌했습니다",
   "error.deck.crash.cause": "에이전트가 종료되었거나 프로토콜이 깨졌습니다. 대화 기록은 유지됩니다 — 다시 연결해 계속하세요.",
   "error.deck.quota.problem": "무료 사용 한도에 도달했습니다.",

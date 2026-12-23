@@ -155,7 +155,7 @@ export const deAutomations = {
   "automations.confirmUnexpected.message": "Eine Zeitplan-Config „{title}“ ({frequency} · {time}) erschien im Chat. Wenn du nur ein Ziel oder stehende Regeln gesetzt hast — keinen Timer — abbrechen. Bestätigen, um sie unter Geplant zu speichern.",
   "automations.confirmUnexpected.confirm": "Geplante Aufgabe anlegen",
   "automations.confirmUnexpected.dismissed": "Übersprungen — keine geplante Aufgabe angelegt",
-  "automations.emptySession": "Noch keine Nachrichten in dieser Sitzung (der Agent konnte sich möglicherweise nicht verbinden). Löschen oder neuen Chat starten.",
+  "automations.emptySession": "Noch keine Nachrichten. Sende eine Nachricht, um fortzufahren.",
   "automations.connectFailed": "Geplante Aufgabe konnte den Agenten nicht verbinden: {detail}",
   "automations.msgTag": "Geplant",
   "mirror.connect": "Gerät verbinden",

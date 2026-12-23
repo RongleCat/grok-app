@@ -421,6 +421,25 @@ do NOT reprint the transcript in your reply; answer ONLY the new user message be
 /// Cap content snippets emitted on live tool events (diff panel).
 pub(super) const TOOL_CONTENT_SNIPPET_MAX: usize = 200_000;
 
+/// Grok Build 2 sends preview diffs *before* permission, then a separate diff
+/// on success. Only the latter describes the actual result (#1401).
+fn completed_tool_diff(raw: &serde_json::Value) -> Option<&serde_json::Value> {
+    if !matches!(raw.get("status")?.as_str()?, "completed" | "complete") {
+        return None;
+    }
+    let mut diffs = raw
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("diff"));
+    let first = diffs.next()?;
+    // The UI associates one path with each event. Never mix several files.
+    if diffs.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
 /// Extract human-visible path + detail from tool_call payload for activity UI.
 /// path includes file paths **and** web_fetch URLs (`rawInput.url`) so reload
 /// can show Grok-style “Browsed host/path” instead of bare “Tool”.
@@ -429,6 +448,7 @@ pub(super) const TOOL_CONTENT_SNIPPET_MAX: usize = 200_000;
 pub(super) fn extract_tool_ui_fields(raw: &serde_json::Value) -> (Option<String>, Option<String>) {
     let path = raw
         .pointer("/locations/0/path")
+        .or_else(|| completed_tool_diff(raw)?.get("path"))
         .or_else(|| raw.pointer("/rawInput/path"))
         .or_else(|| raw.pointer("/rawInput/file_path"))
         .or_else(|| raw.pointer("/rawInput/filePath"))
@@ -636,6 +656,8 @@ pub(crate) struct ToolIdentity {
     pub(super) kind: String,
     /// Call argument worth showing (target file / command / query / url).
     pub(super) input: Option<String>,
+    /// Keep finished identities for duplicate updates until the cache fills.
+    finished: bool,
 }
 
 /// Recover the tool call argument worth surfacing in the UI
@@ -708,38 +730,47 @@ pub(super) fn remember_tool_identity(
     let k = kind.trim();
     let input = extract_tool_input(raw);
     let sparse = t.is_empty() && k.is_empty() && name.is_empty() && input.is_none();
-    if sparse {
+    let finished = raw
+        .get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(crate::turn_complete::is_terminal_tool_status);
+    if sparse && !finished {
         return;
     }
     let mut map = map.lock().expect("tool identity map poisoned");
     let per = map.entry(app_sid.to_string()).or_default();
-    // Cap per-session entries so long-lived hosts cannot grow unboundedly.
-    if per.len() >= 2000 && !per.contains_key(tool_call_id) {
+    if sparse {
+        if let Some(identity) = per.get_mut(tool_call_id) {
+            identity.finished = true;
+        }
         return;
     }
-    let existing = per.get(tool_call_id);
-    let richer = existing.is_none_or(|e| {
-        let e_sparse =
-            e.name.is_empty() && e.title.is_empty() && e.kind.is_empty() && e.input.is_none();
-        let mine_sparse = name.is_empty() && t.is_empty() && k.is_empty() && input.is_none();
-        !e_sparse
-            || mine_sparse
-            || (e.title.is_empty() && !t.is_empty())
-            || (e.kind.is_empty() && !k.is_empty())
-            || (e.name.is_empty() && !name.is_empty())
-            || (e.input.is_none() && input.is_some())
-    });
-    if richer {
-        per.insert(
-            tool_call_id.to_string(),
-            ToolIdentity {
-                name,
-                title: t.to_string(),
-                kind: k.to_string(),
-                input,
-            },
-        );
+    // Free completed entries in batches. A hard stop at the cap made every
+    // subsequent status-only completion in a long session lose its identity.
+    if per.len() >= 2000 && !per.contains_key(tool_call_id) {
+        per.retain(|_, identity| !identity.finished);
+        if per.len() >= 2000 {
+            return;
+        }
     }
+    let identity = per.entry(tool_call_id.to_owned()).or_default();
+    if identity.finished && raw["sessionUpdate"] == "tool_call" {
+        // A custom relay may reuse a call ID in a later turn.
+        *identity = ToolIdentity::default();
+    }
+    if !name.is_empty() {
+        identity.name = name;
+    }
+    if !t.is_empty() && !t.eq_ignore_ascii_case("tool") {
+        identity.title = t.to_owned();
+    }
+    if !k.is_empty() && !matches!(k, "other" | "tool") {
+        identity.kind = k.to_owned();
+    }
+    if input.is_some() {
+        identity.input = input;
+    }
+    identity.finished |= finished;
 }
 
 /// Recover identity for a sparse terminal event from the start notification.
@@ -853,7 +884,9 @@ pub(super) fn enrich_tool_identity_from_raw(
 
     if kind_out.is_empty() || kind_out.eq_ignore_ascii_case("other") {
         kind_out = normalize_tool_kind_for_journal(&kind_out, &title_out);
-        if kind_out.is_empty() {
+        // CLI 2.x uses "other" on spawn_subagent updates, including the
+        // last pre-cancel frame. Retain the machine identity when present.
+        if kind_out.is_empty() || kind_out.eq_ignore_ascii_case("other") {
             if let Some(n) = tool_meta_str(raw, "name").or_else(|| pick_str(&["/rawInput/variant"]))
             {
                 kind_out = match n.as_str() {
@@ -1122,9 +1155,7 @@ pub(crate) fn tool_journal_richer(prev: &str, next: &str) -> bool {
 
 pub(super) fn take_tool_content_str(v: Option<&serde_json::Value>) -> Option<String> {
     let s = v.and_then(|x| x.as_str())?;
-    if s.is_empty() {
-        return None;
-    }
+    // An empty file is a valid side of a diff.
     Some(s.chars().take(TOOL_CONTENT_SNIPPET_MAX).collect())
 }
 
@@ -1134,6 +1165,12 @@ pub(super) fn take_tool_content_str(v: Option<&serde_json::Value>) -> Option<Str
 pub(super) fn extract_tool_content_snippets(
     raw: &serde_json::Value,
 ) -> (Option<String>, Option<String>) {
+    if let Some(diff) = completed_tool_diff(raw) {
+        let after = take_tool_content_str(diff.get("newText"));
+        if after.is_some() {
+            return (take_tool_content_str(diff.get("oldText")), after);
+        }
+    }
     let before = take_tool_content_str(
         raw.pointer("/rawInput/old_string")
             .or_else(|| raw.pointer("/rawInput/oldString"))
@@ -2079,6 +2116,82 @@ pub(super) fn should_apply_provider_retry_abort_flags(
         state,
         SessionState::Streaming | SessionState::AwaitingPermission
     )
+}
+
+#[cfg(test)]
+mod completed_edit_tests {
+    use super::{
+        extract_tool_content_snippets, extract_tool_ui_fields, remember_tool_identity,
+        resolve_tool_identity,
+    };
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[test]
+    fn sparse_write_updates_keep_the_target_until_the_id_is_reused() {
+        let cache = Mutex::default();
+        let start = json!({
+            "sessionUpdate":"tool_call", "rawInput":{"file_path":"a.txt"},
+            "_meta":{"x.ai/tool":{"name":"write"}}
+        });
+        remember_tool_identity(&cache, "s", "w", "write", "", &start);
+        remember_tool_identity(&cache, "s", "w", "Write a.txt", "edit", &json!({}));
+        let done = json!({"status":"completed"});
+        remember_tool_identity(&cache, "s", "w", "", "", &done);
+        let (_, kind, name, path) = resolve_tool_identity(&cache, "s", "w", "", "");
+        assert_eq!(kind, "edit");
+        assert_eq!(name, "write");
+        assert_eq!(path.as_deref(), Some("a.txt"));
+
+        let next = json!({"sessionUpdate":"tool_call", "rawInput":{"path":"b.txt"}});
+        remember_tool_identity(&cache, "s", "w", "Read", "read", &next);
+        let (_, kind, name, path) = resolve_tool_identity(&cache, "s", "w", "", "");
+        assert_eq!(kind, "read");
+        assert!(name.is_empty());
+        assert_eq!(path.as_deref(), Some("b.txt"));
+    }
+
+    #[test]
+    fn long_session_reclaims_finished_identities_without_dropping_live_calls() {
+        let cache = Mutex::default();
+        let start = json!({"rawInput":{"file_path":"test.txt"}});
+        let done = json!({"status":"completed"});
+        remember_tool_identity(&cache, "s", "active", "Write", "edit", &start);
+        for i in 0..1999 {
+            let id = i.to_string();
+            remember_tool_identity(&cache, "s", &id, "Read", "read", &start);
+            remember_tool_identity(&cache, "s", &id, "", "", &done);
+        }
+        remember_tool_identity(&cache, "s", "new", "Write", "edit", &start);
+        assert_eq!(cache.lock().unwrap()["s"].len(), 2);
+        for id in ["active", "new"] {
+            let (_, kind, _, path) = resolve_tool_identity(&cache, "s", id, "", "");
+            assert_eq!(kind, "edit");
+            assert_eq!(path.as_deref(), Some("test.txt"));
+        }
+    }
+
+    #[test]
+    fn only_terminal_success_promotes_a_cli_diff() {
+        let mut raw = json!({
+            "sessionUpdate": "tool_call_update",
+            "content": [{"type":"diff","path":r"C:\repo\test.txt","oldText":"old","newText":""}]
+        });
+        for status in ["pending", "in_progress", "failed", "cancelled"] {
+            raw["status"] = json!(status);
+            assert_eq!(extract_tool_content_snippets(&raw), (None, None));
+            assert_eq!(extract_tool_ui_fields(&raw).1, None);
+        }
+        raw["status"] = json!("completed");
+        assert_eq!(
+            extract_tool_content_snippets(&raw),
+            (Some("old".into()), Some(String::new()))
+        );
+        assert_eq!(
+            extract_tool_ui_fields(&raw).1.as_deref(),
+            Some(r"C:\repo\test.txt")
+        );
+    }
 }
 
 #[cfg(test)]

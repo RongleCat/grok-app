@@ -13,9 +13,8 @@ import type { SubagentRun } from "@/lib/session/subagents";
 export function useSubagents(
   sessionId: string | null | undefined,
 ): readonly SubagentRun[] {
-  useSyncExternalStore(
+  return useSyncExternalStore(
     subagentStore.subscribe,
-    subagentStore.getSnapshot,
+    () => subagentStore.list(sessionId),
   );
-  return subagentStore.list(sessionId);
 }

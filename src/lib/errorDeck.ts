@@ -50,6 +50,7 @@ export type ErrorDeckCode =
   /** Active custom provider route rejected credentials (re-login alone will not fix). */
   | "AUTH_CUSTOM_PROVIDER"
   | "NETWORK_PROVIDER"
+  | "REQUEST_DECLINED"
   | "AGENT_CRASHED"
   | "QUOTA_EXCEEDED"
   /** Transient 429 / “slow down” — not included-usage exhaustion. */
@@ -156,6 +157,12 @@ const DECK: Record<ErrorDeckCode, DeckSpec> = {
     primaryLabel: "error.action.reconnect",
     secondaryId: "open_network",
     secondaryLabel: "error.action.openNetwork",
+  },
+  REQUEST_DECLINED: {
+    problem: "error.deck.declined.problem",
+    cause: "error.deck.declined.cause",
+    primaryId: "dismiss",
+    primaryLabel: "error.action.dismiss",
   },
   AGENT_CRASHED: {
     problem: "error.deck.crash.problem",
@@ -321,6 +328,7 @@ const AGENT_DECK_CODES: ErrorDeckCode[] = [
   "AUTH_API_KEY",
   "AUTH_CUSTOM_PROVIDER",
   "NETWORK_PROVIDER",
+  "REQUEST_DECLINED",
   "AGENT_CRASHED",
   "QUOTA_EXCEEDED",
   "RATE_LIMITED",
@@ -501,6 +509,7 @@ export function classifyErrorMessage(raw: string | null | undefined): ErrorDeckC
   const s = (raw ?? "").toLowerCase();
   if (!s.trim()) return "GENERIC";
 
+  if (isProviderRefusal(raw)) return "REQUEST_DECLINED";
   if (looksLikeModelAllowlistBlock(raw)) {
     return "MODEL_NOT_ALLOWED";
   }
@@ -706,12 +715,22 @@ export function looksLikeModelAllowlistBlock(raw: string | null | undefined): bo
   );
 }
 
+// Historical journals tagged explicit provider refusals as crashes (#1418).
+function isProviderRefusal(message: string | null | undefined): boolean {
+  const s = message ?? "";
+  return /\b403\b/.test(s) && /permission[-_]denied/i.test(s) &&
+    /can(?:['’]t|not) help with that request/i.test(s);
+}
+
 /** Prefer a host code; otherwise classify the message text. */
 export function resolveErrorDeckCode(
   code: string | null | undefined,
   message?: string | null,
   opts?: ErrorDeckResolveOpts,
 ): ErrorDeckCode {
+  if (code === "REQUEST_DECLINED" || isProviderRefusal(message) || isProviderRefusal(code)) {
+    return "REQUEST_DECLINED";
+  }
   // bwrap/userns text wins even when host still emits AGENT_CRASHED / NETWORK_PROVIDER
   // (stderr may sit after "stream closed" and previously looked like a network flap).
   if (

@@ -6,7 +6,8 @@
 import { countPatchDelta } from "./reviewDiff";
 import {
   buildUnifiedDiff,
-  isEditToolKind,
+  completedEditPath,
+  editCompleted,
   normalizePath,
   pathBaseName,
   pathRelativeToProject,
@@ -41,10 +42,7 @@ function visitEditPath(
   tool: MessageToolSegment,
   pathSet: Set<string>,
 ): void {
-  const raw = (tool.path || "").trim();
-  if (!raw) return;
-  if (!isEditToolKind(tool.toolKind)) return;
-  const n = normalizePath(raw);
+  const n = completedEditPath(tool);
   if (n) pathSet.add(n);
 }
 
@@ -94,8 +92,11 @@ function findSessionChangeForPath(
     pathRelativeToProject(want, projectPath) || want,
   ).toLowerCase();
   const wantBase = pathBaseName(want).toLowerCase();
+  let basenameMatch: SessionFileChange | undefined;
+  let ambiguous = false;
 
   for (const c of changes) {
+    if (!editCompleted(c.status)) continue;
     const cp = normalizePath(c.path);
     if (!cp) continue;
     if (cp === want || cp.toLowerCase() === wantLower) return c;
@@ -103,19 +104,15 @@ function findSessionChangeForPath(
       pathRelativeToProject(c.path, projectPath) || c.path,
     ).toLowerCase();
     if (cr && cr === wantRel) return c;
+    // A bare basename may be the only recorded target. Never silently show
+    // a sibling project's diff, or choose between two matching filenames.
+    if ((wantLower === wantBase || cp.toLowerCase() === wantBase) &&
+        pathBaseName(cp).toLowerCase() === wantBase) {
+      if (basenameMatch) ambiguous = true;
+      basenameMatch = c;
+    }
   }
-
-  if (!wantBase) return undefined;
-  for (const c of changes) {
-    const cp = normalizePath(c.path);
-    if (!cp) continue;
-    const cr = normalizePath(
-      pathRelativeToProject(c.path, projectPath) || c.path,
-    ).toLowerCase();
-    if (pathBaseName(cp).toLowerCase() === wantBase) return c;
-    if (cr === wantBase || cr.endsWith("/" + wantBase)) return c;
-  }
-  return undefined;
+  return ambiguous ? undefined : basenameMatch;
 }
 
 /**

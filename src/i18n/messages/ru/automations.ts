@@ -155,7 +155,7 @@ export const ruAutomations = {
   "automations.confirmUnexpected.message": "В чате появилась конфигурация расписания «{title}» ({frequency} · {time}). Если вы задавали только цель или постоянные правила, отмените. Подтвердите, чтобы сохранить задачу в разделе Запланированные.",
   "automations.confirmUnexpected.confirm": "Создать запланированную задачу",
   "automations.confirmUnexpected.dismissed": "Пропущено — запланированная задача не создана",
-  "automations.emptySession": "В этой сессии пока нет сообщений. Возможно, агент не смог подключиться. Удалите её или начните новый чат.",
+  "automations.emptySession": "Сообщений пока нет. Отправьте сообщение, чтобы продолжить.",
   "automations.connectFailed": "Запланированная задача не смогла подключиться к агенту: {detail}",
   "automations.msgTag": "По расписанию",
   "mirror.connect": "Подключить устройство",

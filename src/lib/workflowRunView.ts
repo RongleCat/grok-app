@@ -28,6 +28,10 @@ export interface WorkflowAgentRecord {
 export interface LiveSubagentTokens {
   subagentId: string;
   tokensUsed?: number;
+  status?: string | null;
+  durationMs?: number;
+  toolCallCount?: number;
+  output?: string | null;
   /** True after a finished update. A progress count must not replace a settled file total. */
   finished?: boolean;
 }
@@ -97,6 +101,18 @@ export function phaseGroups(run: WorkflowRunRecord): {
 const runClockAnchor = new Map<string, number>();
 const agentClockLatch = new Map<string, number>();
 
+// When the pane unmounts, it can miss terminal events. Keep only recently
+// used fallback clocks. A recorded start time always wins over a latch.
+function rememberClock(clocks: Map<string, number>, id: string, start: number): number {
+  clocks.delete(id);
+  clocks.set(id, start);
+  if (clocks.size > 1024) {
+    const oldest = clocks.keys().next().value;
+    if (oldest !== undefined) clocks.delete(oldest);
+  }
+  return start;
+}
+
 export function resetWorkflowClocks(): void {
   runClockAnchor.clear();
   agentClockLatch.clear();
@@ -123,10 +139,7 @@ export function workflowAgentElapsedMs(
 }
 
 function latchedAgentStart(id: string, nowMs: number): number {
-  const existing = agentClockLatch.get(id);
-  if (existing != null) return existing;
-  agentClockLatch.set(id, nowMs);
-  return nowMs;
+  return rememberClock(agentClockLatch, id, agentClockLatch.get(id) ?? nowMs);
 }
 
 /**
@@ -141,23 +154,17 @@ export function runClockStartMs(run: WorkflowRunRecord, nowMs: number): number |
   if (run.elapsedMs != null && Number.isFinite(run.elapsedMs)) {
     const implied = nowMs - run.elapsedMs;
     const latched = runClockAnchor.get(run.runId);
-    if (latched == null || implied + 500 < latched) {
-      runClockAnchor.set(run.runId, implied);
-    }
-    return runClockAnchor.get(run.runId);
+    const start = latched == null || implied + 500 < latched ? implied : latched;
+    return rememberClock(runClockAnchor, run.runId, start);
   }
   const starts = run.agents
     .map((agent) => agent.startedAtMs)
     .filter((value): value is number => value != null && Number.isFinite(value));
   if (starts.length > 0) {
     const start = Math.min(...starts);
-    runClockAnchor.set(run.runId, start);
-    return start;
+    return rememberClock(runClockAnchor, run.runId, start);
   }
-  const latched = runClockAnchor.get(run.runId);
-  if (latched != null) return latched;
-  runClockAnchor.set(run.runId, nowMs);
-  return nowMs;
+  return rememberClock(runClockAnchor, run.runId, runClockAnchor.get(run.runId) ?? nowMs);
 }
 
 /** Agent count and token sum for the workflow header. A missing count stays missing. */
@@ -198,14 +205,47 @@ export function applyLiveSubagentTokens(
   let changed = false;
   const agents = run.agents.map((agent) => {
     const row = byAgent.get(agent.agentId);
-    const liveCount = row?.tokensUsed;
-    if (liveCount == null || !Number.isFinite(liveCount)) return agent;
-    if (!agent.running && agent.tokensUsed != null && !row?.finished) return agent;
-    if (agent.tokensUsed === liveCount) return agent;
+    if (!row) return agent;
+    const terminal = row.finished && agent.running;
+    const liveCount = row.tokensUsed;
+    const hasCount = liveCount != null && Number.isFinite(liveCount);
+    const useCount = hasCount && (agent.running || agent.tokensUsed == null || row.finished);
+    if (!terminal && (!useCount || agent.tokensUsed === liveCount)) return agent;
     changed = true;
-    return { ...agent, tokensUsed: liveCount };
+    return {
+      ...agent,
+      ...(useCount ? { tokensUsed: liveCount } : {}),
+      ...(terminal ? {
+        running: false,
+        state: row.status || "finished",
+        durationMs: row.durationMs ?? agent.durationMs,
+      } : {}),
+    };
   });
   return changed ? { ...run, agents } : run;
+}
+
+/** A detached child may finish after its spawn tool returned, without
+ * another tool update. Only an exact child id in this chat can settle it. */
+export function applyLiveFleetAgents(
+  rows: readonly FleetRow[],
+  live: readonly LiveSubagentTokens[],
+): readonly FleetRow[] {
+  if (!live.length) return rows;
+  const byId = new Map(live.map((row) => [row.subagentId, row]));
+  return rows.map((row) => {
+    if (row.kind !== "agent" || !row.childSessionId) return row;
+    const event = byId.get(row.childSessionId);
+    if (!event) return row;
+    return {
+      ...row,
+      running: row.running && !event.finished,
+      tokens: event.tokensUsed ?? row.tokens,
+      toolCount: event.toolCallCount ?? row.toolCount,
+      durationMs: event.durationMs ?? row.durationMs,
+      completion: row.completion ?? event.output ?? undefined,
+    };
+  });
 }
 
 function withRunClock(row: FleetRow, run: WorkflowRunRecord, nowMs: number): FleetRow {

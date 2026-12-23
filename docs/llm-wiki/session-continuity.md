@@ -165,6 +165,34 @@ stack full open pipelines.
 4. Host: `session_messages` / `paths_classify` run disk work on `spawn_blocking`
    so concurrent opens do not block the async runtime.
 
+**Long-running views (#1411).** Desktop and mirror share a single post-turn
+repair loop for the viewed chat. Overlapping done, ready and reconciled events
+share that loop. Initial open and export still receive an array. During repair,
+`session_messages` accepts `knownRevision` (empty for the first read) and
+returns `{revision, messages}`. A null `messages` means the exact file bytes
+match the last applied revision. An empty array is an empty journal. The
+renderer requests a full response again after live projection changes, and
+invalidates older reads on navigation, rewind and unmount. Preserve the late
+retry window so a final disk write can still repair the visible answer.
+
+The transcript store keeps up to 16 inactive disk snapshots within a shared
+budget of 8 million UTF-16 units of message, thought and tool output text.
+Only projections built from successful journal reads qualify. Viewing,
+loading, draft, busy and locally changed rows stay resident. Eviction clears
+the hydration flag so reopening shows the normal loading state and reads disk.
+
+On Windows, the main view requests WebView2's
+[low memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_19)
+after ten seconds without focus and restores normal on focus. This is a hint.
+Streams and timers keep running. A registered process-failure callback lives
+with its control, including child views that can close independently. The host
+samples the main browser process's private bytes every 30 seconds when
+available. Look for `webview_memory` in the local log for the baseline and
+changes of 128 MiB bands. Compare the same `browser_pid` across long replies,
+switches, background intervals and restores. A new PID after
+`webview_recovery` starts a new series. These samples do not measure the
+renderer heap. Recovery remains driven by WebView2 process failures.
+
 **Ghost streaming heal (optimistic send never reached Host):**
 
 Send paints user bubble + empty streaming assistant immediately, then awaits
@@ -498,3 +526,9 @@ Old sessions without woven segments may still show tools after the answer body a
 ## Unicode search offsets
 
 Chat find and sidebar content search match lowercased text. Match highlights and snippets use positions in the original message so casing expansions such as `İ` preserve the selected text.
+
+## Rewind and detached subagents (#1407)
+
+- Rewinding the first prompt removes the agent session id. Release the live process binding as well, so the next prompt bootstraps a fresh agent. Rewind and post-turn reconciliation serialize per chat. A refused native rewind leaves the journal untouched.
+- After a successful rewind, invalidate pending journal reads and show the retained prefix immediately. Refresh from the local journal without CLI reconciliation. A late result must never replace a newer turn or a different chat.
+- Attribute child events to the parent session on the originating process. Skip replayed activity during load. A detached child can outlive its parent's prompt and protects that process from idle reclamation until it ends, its parent is cancelled, or activity has been silent for 30 minutes. On disconnect, settle orphaned rows without inventing a successful result.

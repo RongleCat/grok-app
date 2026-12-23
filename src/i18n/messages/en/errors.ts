@@ -30,6 +30,8 @@ export const enErrors = {
   "error.deck.authCustom.cause": "The active route is a custom relay. Official browser login does not fix a bad relay key. Open Providers to update the key, switch to Official, or Ping the channel.",
   "error.deck.network.problem": "Network or model provider error",
   "error.deck.network.cause": "DNS/timeout, relay 5xx, wrong base URL, or the model id is unavailable. On restricted networks, configure a proxy under Settings → Network — short probes may pass while streaming still times out.",
+  "error.deck.declined.problem": "The model declined this request",
+  "error.deck.declined.cause": "Your conversation is saved. You can ask another question.",
   "error.deck.crash.problem": "Agent process crashed",
   "error.deck.crash.cause": "The agent exited or the protocol broke. Chat history is kept; reconnect to continue.",
   "error.deck.quota.problem": "You hit your free usage limit.",

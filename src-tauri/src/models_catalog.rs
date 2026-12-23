@@ -1,4 +1,4 @@
-//! Live **model** catalog from Grok CLI cache only.
+//! Official models from Grok CLI caches (1.x) and ACP initialize (2.x).
 //!
 //! Providers / relays are **channels** managed on the Providers settings page —
 //! they must never appear as selectable model chips.
@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::resolve_agent_grok_home;
 use crate::store;
+
+mod unified;
+pub use unified::{invalidate_unified, list_for_menu, supports_effort};
 
 /// Live per-model context windows reported by the agent during `initialize`
 /// (ClaudeCode `_meta.modelState.availableModels[].totalContextTokens`).
@@ -320,6 +323,7 @@ fn preferred_official_model_id(
 fn parse_reasoning_efforts(body: &serde_json::Value) -> Vec<ReasoningEffort> {
     let Some(arr) = body
         .pointer("/info/reasoning_efforts")
+        .or_else(|| body.pointer("/info/reasoningEfforts"))
         .and_then(|x| x.as_array())
     else {
         return Vec::new();
@@ -454,6 +458,10 @@ fn read_models_cache(path: &Path) -> Option<ParsedModelsCache> {
 /// Custom providers (`[model.*]` in config.toml) are channels — switch them under
 /// Settings → Account → Providers, not here.
 pub fn list_available_models() -> AvailableModelsResult {
+    unified::current_catalog().unwrap_or_else(legacy_models)
+}
+
+fn legacy_models() -> AvailableModelsResult {
     let settings = store::load_settings();
     let agent_home = resolve_agent_grok_home(&settings.session_data_mode);
 

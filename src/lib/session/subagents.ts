@@ -102,8 +102,18 @@ function mergeRun(
   payload: SubagentEventPayload,
 ): SubagentRun {
   const next: SubagentRun = { ...prev };
-  // `finished` is terminal — a stray progress push must not downgrade it.
-  if (asPhase(payload.phase) === "finished") next.finished = true;
+  const terminal = asPhase(payload.phase) === "finished";
+  // Late progress may fill a missing counter, never overwrite the outcome
+  // or replace final usage with an older snapshot.
+  if (prev.finished && !terminal) {
+    next.turnCount ??= asNumber(payload.turnCount);
+    next.toolCallCount ??= asNumber(payload.toolCallCount);
+    next.durationMs ??= asNumber(payload.durationMs);
+    next.tokensUsed ??= asNumber(payload.tokensUsed);
+    next.contextWindowTokens ??= asNumber(payload.contextWindowTokens);
+    return next;
+  }
+  if (terminal) next.finished = true;
 
   next.subagentType = asText(payload.subagentType) ?? prev.subagentType;
   next.description = asText(payload.description) ?? prev.description;
@@ -129,11 +139,15 @@ export function applySubagentEvent(
   prev: readonly SubagentRun[],
   payload: SubagentEventPayload,
 ): SubagentRun[] {
-  const id = asText(payload.subagentId);
-  if (!id) return prev as SubagentRun[];
+  const id = asText(payload.subagentId)?.trim();
+  if (!id || !asPhase(payload.phase)) return prev as SubagentRun[];
   const idx = prev.findIndex((r) => r.subagentId === id);
   if (idx === -1) return [...prev, newRun(id, payload)];
-  const merged = mergeRun(prev[idx]!, payload);
+  const current = prev[idx]!;
+  const merged = mergeRun(current, payload);
+  if ((Object.keys(merged) as (keyof SubagentRun)[]).every((key) => merged[key] === current[key])) {
+    return prev as SubagentRun[];
+  }
   const next = prev.slice();
   next[idx] = merged;
   return next;

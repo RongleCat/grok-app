@@ -23,6 +23,26 @@ function tool(partial: Partial<ChatMessage> & { id: string }): ChatMessage {
 }
 
 describe("buildBackgroundFleet", () => {
+  it.each(["turn_end", "turn_cancelled"])("settles only foreground spawns of the stopped turn on %s", (marker) => {
+    const spawn = (id: string, background = false) => tool({
+      id: `tool-${id}`,
+      toolCallId: id,
+      toolKind: "spawn_subagent",
+      toolStatus: "in_progress",
+      fleetHint: { background },
+    });
+    const fleet = buildBackgroundFleet({ messages: [
+      spawn("prior"),
+      { id: "prompt", role: "user", content: "run" },
+      spawn("foreground-0"),
+      spawn("foreground-1"),
+      spawn("detached", true),
+      { id: "cancel", role: "tool", content: "turn_cancelled|user_stop", marker },
+    ] });
+    expect(fleet.rows.filter((row) => row.running).map((row) => row.id)).toEqual(["prior", "detached"]);
+    expect(fleet.rows.filter((row) => !row.running).map((row) => row.id)).toEqual(["foreground-0", "foreground-1"]);
+  });
+
   it("keeps two concurrent spawn_subagent calls as siblings", () => {
     const fleet = buildBackgroundFleet({
       messages: [
@@ -328,6 +348,17 @@ describe("buildBackgroundFleet", () => {
     expect(fleet.rows).toHaveLength(1);
     expect(fleet.rows[0]?.lastLine).toBe("last-ok");
     expect(fleet.rows[0]?.running).toBe(false);
+  });
+
+  it("closes an adopted shell by its exact tool-only completion alias", () => {
+    const fleet = buildBackgroundFleet({
+      events: [
+        { kind: "task_backgrounded", body: { task_id: "t", tool_call_id: "call" } },
+        { kind: "task_backgrounded", body: { task_id: "t2", tool_call_id: "call-2" } },
+        { kind: "task_completed", body: { toolCallId: "call" } },
+      ],
+    });
+    expect(fleet.rows.map((row) => [row.id, row.running])).toEqual([["t2", true], ["t", false]]);
   });
 
   it("folds a background shell tool and its task id into one row", () => {

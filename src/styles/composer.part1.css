@@ -131,6 +131,22 @@
   gap: 8px;
 }
 
+.cmm__simple-body .cmm__flyout-stack {
+  flex: none;
+  max-height: clamp(118px, 28vh, 248px);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 6px;
+}
+
+.cmm__simple-body .cmm__search {
+  padding: 0 0 6px;
+}
+
+.cmm__simple-body .cmm__opt:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+
 .cmm__hub-body {
   display: none;
   flex-direction: column;

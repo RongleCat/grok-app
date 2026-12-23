@@ -30,6 +30,8 @@ export const ptBRErrors = {
   "error.deck.authCustom.cause": "A rota ativa é um relay personalizado. O login oficial no navegador não corrige uma chave de relay ruim. Abra Provedores para atualizar a chave, mude para Oficial, ou faça Ping no canal.",
   "error.deck.network.problem": "Erro de rede ou do provedor do modelo",
   "error.deck.network.cause": "DNS/tempo esgotado, 5xx do relay, base URL errada, ou o id do modelo está indisponível. Em redes restritas, configure um proxy em Configurações → Rede.",
+  "error.deck.declined.problem": "O modelo recusou a solicitação",
+  "error.deck.declined.cause": "A conversa foi salva. Você pode fazer outra pergunta.",
   "error.deck.crash.problem": "O processo do agente travou",
   "error.deck.crash.cause": "O agente encerrou ou o protocolo quebrou. O histórico foi preservado; reconecte para continuar.",
   "error.deck.quota.problem": "Você atingiu seu limite de uso gratuito.",

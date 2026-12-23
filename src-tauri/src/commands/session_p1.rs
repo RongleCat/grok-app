@@ -10,7 +10,11 @@ fn windows_grok_go_config_candidates() -> Option<Vec<String>> {
             out.push(format!(r"{local}\com.grokgo.desktop\config.json"));
             out.push(format!(r"{local}\GrokGo\config.json"));
         }
-        if out.is_empty() { None } else { Some(out) }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -324,13 +328,25 @@ pub async fn probe_cli(manual_path: Option<String>) -> Result<CliProbeResult, St
     // probe_cli runs `grok --version` (sync I/O). Never block a Tokio worker —
     // a hung binary used to freeze the setup gate ("Checking Grok Build…") forever.
     // When Settings → CLI backend is WSL, probe inside the distro instead of PATH.
-    tokio::task::spawn_blocking(move || {
+    let mut result = tokio::task::spawn_blocking(move || {
         let settings = store::load_settings();
         // When Settings → CLI backend is WSL, probe inside the distro instead of PATH.
         crate::wsl_backend::probe_cli_for_settings(&settings, manual_path.as_deref())
     })
     .await
-    .map_err(|e| format!("probe_cli join: {e}"))
+    .map_err(|e| format!("probe_cli join: {e}"))?;
+    if result.source != "wsl"
+        && result
+            .version
+            .as_deref()
+            .is_some_and(crate::cli_unified::is_unified)
+    {
+        result.cli_auth_present =
+            crate::cli_unified::profile(result.path.as_deref().unwrap_or_default())
+                .await
+                .is_some_and(|p| p.signed_in);
+    }
+    Ok(result)
 }
 
 /// WSL availability, distro list, and optional CLI probe (Settings → Runtime).
@@ -410,7 +426,11 @@ pub async fn cli_install_latest(
 ) -> Result<crate::cli_install::CliInstallResult, String> {
     let allow = match allow_unverified {
         Some(v) => v,
-        None => store::load_settings_async().await.allow_unverified_cli_install,
+        None => {
+            store::load_settings_async()
+                .await
+                .allow_unverified_cli_install
+        }
     };
     let result = crate::cli_install::install_cli_latest(app, allow).await?;
     // Remember last install verification for Doctor.
@@ -541,11 +561,7 @@ pub async fn project_add(path: String, trust: bool) -> Result<Project, String> {
 }
 
 #[tauri::command]
-pub async fn project_add_ssh(
-    alias: String,
-    path: String,
-    trust: bool,
-) -> Result<Project, String> {
+pub async fn project_add_ssh(alias: String, path: String, trust: bool) -> Result<Project, String> {
     store::add_ssh_project(&alias, path, trust)
 }
 
@@ -1169,12 +1185,8 @@ pub async fn session_set_system_prompt_override(
     system_prompt_override: Option<String>,
 ) -> Result<SessionMeta, String> {
     let meta = store::set_session_system_prompt_override(&id, system_prompt_override)?;
-    mgr.invalidate_spawn_flags_for_session(
-        &app,
-        &meta.id,
-        "session_system_prompt_override",
-    )
-    .await;
+    mgr.invalidate_spawn_flags_for_session(&app, &meta.id, "session_system_prompt_override")
+        .await;
     Ok(meta)
 }
 
@@ -1207,14 +1219,19 @@ pub async fn session_set_no_ask_user(
 pub async fn session_messages(
     id: String,
     reconcile: Option<bool>,
-) -> Result<Vec<store::ChatMessageStored>, String> {
+    known_revision: Option<String>,
+) -> Result<journal::SessionMessages, String> {
+    let id = crate::cli_sessions::validate_agent_session_id(&id)?.to_owned();
     let do_reconcile = reconcile.unwrap_or(true);
     // Disk + optional full jsonl parse must not block the async runtime.
     tauri::async_runtime::spawn_blocking(move || {
         if do_reconcile {
             let _ = crate::cli_sessions::try_reconcile_linked_session(&id);
         }
-        Ok(store::load_messages(&id))
+        if let Some(revision) = known_revision {
+            return journal::poll(&id, &revision);
+        }
+        Ok(journal::SessionMessages::Full(store::load_messages(&id)))
     })
     .await
     .map_err(|e| e.to_string())?

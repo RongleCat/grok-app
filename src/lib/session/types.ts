@@ -10,6 +10,7 @@ export type AgentErrorCode =
   | "CLI_NOT_FOUND"
   | "AUTH_FAILED"
   | "NETWORK_PROVIDER"
+  | "REQUEST_DECLINED"
   | "AGENT_CRASHED"
   | "QUOTA_EXCEEDED"
   | "CONNECT_FAILED"

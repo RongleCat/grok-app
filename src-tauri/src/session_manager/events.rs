@@ -69,6 +69,32 @@ impl SessionManager {
         true
     }
 
+    /// Background children can finish long after the parent's turn. A
+    /// stamped child update may reach its idle/parked owner, without waking
+    /// a turn, replaying a journal or falling back to the focused session.
+    pub(super) fn subagent_owner(&self, process_id: &str, agent: &str) -> Option<String> {
+        let matches = |s: &LiveSession| {
+            s.process_id == process_id
+                && s.meta.agent_session_id.as_deref() == Some(agent)
+                && (s.sent_prompt_this_visit || !Self::is_session_load_replay(s))
+        };
+        if let Some(s) = self.inner.lock().as_ref().filter(|s| matches(s)) {
+            return Some(s.app_session_id.clone());
+        }
+        if let Some(s) = self.background.lock().values().find(|s| matches(s)) {
+            return Some(s.app_session_id.clone());
+        }
+        self.parked
+            .lock()
+            .values()
+            .find(|p| {
+                p.process_id == process_id
+                    && p.meta.agent_session_id.as_deref() == Some(agent)
+                    && p.sent_prompt_this_visit
+            })
+            .map(|p| p.app_session_id.clone())
+    }
+
     pub(super) async fn handle_acp_event(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -76,6 +102,13 @@ impl SessionManager {
         session_id: Option<&str>,
         ev: AcpEvent,
     ) {
+        if let (Some(agent), AcpEvent::Subagent(sub)) = (session_id, &ev) {
+            if let Some(owner) = self.subagent_owner(process_id, agent) {
+                let _ = app.emit("session://subagent", sub.to_payload(&owner));
+            }
+            return;
+        }
+
         // Process death is process-scoped: always scrub co-tenants first, then
         // deliver to live if this process is the focused shell.
         if let AcpEvent::ProcessExited { code } = &ev {
@@ -93,6 +126,13 @@ impl SessionManager {
                 };
                 for id in doomed {
                     crate::workflow_followup::disarm(&id);
+                    let _ = app.emit(
+                        "session://subagent",
+                        serde_json::json!({
+                            "sessionId": id,
+                            "phase": "parent_closed",
+                        }),
+                    );
                 }
             }
             // Background mid-turn shells need their own cancel path.
@@ -1210,15 +1250,15 @@ impl SessionManager {
                 );
             }
             AcpEvent::Subagent(sub) => {
-                let app_sid = {
-                    let guard = self.inner.lock();
-                    guard
-                        .as_ref()
-                        .map(|s| s.app_session_id.clone())
-                        .unwrap_or_default()
-                };
-                if !app_sid.is_empty() {
-                    let _ = app.emit("session://subagent", sub.to_payload(&app_sid));
+                // Legacy unstamped update: only an active turn can own it.
+                let owner = self
+                    .inner
+                    .lock()
+                    .as_ref()
+                    .filter(|s| s.process_id == process_id && !Self::is_session_load_replay(s))
+                    .map(|s| s.app_session_id.clone());
+                if let Some(owner) = owner {
+                    let _ = app.emit("session://subagent", sub.to_payload(&owner));
                 }
             }
             AcpEvent::WorkflowScoped { prompt_id, event } => {

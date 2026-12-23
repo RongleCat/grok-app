@@ -30,6 +30,8 @@ export const frErrors = {
   "error.deck.authCustom.cause": "La route active est un relais personnalisé. La connexion navigateur officielle ne corrige pas une mauvaise clé de relais. Ouvrez Fournisseurs pour mettre à jour la clé, passer à Officiel, ou Ping le canal.",
   "error.deck.network.problem": "Erreur réseau ou fournisseur de modèle",
   "error.deck.network.cause": "DNS/délai dépassé, relais 5xx, base URL incorrecte, ou identifiant de modèle indisponible. Sur un réseau restreint, configurez un proxy dans Réglages → Réseau.",
+  "error.deck.declined.problem": "Le modèle a refusé cette demande",
+  "error.deck.declined.cause": "La conversation est enregistrée. Vous pouvez poser une autre question.",
   "error.deck.crash.problem": "Le processus de l’agent a planté",
   "error.deck.crash.cause": "L’agent s’est arrêté ou le protocole est rompu. L’historique est conservé ; reconnectez-vous pour continuer.",
   "error.deck.quota.problem": "Vous avez atteint votre limite d’usage gratuit.",

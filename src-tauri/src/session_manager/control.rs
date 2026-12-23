@@ -935,41 +935,43 @@ impl SessionManager {
     /// session — kills the process only when the hot path fails or the turn is
     /// busy (mid-turn swaps are deferred to the next connect injection).
     pub async fn apply_extensions_mcp_change(&self, app: &AppHandle) {
-        let (hot_sid, hot_busy, cwd) = {
+        let hot = {
             let guard = self.inner.lock();
-            match guard.as_ref() {
-                Some(s) if s.acp.as_ref().is_some_and(|c| c.is_alive()) => (
-                    s.meta.agent_session_id.clone(),
-                    Self::live_session_is_busy(s),
-                    s.project_path.clone(),
-                ),
-                _ => (None, false, None),
-            }
+            guard.as_ref().and_then(|s| {
+                let acp = s.acp.as_ref()?;
+                if !acp.is_alive() || Self::live_session_is_busy(s) {
+                    return None;
+                }
+                Some((
+                    acp.clone(),
+                    s.meta.agent_session_id.clone()?,
+                    s.project_path.clone()?,
+                    s.app_session_id.clone(),
+                ))
+            })
         };
-        if let (Some(sid), false, Some(cwd)) = (hot_sid, hot_busy, cwd) {
-            let app_sid = self.inner.lock().as_ref().map(|s| s.app_session_id.clone());
+        if let Some((acp, sid, cwd, app_sid)) = hot {
             let build_sid = app_sid.clone();
+            let custom_route = acp.is_custom_route();
             let servers = tauri::async_runtime::spawn_blocking(move || {
                 crate::extensions::build_session_mcp_servers(
                     Some(cwd.as_str()),
-                    build_sid.as_deref(),
+                    Some(build_sid.as_str()),
+                    custom_route,
                 )
             })
             .await
             .unwrap_or_else(|_| serde_json::json!([]));
-            let acp = self.inner.lock().as_ref().and_then(|s| s.acp.clone());
-            if let Some(acp) = acp {
+            if acp.is_alive() {
                 match acp.update_mcp_servers(&sid, servers).await {
                     Ok(_) => {
                         tracing::info!(
                             "extensions: MCP prefs changed — hot-swapped mcpServers on live agent sid={sid}"
                         );
-                        if let Some(asid) = app_sid {
-                            let _ = app.emit(
-                                "session://mcp_hot_updated",
-                                serde_json::json!({ "sessionId": asid }),
-                            );
-                        }
+                        let _ = app.emit(
+                            "session://mcp_hot_updated",
+                            serde_json::json!({ "sessionId": app_sid }),
+                        );
                         return;
                     }
                     Err(e) => {
@@ -1516,6 +1518,11 @@ impl SessionManager {
     /// Kill live + background + parked ACP for this App session so the next
     /// connect is `session/new` under the new cwd.
     pub async fn drop_session_agent(&self, app: &AppHandle, session_id: &str) {
+        self.detach_session_agent(session_id).await;
+        Self::emit_state(app, &self.snapshot());
+    }
+
+    pub(super) async fn detach_session_agent(&self, session_id: &str) {
         let (live_acp, live_process_id) = {
             let mut guard = self.inner.lock();
             if let Some(s) = guard.as_mut() {
@@ -1526,6 +1533,9 @@ impl SessionManager {
                     s.fsm.soft_disconnect();
                     s.process_id = String::new();
                     s.meta.agent_session_id = None;
+                    s.meta.fork_agent_session = false;
+                    s.meta.fork_rewind_prompt_index = None;
+                    s.sent_prompt_this_visit = false;
                     (acp, process_id)
                 } else {
                     (None, String::new())
@@ -1558,7 +1568,6 @@ impl SessionManager {
             }
         }
         self.pending_soft_respawn.lock().remove(session_id);
-        Self::emit_state(app, &self.snapshot());
     }
 
     pub async fn reattach(self: &Arc<Self>, app: AppHandle) -> Result<SessionSnapshot, String> {

@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   canSwitchCliChannel,
   cliChannelLabelKey,
+  cliSwitchCommand,
   formatCliUpdateStatus,
   isValidCliVersionPin,
   normalizeCliChannel,
 } from "./cliUpdateChannel";
 
 describe("normalizeCliChannel", () => {
-  it("recognizes stable and alpha only", () => {
+  it("recognizes known channels and generation switches", () => {
+    expect(normalizeCliChannel(" UNIFIED ")).toBe("unified");
+    expect(normalizeCliChannel("legacy-stable")).toBe("legacy-stable");
     expect(normalizeCliChannel("stable")).toBe("stable");
     expect(normalizeCliChannel("ALPHA")).toBe("alpha");
     expect(normalizeCliChannel("  alpha  ")).toBe("alpha");
@@ -84,5 +87,27 @@ describe("formatCliUpdateStatus", () => {
         currentVersion: "0.2.100",
       }).channel,
     ).toBe("unknown");
+  });
+});
+
+describe("CLI generation switches", () => {
+  it("detects unified on the installed version, independent of available updates", () => {
+    expect(formatCliUpdateStatus({currentVersion: "2.0.25"}).channel).toBe("unified");
+    expect(formatCliUpdateStatus({currentVersion: "grok 2.0.25 (public 1.0.116) [unified]"}).channel).toBe("unified");
+    expect(formatCliUpdateStatus({currentVersion: "1.0.116", latestVersion: "2.0.25"}).channel).toBe("unknown");
+    expect(cliChannelLabelKey("unified")).toBe("settings.cliChannel.unified");
+    expect(cliChannelLabelKey("legacy-stable")).toBe("settings.cliChannel.legacy");
+  });
+
+  it("distinguishes a generation change from selecting the stable release channel", () => {
+    expect(canSwitchCliChannel("stable", "unified")).toBe(true);
+    expect(canSwitchCliChannel("unified", "unified")).toBe(false);
+    expect(canSwitchCliChannel("unified", "legacy-stable")).toBe(true);
+    expect(canSwitchCliChannel("stable", "legacy-stable")).toBe(false);
+    expect(canSwitchCliChannel("legacy-stable", "stable")).toBe(false);
+    expect(cliSwitchCommand("unified")).toBe("grok update --channel unified");
+    expect(cliSwitchCommand("legacy-stable")).toBe("grok update --legacy-stable");
+    expect(cliSwitchCommand("stable")).toBe("grok update --stable");
+    expect(cliSwitchCommand("alpha")).toBe("grok update --alpha");
   });
 });

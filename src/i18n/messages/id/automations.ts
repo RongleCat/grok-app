@@ -155,7 +155,7 @@ export const idAutomations = {
   "automations.confirmUnexpected.message": "Konfigurasi jadwal “{title}” ({frequency} · {time}) muncul di obrolan. Jika Anda hanya mengatur tujuan atau aturan tetap — bukan penghitung waktu — batalkan. Konfirmasi untuk menyimpannya di Terjadwal.",
   "automations.confirmUnexpected.confirm": "Buat tugas terjadwal",
   "automations.confirmUnexpected.dismissed": "Dilewati — tidak ada tugas terjadwal dibuat",
-  "automations.emptySession": "Belum ada pesan di sesi ini (agen mungkin gagal tersambung). Hapus atau mulai obrolan baru.",
+  "automations.emptySession": "Belum ada pesan. Kirim pesan untuk melanjutkan.",
   "automations.connectFailed": "Tugas terjadwal tidak dapat tersambung ke agen: {detail}",
   "automations.msgTag": "Terjadwal",
   "mirror.connect": "Sambungkan perangkat",

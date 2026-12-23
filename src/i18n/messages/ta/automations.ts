@@ -155,7 +155,7 @@ export const taAutomations = {
   "automations.confirmUnexpected.message": "ஒரு அட்டவணை கட்டமைப்பு “{title}” ({frequency} · {time}) உரையாடலில் தோன்றியது. நீங்கள் ஒரு இலக்கை அல்லது நிலையான விதிகளை மட்டுமே அமைத்தால் - டைமர் அல்ல - ரத்துசெய்யவும். திட்டமிடப்பட்டதன் கீழ் அதைச் சேமிப்பதை உறுதிப்படுத்தவும்.",
   "automations.confirmUnexpected.confirm": "திட்டமிடப்பட்ட பணியை உருவாக்கு",
   "automations.confirmUnexpected.dismissed": "தவிர்க்கப்பட்டது - திட்டமிடப்பட்ட பணி எதுவும் உருவாக்கப்படவில்லை",
-  "automations.emptySession": "இந்த அமர்வில் இதுவரை செய்திகள் எதுவும் இல்லை (முகவர் இணைக்கத் தவறியிருக்கலாம்). அதை நீக்கவும் அல்லது புதிய உரையாடலைத் தொடங்கவும்.",
+  "automations.emptySession": "இன்னும் செய்திகள் இல்லை. தொடர ஒரு செய்தியை அனுப்பவும்.",
   "automations.connectFailed": "திட்டமிடப்பட்ட பணியை முகவருடன் இணைக்க முடியவில்லை: {detail}",
   "automations.msgTag": "திட்டமிடப்பட்டவை",
   "mirror.connect": "சாதனத்தை இணைக்கவும்",

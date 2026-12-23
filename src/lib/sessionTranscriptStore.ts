@@ -14,7 +14,13 @@
  */
 
 import type { ChatMessage } from "@/lib/session";
+import { isSessionBusy } from "@/lib/session/types";
+import { sessionLiveMapStore } from "@/lib/sessionLiveMapStore";
 import { resolveTranscriptContentNotifyMs } from "@/lib/streamRenderPolicy";
+
+/** Soft limits for inactive transcripts that can be rebuilt from disk. */
+export const MAX_IDLE_JOURNALS = 16;
+export const MAX_IDLE_JOURNAL_CHARS = 8 * 1024 * 1024;
 
 export type TranscriptMeta = {
   /** Message count in the viewing transcript. */
@@ -31,13 +37,12 @@ export type TranscriptMeta = {
    */
   structuralRev: number;
   /**
-   * Viewing session journal has not finished its first disk load in this
-   * process. Distinguishes "start chatting" from "loading conversation".
+   * Viewing session journal is awaiting a cold read, including after eviction.
+   * Distinguishes "start chatting" from "loading conversation".
    */
   journalLoading: boolean;
   /**
-   * Viewing session journal has been read at least once this process
-   * (including a confirmed empty journal).
+   * Viewing session has a resident journal, including a confirmed empty one.
    */
   journalHydrated: boolean;
 };
@@ -100,9 +105,12 @@ class SessionTranscriptStore {
     journalHydrated: false,
   };
   private bySession = new Map<string, ChatMessage[]>();
-  /** Session ids whose App journal has been read at least once this process. */
+  // Key by array identity: replacing a cached projection with a live turn,
+  // an optimistic send or a rewind automatically removes its eligibility.
+  private readonly diskSnapshots = new WeakMap<ChatMessage[], { id: string; chars: number }>();
+  /** Session ids with resident journals, including confirmed empty ones. */
   private hydratedSessionIds = new Set<string>();
-  /** Session currently waiting on its first journal read. */
+  /** Session currently waiting on a cold journal read. */
   private loadingSessionId: string | null = null;
   private viewingSessionId: string | null = null;
   /** Prefer App's viewingSessionIdRef when set (ahead of React session state). */
@@ -307,7 +315,7 @@ class SessionTranscriptStore {
     return this.loadingSessionId === sessionId;
   }
 
-  /** Mark the viewing session as waiting on its first disk journal read. */
+  /** Mark the viewing session as waiting on a cold journal read. */
   beginJournalLoad(sessionId: string): void {
     this.loadingSessionId = sessionId;
     this.syncJournalMeta();
@@ -374,7 +382,40 @@ class SessionTranscriptStore {
 
   /** Cache helper used when switching sessions (leave behind). */
   cacheSession(sessionId: string, messages: ChatMessage[]): void {
+    this.bySession.delete(sessionId);
     this.bySession.set(sessionId, messages);
+  }
+
+  /** Mark only projections built entirely from a successful journal read. */
+  rememberDiskSnapshot(id: string, before: ChatMessage[] | undefined, after: ChatMessage[]): void {
+    if (this.bySession.get(id) !== after) return;
+    if (before?.length && this.diskSnapshots.get(before)?.id !== id) return;
+    let chars = 0;
+    for (const row of after) {
+      if (row.streaming) return;
+      chars += row.content.length + (row.thought?.length ?? 0) + (row.toolOutput?.length ?? 0);
+    }
+    this.diskSnapshots.set(after, { id, chars });
+    const viewing = this.getViewingSessionId();
+    let remaining = MAX_IDLE_JOURNAL_CHARS;
+    let slots = MAX_IDLE_JOURNALS;
+    // Walk from the most recent switch. Never evict a live owner in the
+    // view handoff window, a background turn or an unconfirmed projection.
+    for (const [sid, rows] of [...this.bySession].reverse()) {
+      if (sid === viewing || sid === this.messagesOwnerSessionId ||
+          sid === this.loadingSessionId || sid === "__draft__") continue;
+      const disk = this.diskSnapshots.get(rows);
+      if (disk?.id !== sid) continue;
+      const live = sessionLiveMapStore.getSnapshot(sid);
+      if (live && isSessionBusy(live.state)) continue;
+      if (slots > 0 && disk.chars <= remaining) {
+        slots--;
+        remaining -= disk.chars;
+      } else {
+        this.bySession.delete(sid);
+        this.hydratedSessionIds.delete(sid);
+      }
+    }
   }
 
   deleteSession(sessionId: string): void {

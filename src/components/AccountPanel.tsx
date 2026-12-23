@@ -17,6 +17,7 @@ import {
   formatQuotaResetTime,
   formatRelativeTime,
   localDateKeyFromIso,
+  supportsSavedAccounts,
   tierLabel,
 } from "@/lib/accountUi";
 import {
@@ -547,10 +548,12 @@ export function AccountPanel({
   })();
 
   const canManageAccounts =
-    !!onSwitchAccount ||
-    !!onSaveAccount ||
-    !!onRemoveAccount ||
-    !!onAddAccount;
+    supportsSavedAccounts(status) &&
+    !!(onSwitchAccount || onSaveAccount || onRemoveAccount || onAddAccount);
+
+  useEffect(() => {
+    if (!canManageAccounts) setAccountsOpen(false);
+  }, [canManageAccounts]);
 
   const accountsModal = canManageAccounts ? (
     <GlassModal

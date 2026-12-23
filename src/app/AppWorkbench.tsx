@@ -108,8 +108,6 @@ import {
   isSessionLiveStreaming,
   presentErrorBanner,
   type ErrorBannerView,
-  weaveToolsIntoAssistantSegments,
-  truncateThroughUserPrompt,
   resolveRewindKeepForUserMessage,
   canRegenerateAssistant,
   userPromptIndexContaining,
@@ -238,6 +236,7 @@ import {
   type Locale,
   type LocalePreference,
 } from "@/i18n";
+import { catalogOptions, useLiveModelCatalog } from "@/hooks/useLiveModelCatalog";
 import { resolveComposerPrefsSelection } from "@/lib/composerPrefsApply";
 import {
   messagesAfterEditResend,
@@ -262,7 +261,6 @@ import {
   pickDefaultEffort,
   pickDefaultModelId,
   resolveContextWindow,
-  type EffortOption,
   type ModelOption,
   type PermissionPolicyId,
 } from "@/lib/grokCatalog";
@@ -461,7 +459,6 @@ import { parseContextInfoPayload } from "@/lib/contextInfoSnapshot";
 import {
   contextWindowSlashFeedback,
   leftoverContextWindowArgs,
-  positiveContextWindows,
   resolveContextWindowCommand,
   formatWindowLabel,
   selectableContextWindows,
@@ -711,6 +708,11 @@ import { useVoiceDictation } from "@/hooks/useVoiceDictation";
 import { useComposerKeyDown } from "@/hooks/useComposerKeyDown";
 import { useComposerSend } from "@/hooks/useComposerSend";
 import { useComposerEndPad } from "@/hooks/useComposerEndPad";
+import {
+  invalidateRewoundHistory,
+  refreshRewoundTranscript,
+  resendAfterRewind,
+} from "@/lib/sessionRewind";
 import { useRewindComposerRestore } from "@/hooks/useRewindComposerRestore";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
 import {
@@ -2444,17 +2446,7 @@ export function AppWorkbench() {
           setLocale(resolveLocalePreference(pref));
           hydrateFromSettings(settings);
         }
-        const catalog: ModelOption[] =
-          modelsRes?.models?.length
-            ? modelsRes.models.map((m) => ({
-                id: m.id,
-                label: m.label || m.id,
-                source: m.source,
-                isDefault: m.isDefault,
-                contextWindow: m.contextWindow ?? null,
-                contextWindows: positiveContextWindows(m.contextWindows),
-              }))
-            : GROK_BUILD_MODELS;
+        const catalog = catalogOptions(modelsRes);
         setAvailableModels(catalog);
         const prefs = await api
           .composerPrefsResolve({ projectId: null, sessionId: null })
@@ -2601,30 +2593,7 @@ export function AppWorkbench() {
         .then((path) => setGeneralWorkspacePath(path || null))
         .catch(() => {});
       void api.trayRefresh();
-      const catalog: ModelOption[] =
-        modelsRes?.models?.length
-          ? modelsRes.models.map((m) => {
-              const efforts: EffortOption[] | undefined =
-                m.reasoningEfforts?.length
-                  ? m.reasoningEfforts.map((e) => ({
-                      id: e.id,
-                      value: e.value,
-                      label: e.label,
-                      description: e.description,
-                      isDefault: e.isDefault,
-                    }))
-                  : undefined;
-              return {
-                id: m.id,
-                label: m.label || m.id,
-                source: m.source,
-                isDefault: m.isDefault,
-                reasoningEfforts: efforts,
-                contextWindow: m.contextWindow ?? null,
-                contextWindows: positiveContextWindows(m.contextWindows),
-              };
-            })
-          : GROK_BUILD_MODELS;
+      const catalog = catalogOptions(modelsRes);
       setAvailableModels(catalog);
       // Bootstrap: global-effective prefs (context re-resolved when project/session changes).
       const prefs = await api
@@ -8132,7 +8101,7 @@ export function AppWorkbench() {
           session.state !== "ready"
         ) {
           try {
-            await ensureConnected();
+            await ensureConnected({ sessionId });
           } catch {
             /* local-only path */
           }
@@ -8143,23 +8112,7 @@ export function AppWorkbench() {
           restoreFiles,
         });
 
-        // Refresh UI from truncated journal.
-        if (viewingSessionIdRef.current === sessionId) {
-          const stored = await api.sessionMessages(sessionId);
-          const mapped = mapStoredMessagesToChat(stored);
-          const woven = weaveToolsIntoAssistantSegments(mapped);
-          const kept = truncateThroughUserPrompt(woven, targetPromptIndex);
-          const finalMsgs =
-            kept.length || woven.length <= result.keptCount
-              ? kept.length
-                ? kept
-                : woven
-              : woven.slice(0, result.keptCount);
-          messagesBySessionRef.current.set(sessionId, finalMsgs);
-          setMessages(finalMsgs);
-        } else {
-          messagesBySessionRef.current.delete(sessionId);
-        }
+        await refreshRewoundTranscript(sessionId, targetPromptIndex, invalidateOpenPipelines);
 
         setRewindTimeline(null);
         setRewindConfirm(null);
@@ -8209,21 +8162,13 @@ export function AppWorkbench() {
           session.state !== "ready"
         ) {
           try {
-            await ensureConnected();
+            await ensureConnected({ sessionId });
           } catch {
             /* local-only path */
           }
         }
         await api.sessionRewindDropLastUser(sessionId);
-        if (viewingSessionIdRef.current === sessionId) {
-          const stored = await api.sessionMessages(sessionId);
-          const mapped = mapStoredMessagesToChat(stored);
-          const woven = weaveToolsIntoAssistantSegments(mapped);
-          messagesBySessionRef.current.set(sessionId, woven);
-          setMessages(woven);
-        } else {
-          messagesBySessionRef.current.delete(sessionId);
-        }
+        await refreshRewoundTranscript(sessionId, null, invalidateOpenPipelines);
         setRewindTimeline(null);
         setRewindConfirm(null);
         setRewindRestoreFiles(false);
@@ -8867,8 +8812,6 @@ export function AppWorkbench() {
   const [providerBalanceError, setProviderBalanceError] = useState<
     string | null
   >(null);
-  /** Guards a one-time-per-session re-fetch of live model context windows. */
-  const refreshedModelsSidRef = useRef<string | null>(null);
   const currentModelWindow = useMemo(
     () =>
       resolveContextWindow({
@@ -8890,51 +8833,12 @@ export function AppWorkbench() {
       session.sessionId,
     ],
   );
-  useEffect(() => {
-    if (
-      session.state === "ready" &&
-      session.sessionId &&
-      refreshedModelsSidRef.current !== session.sessionId
-    ) {
-      refreshedModelsSidRef.current = session.sessionId;
-      api.modelsListAvailable()
-        .then((res) => {
-          if (!res?.models?.length) return;
-          // Full merge so official live windows (500k) replace cold-start null
-          // / stale catalog values — never leave a silent 200k official default.
-          setAvailableModels((prev) => {
-            const prevById = new Map(prev.map((m) => [m.id, m]));
-            return res.models.map((m) => {
-              const prior = prevById.get(m.id);
-              return {
-                id: m.id,
-                label: m.label || m.id,
-                source: m.source,
-                isDefault: m.isDefault,
-                reasoningEfforts:
-                  m.reasoningEfforts?.length
-                    ? m.reasoningEfforts.map((e) => ({
-                        id: e.id,
-                        value: e.value,
-                        label: e.label,
-                        description: e.description,
-                        isDefault: e.isDefault,
-                      }))
-                    : prior?.reasoningEfforts,
-                contextWindow:
-                  m.contextWindow != null && m.contextWindow > 0
-                    ? m.contextWindow
-                    : (prior?.contextWindow ?? null),
-                contextWindows:
-                  positiveContextWindows(m.contextWindows) ??
-                  prior?.contextWindows,
-              };
-            });
-          });
-        })
-        .catch(() => {});
-    }
-  }, [session.state, session.sessionId]);
+  useLiveModelCatalog(
+    session.sessionId ?? null,
+    session.state === "ready",
+    account?.profile,
+    setAvailableModels,
+  );
   /** Context usage chip label/state from compact events + message estimate. */
   const contextUsageDisplay = useMemo(() => {
     const base = resolveContextUsageDisplay(
@@ -11326,6 +11230,7 @@ export function AppWorkbench() {
         if (api.isTauri()) {
           try {
             await api.sessionRewindDropLastUser(sessionId);
+            invalidateRewoundHistory(sessionId, invalidateOpenPipelines);
           } catch (e) {
             // The bubble was already replaced. A failed rewind must not send,
             // or the agent answers the prompt that is no longer on screen.
@@ -11333,8 +11238,7 @@ export function AppWorkbench() {
             messagesBySessionRef.current.set(sessionId, priorMessages);
             if (
               viewingSessionIdRef.current === sessionId ||
-              viewingSessionIdRef.current === priorKey ||
-              viewingSessionIdRef.current == null
+              viewingSessionIdRef.current === priorKey
             ) {
               setMessages(priorMessages);
             }
@@ -11369,7 +11273,9 @@ export function AppWorkbench() {
             });
         }
 
-        await api.sessionSend(agentText, storedDisplay, sessionId, att);
+        await resendAfterRewind(sessionId, () =>
+          api.sessionSend(agentText, storedDisplay, sessionId, att),
+        );
         if (storedDisplay.trim()) {
           setRecentPromptHistory(
             recordRecentPrompt({
@@ -11414,6 +11320,7 @@ export function AppWorkbench() {
       modelId,
       availableModels,
       activeProject?.id,
+      invalidateOpenPipelines,
       // ensureConnected / patchSessionMessages / applySessionTitle via closure
     ],
   );
@@ -12920,6 +12827,8 @@ export function AppWorkbench() {
               effortLow: tr("effort.low"),
               effortXhigh: tr("effort.xhigh"),
               effortMax: tr("effort.max"),
+              effortMinimal: tr("effort.minimal"),
+              effortNone: tr("effort.none"),
               contextCurrent: tr("context.current"),
               contextUnknown: tr("phone.contextUnknown"),
               contextCompact: tr("context.compactAction"),

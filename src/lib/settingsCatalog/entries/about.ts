@@ -18,12 +18,18 @@ export const ABOUT_ENTRIES: readonly SettingsEntry[] = [
     descKeys: [
       "settings.cliUpdateDesc",
       "settings.cliChannel.switchHint",
+      "settings.cliChannel.pinHint",
       "settings.cliChannel.pinLabel",
     ],
     keywords: [
       "cli",
       "grok update",
       "channel",
+      "unified",
+      "legacy-stable",
+      "Grok Build 2.0",
+      "切换旧版",
+      "切換舊版",
       "alpha",
       "stable",
       "cli version",
@@ -31,6 +37,9 @@ export const ABOUT_ENTRIES: readonly SettingsEntry[] = [
       "更新通道",
       "更新頻道",
       "更新",
+      "version pin",
+      "锁定版本",
+      "鎖定版本",
     ],
   },
   {

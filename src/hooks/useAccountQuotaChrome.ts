@@ -9,6 +9,7 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type MutableRefObject,
 } from "react";
@@ -23,7 +24,7 @@ import {
   quotaFromHostItem,
   type SwitcherQuota,
 } from "@/lib/accountSwitcherQuota";
-import { isAccountConnected } from "@/lib/accountUi";
+import { isAccountConnected, supportsSavedAccounts } from "@/lib/accountUi";
 import { useAccountQuotaAutoRefresh } from "@/hooks/useAccountQuotaAutoRefresh";
 
 type TFn = ReturnType<typeof createT>;
@@ -71,9 +72,32 @@ export function useAccountQuotaChrome(opts: {
     Record<string, SwitcherQuota>
   >({});
 
-  const applyAccountSnapshot = useCallback((st: api.AccountStatus | null) => {
-    if (st) setAccount(st);
+  // Only confirmed 1.x status enables auth.json operations. Async reads and
+  // confirmations must still belong to that same CLI when they finish.
+  const cli = useRef({ path: manualCliPath, issued: 0, applied: 0 });
+  const snapshotAccess = useRef<symbol | null>(null);
+  const clearSnapshots = useCallback(() => {
+    if (!snapshotAccess.current) return;
+    snapshotAccess.current = null;
+    setSavedAccounts([]);
+    setActiveAccountId(null);
+    setAccountQuotas({});
   }, []);
+
+  const applyAccountSnapshot = useCallback(
+    (st: api.AccountStatus | null, includeLocalUsage = true) => {
+      if (!st) return;
+      if (supportsSavedAccounts(st)) {
+        snapshotAccess.current ??= Symbol();
+      } else {
+        clearSnapshots();
+      }
+      setAccount((prev) =>
+        includeLocalUsage ? st : mergeAccountStatusPreservingLocalUsage(prev, st),
+      );
+    },
+    [clearSnapshots],
+  );
 
   const runWithAccountBusy = useCallback(async (fn: () => Promise<void>) => {
     setAccountBusy(true);
@@ -81,6 +105,19 @@ export function useAccountQuotaChrome(opts: {
       await fn();
     } finally {
       setAccountBusy(false);
+    }
+  }, []);
+
+  const refreshSavedAccounts = useCallback(async () => {
+    const access = snapshotAccess.current;
+    if (!access || !api.isTauri()) return;
+    try {
+      const list = await api.accountsList();
+      if (access !== snapshotAccess.current) return;
+      setSavedAccounts(list.profiles ?? []);
+      setActiveAccountId(list.activeId ?? null);
+    } catch {
+      /* ignore */
     }
   }, []);
 
@@ -99,6 +136,13 @@ export function useAccountQuotaChrome(opts: {
         });
         return;
       }
+      const source = cli.current;
+      if (source.path !== manualCliPath) return;
+      // In-place CLI updates keep the same path. A slower 1.x status must
+      // not re-enable snapshots after a newer unified response has landed.
+      const request = ++source.issued;
+      const isCurrent = () =>
+        cli.current === source && (refreshOpts?.isCurrent?.() ?? true);
       const quiet = refreshOpts?.quiet === true;
       const includeLocalUsage = refreshOpts?.includeLocalUsage ?? true;
       if (!quiet) setAccountLoading(true);
@@ -108,57 +152,37 @@ export function useAccountQuotaChrome(opts: {
           includeLocalUsage,
           manualCliPath: manualCliPath || null,
         });
-        if (refreshOpts?.isCurrent && !refreshOpts.isCurrent()) return;
-        setAccount((prev) =>
-          includeLocalUsage
-            ? st
-            : mergeAccountStatusPreservingLocalUsage(prev, st),
-        );
+        if (!isCurrent() || request < source.applied) return;
+        source.applied = request;
+        applyAccountSnapshot(st, includeLocalUsage);
         if (!quiet) setAccountHeatmapError(null);
         setAccountProbeError(null);
         hostRef.current.noteAccountConnected({
           auth: isAccountConnected(st),
           cliFound: !!st?.cliFound,
         });
-        if (!quiet) {
-          try {
-            const list = await api.accountsList();
-            setSavedAccounts(list.profiles ?? []);
-            setActiveAccountId(list.activeId ?? null);
-          } catch {
-            /* multi-account list is best-effort */
-          }
-        }
+        if (!quiet) await refreshSavedAccounts();
         void api.trayRefresh();
       } catch (e) {
-        if (refreshOpts?.isCurrent && !refreshOpts.isCurrent()) return;
+        if (!isCurrent() || request < source.applied) return;
         console.warn("account status failed", e);
         if (!quiet) {
           setAccountHeatmapError(e);
           setAccountProbeError(e);
         }
       } finally {
-        if (!quiet) setAccountLoading(false);
+        if (!quiet && isCurrent()) setAccountLoading(false);
       }
     },
-    [hostRef, manualCliPath],
+    [applyAccountSnapshot, hostRef, manualCliPath, refreshSavedAccounts],
   );
 
-  const refreshSavedAccounts = useCallback(async () => {
-    if (!api.isTauri()) return;
-    try {
-      const list = await api.accountsList();
-      setSavedAccounts(list.profiles ?? []);
-      setActiveAccountId(list.activeId ?? null);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
   const refreshAccountQuotas = useCallback(async () => {
-    if (!api.isTauri()) return;
+    const access = snapshotAccess.current;
+    if (!access || !api.isTauri()) return;
     try {
       const r = await api.accountsQuota();
+      if (access !== snapshotAccess.current) return;
       const map: Record<string, SwitcherQuota> = {};
       for (const item of r.items ?? []) {
         map[item.id] = quotaFromHostItem(item);
@@ -201,7 +225,6 @@ export function useAccountQuotaChrome(opts: {
           }
         }
         await refreshAccount({ refreshBilling: true });
-        await refreshSavedAccounts();
         if (res.ok) h.resetFocusedSession();
         return !!res.ok;
       } catch (e) {
@@ -213,7 +236,7 @@ export function useAccountQuotaChrome(opts: {
         setAccountBusy(false);
       }
     },
-    [hostRef, refreshAccount, refreshSavedAccounts],
+    [hostRef, refreshAccount],
   );
 
   const cancelAccountLogin = useCallback(async () => {
@@ -245,7 +268,7 @@ export function useAccountQuotaChrome(opts: {
   );
 
   const runSaveAccount = useCallback(async () => {
-    if (!api.isTauri()) return;
+    if (!snapshotAccess.current || !api.isTauri()) return;
     const h = hostRef.current;
     setAccountBusy(true);
     try {
@@ -259,6 +282,8 @@ export function useAccountQuotaChrome(opts: {
   }, [hostRef, refreshSavedAccounts]);
 
   const runAddAccount = useCallback(async () => {
+    const access = snapshotAccess.current;
+    if (!access) return;
     const h = hostRef.current;
     if (!api.isTauri()) {
       h.showToast(h.tr("error.needTauri"));
@@ -275,18 +300,17 @@ export function useAccountQuotaChrome(opts: {
         setAccountBusy(false);
       }
     }
-    await runAccountLogin("oauth");
+    if (snapshotAccess.current === access) await runAccountLogin("oauth");
   }, [account?.profile?.signedIn, hostRef, refreshSavedAccounts, runAccountLogin]);
 
   const runSwitchAccount = useCallback(
     async (id: string) => {
-      if (!api.isTauri()) return;
+      if (!snapshotAccess.current || !api.isTauri()) return;
       const h = hostRef.current;
       setAccountBusy(true);
       try {
         await api.accountSwitch(id);
         await refreshAccount({ refreshBilling: true });
-        await refreshSavedAccounts();
         h.resetFocusedSession();
       } catch (e) {
         h.showToast(String(e), 4500);
@@ -294,12 +318,13 @@ export function useAccountQuotaChrome(opts: {
         setAccountBusy(false);
       }
     },
-    [hostRef, refreshAccount, refreshSavedAccounts],
+    [hostRef, refreshAccount],
   );
 
   const runRemoveAccount = useCallback(
     (id: string) => {
-      if (!api.isTauri()) return;
+      const access = snapshotAccess.current;
+      if (!access || !api.isTauri()) return;
       const h = hostRef.current;
       h.setAppDialog({
         kind: "confirm",
@@ -308,6 +333,7 @@ export function useAccountQuotaChrome(opts: {
         confirmLabel: h.tr("account.profileRemove"),
         danger: true,
         onConfirm: async () => {
+          if (access !== snapshotAccess.current) return;
           setAccountBusy(true);
           try {
             await api.accountRemove(id);
@@ -330,36 +356,37 @@ export function useAccountQuotaChrome(opts: {
     try {
       await api.accountLogout();
       await refreshAccount({ refreshBilling: false });
-      await refreshSavedAccounts();
       h.resetFocusedSession();
     } catch (e) {
       h.showToast(String(e), 4500);
     } finally {
       setAccountBusy(false);
     }
-  }, [hostRef, refreshAccount, refreshSavedAccounts]);
+  }, [hostRef, refreshAccount]);
 
   useEffect(() => {
     if (!api.isTauri()) return;
+    if (cli.current.path !== manualCliPath) {
+      cli.current = { path: manualCliPath, issued: 0, applied: 0 };
+      clearSnapshots();
+      setAccount(null);
+    }
     let cancelled = false;
     void (async () => {
       const isCurrent = () => !cancelled;
       await refreshAccount({ refreshBilling: false, isCurrent });
       if (cancelled) return;
       await refreshAccount({ refreshBilling: true, isCurrent });
-      if (cancelled) return;
-      await refreshSavedAccounts();
     })();
     return () => {
       cancelled = true;
     };
-  }, [refreshAccount, refreshSavedAccounts]);
+  }, [clearSnapshots, manualCliPath, refreshAccount]);
 
   useEffect(() => {
     if (!opts.accountSettingsOpen) return;
     void refreshAccount({ refreshBilling: true });
-    void refreshSavedAccounts();
-  }, [opts.accountSettingsOpen, refreshAccount, refreshSavedAccounts]);
+  }, [opts.accountSettingsOpen, refreshAccount]);
 
   useAccountQuotaAutoRefresh({
     enabled: api.isTauri(),

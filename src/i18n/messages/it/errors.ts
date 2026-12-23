@@ -30,6 +30,8 @@ export const itErrors = {
   "error.deck.authCustom.cause": "Il percorso attivo è un relay personalizzato. L’accesso ufficiale dal browser non corregge una chiave relay errata. Apri Provider per aggiornare la chiave, passa a Official, oppure fai Ping del canale.",
   "error.deck.network.problem": "Errore di rete o del provider del modello",
   "error.deck.network.cause": "DNS/timeout, 5xx del relay, base URL errata, oppure l’id del modello non è disponibile. Su reti con restrizioni configura un proxy in Impostazioni → Rete.",
+  "error.deck.declined.problem": "Il modello ha rifiutato la richiesta",
+  "error.deck.declined.cause": "La conversazione è salvata. Puoi fare un’altra domanda.",
   "error.deck.crash.problem": "Il processo dell’agente si è arrestato",
   "error.deck.crash.cause": "L’agente è uscito o il protocollo si è interrotto. La cronologia è conservata; riconnettiti per continuare.",
   "error.deck.quota.problem": "Hai raggiunto il limite di utilizzo gratuito.",

@@ -453,6 +453,7 @@ pub struct AcpClient {
     last_update_by_session: ParkingMutex<HashMap<String, Instant>>,
     /// Unstamped `session/update` (CLI omitted sessionId) — process-level only.
     last_update_unstamped: ParkingMutex<Option<Instant>>,
+    subagent_activity: ParkingMutex<subagent_activity::Activity>,
     /// Official side-channel: skip App MCP inject on session/new.
     empty_mcp_servers: bool,
     /// App session (chat) this process serves: scopes the per-session MCP tools
@@ -573,6 +574,7 @@ impl Default for SpawnOptions {
 }
 
 mod spawn_flags;
+mod subagent_activity;
 use spawn_flags::apply_grok_build_proxy_env;
 pub use spawn_flags::*;
 
@@ -878,8 +880,15 @@ impl AcpClient {
         // Custom main + official-aux inject: block native Imagine tools so the
         // model cannot call image_gen/image_edit against the wrong GROK_HOME
         // (HTTP 400 Incorrect API key). Force official-aux__* instead.
-        let disallowed_tools =
-            crate::official_aux::merge_disallowed_tools_for_main(&settings.disallowed_tools);
+        let inject_aux = custom_route
+            && !empty_mcp_servers
+            && ssh_alias.is_none()
+            && settings.official_aux_inject
+            && crate::official_aux::official_aux_available();
+        let disallowed_tools = crate::official_aux::merge_disallowed_tools_for_main(
+            &settings.disallowed_tools,
+            inject_aux,
+        );
         let allowed_tools = settings.allowed_tools.clone();
         let todo_gate_enabled = settings.todo_gate_enabled;
         let todo_gate_max_fires = crate::agent_todo_gate::normalize_todo_gate_max_fires(Some(
@@ -936,11 +945,7 @@ impl AcpClient {
                 prep_mode,
                 two_pass_compaction,
             );
-            // Custom + inject: PreToolUse hook blocks native Imagine (ACP ignores
-            // --disallowed-tools which is headless-only). Official route / inject
-            // off removes the managed hook file.
-            let _ = crate::official_aux::sync_native_media_block_hook_for_current(prep_mode);
-            let _ = crate::extensions::sync_user_mcp_for_official_aux_inject(prep_mode);
+            crate::official_aux::retire_legacy_media_hook(&grok_home);
             // Heal duplicate keys left by older upsert bugs (e.g. yolo vs yolo_mode).
             // Valid configs are never rewritten. Soft-fail so spawn still attempts.
             match crate::agent_home_config::ensure_agent_home_config_sane(prep_mode) {
@@ -1116,7 +1121,13 @@ impl AcpClient {
         if !spawn_model.is_empty() {
             cmd.args(["--model", &spawn_model]);
         }
-        if let Some(ref e) = opts.effort {
+        if let Some(e) = opts.effort.as_ref().filter(|_| {
+            custom_route
+                || crate::models_catalog::supports_effort(&spawn_model)
+                || !version_raw
+                    .as_deref()
+                    .is_some_and(crate::cli_unified::is_unified)
+        }) {
             let e = e.trim();
             // Pass any catalog/channel effort id (low/medium/high, max, …).
             // Do not hard-allowlist only Grok 3-tier — custom channels use max etc.
@@ -1176,6 +1187,18 @@ impl AcpClient {
             let _ = crate::providers::ensure_custom_ids_in_allowed_models();
             match crate::agent_proc_home::create(&grok_home, custom_route) {
                 Ok(dir) => {
+                    crate::official_aux::configure_proc_media_hook(
+                        &dir,
+                        inject_aux,
+                        &route_provider_id,
+                        &spawn_model,
+                    );
+                    if let Err(error) = crate::extensions::sync_proc_mcp_for_official_aux(
+                        &dir,
+                        inject_aux && !settings.official_aux_with_user_mcp,
+                    ) {
+                        warn!(%error, "could not apply private MCP preferences");
+                    }
                     if let Some(sb) = sandbox.as_ref() {
                         if let Err(e) = crate::agent_proc_home::install_sealed_share_grant(
                             &dir,
@@ -1356,6 +1379,7 @@ impl AcpClient {
             stderr_tail: ParkingMutex::new(Vec::new()),
             last_update_by_session: ParkingMutex::new(HashMap::new()),
             last_update_unstamped: ParkingMutex::new(None),
+            subagent_activity: ParkingMutex::default(),
             empty_mcp_servers,
             app_session_id: app_session_id.clone(),
             sandbox_profile: ParkingMutex::new(sandbox.map(|sb| sb.profile.clone())),
@@ -1459,6 +1483,7 @@ impl AcpClient {
             stderr_tail: ParkingMutex::new(Vec::new()),
             last_update_by_session: ParkingMutex::new(HashMap::new()),
             last_update_unstamped: ParkingMutex::new(None),
+            subagent_activity: ParkingMutex::default(),
             // TCP connect path keeps default MCP inject (not official side-channel).
             empty_mcp_servers: false,
             app_session_id: None,
@@ -1570,7 +1595,7 @@ impl AcpClient {
         } else {
             // Cap length for UI
             let t = if tail.len() > 800 {
-                format!("…{}", &tail[tail.len() - 800..])
+                format!("…{}", &tail[tail.ceil_char_boundary(tail.len() - 800)..])
             } else {
                 tail
             };
@@ -1589,7 +1614,10 @@ impl AcpClient {
         let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
-                warn!("acp non-json line: {e}: {}", &line[..line.len().min(200)]);
+                warn!(
+                    "acp non-json line: {e}: {}",
+                    &line[..line.floor_char_boundary(200)]
+                );
                 return;
             }
         };
@@ -1967,6 +1995,9 @@ impl AcpClient {
             debug!("acp session/update ignored kind={kind}");
         }
         for ev in events {
+            if let (Some(parent), AcpEvent::Subagent(sub)) = (sid.as_deref(), &ev) {
+                self.note_subagent(parent, sub);
+            }
             if let AcpEvent::RetryState {
                 attempt,
                 max_retries,
@@ -2533,6 +2564,7 @@ impl AcpClient {
             stderr_tail: ParkingMutex::new(Vec::new()),
             last_update_by_session: ParkingMutex::new(HashMap::new()),
             last_update_unstamped: ParkingMutex::new(None),
+            subagent_activity: ParkingMutex::default(),
             empty_mcp_servers: false,
             app_session_id: None,
             sandbox_profile: ParkingMutex::new(None),
@@ -2622,7 +2654,11 @@ impl AcpClient {
         // Live per-model context windows (ClaudeCode `_meta.modelState`).
         // Soft-fail silently when absent — Grok CLI does not expose this yet.
         let live_windows = parse_model_context_tokens(&init);
-        if !live_windows.is_empty() {
+        if !self.custom_route
+            && self.ssh_alias.is_none()
+            && !self.wsl_active
+            && !live_windows.is_empty()
+        {
             let n = live_windows.len();
             crate::models_catalog::merge_live_context_windows(live_windows);
             debug!("acp initialize merged {n} live context window(s)");
@@ -2639,7 +2675,9 @@ impl AcpClient {
         //
         // Unsigned-in official route must also skip: there is no token to
         // load, and the CLI authenticate RPC times out at 12s × 2.
-        let has_cached_token = has_cached_token_for_authenticate();
+        let has_cached_token = !self.custom_route
+            && crate::cli_unified::supports_cached_token(&init)
+            && has_cached_token_for_authenticate();
         if should_authenticate_cached_token(self.custom_route, has_cached_token) {
             match self
                 .request_timeout(
@@ -2772,6 +2810,7 @@ impl AcpClient {
                 self.app_session_id.as_deref(),
             )
             .map(str::to_string);
+            let custom_route = self.custom_route;
             let budget = crate::extensions::MCP_CONNECT_BUDGET;
             let servers = match tokio::time::timeout(
                 budget,
@@ -2779,6 +2818,7 @@ impl AcpClient {
                     crate::extensions::build_session_mcp_servers_for_connect(
                         Some(project_cwd.as_str()),
                         app_session_id.as_deref(),
+                        custom_route,
                     )
                 }),
             )
@@ -3309,7 +3349,9 @@ impl AcpClient {
     pub async fn cancel_for(&self, session_id: &str) -> Result<(), String> {
         self.stopped.store(true, Ordering::SeqCst);
         self.notify("session/cancel", wire_session_cancel_params(session_id))
-            .await
+            .await?;
+        self.subagent_activity.lock().cancel(session_id);
+        Ok(())
     }
 
     /// Tell the CLI to unload idle sessions to disk (actor shutdown, cloud
@@ -3331,6 +3373,7 @@ impl AcpClient {
             let mut map = self.last_update_by_session.lock();
             for sid in session_ids {
                 map.remove(sid);
+                self.subagent_activity.lock().cancel(sid);
             }
         }
         result
@@ -4079,6 +4122,9 @@ pub(crate) fn adopt_session_update(
     event_session: Option<&str>,
 ) -> Vec<AcpEvent> {
     let mut events = decode_session_update(params);
+    if during_session_load {
+        events.retain(|event| !matches!(event, AcpEvent::Subagent(_)));
+    }
     if let Some(wire) = crate::workflow_followup::decode_followup(params) {
         if let Some(place) =
             crate::workflow_followup::admission(during_session_load, event_session, &wire)
@@ -4210,18 +4256,20 @@ pub fn fleet_update_body(kind: &str, update: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or(Value::Null);
             let clipped = fleet_clip_snapshot(&snap);
-            let task_id = clipped
-                .get("task_id")
-                .or_else(|| clipped.get("taskId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .or_else(|| fleet_string_field(update, "tool_call_id", "toolCallId"))
-                .or_else(|| fleet_string_field(update, "task_id", "taskId"));
-            if task_id.is_none() && clipped.is_null() {
+            // Some builds send only outer ids on completion. Keep both:
+            // task id addresses the shell, tool call id links it to the chat.
+            let task_id = fleet_string_field(update, "task_id", "taskId");
+            let tool_id = fleet_string_field(update, "tool_call_id", "toolCallId");
+            if task_id.is_none() && tool_id.is_none() && clipped.is_null() {
                 return None;
             }
             let mut body = serde_json::Map::new();
+            if let Some(id) = task_id {
+                body.insert("task_id".into(), Value::String(id));
+            }
+            if let Some(id) = tool_id {
+                body.insert("tool_call_id".into(), Value::String(id));
+            }
             if let Some(wake) = update
                 .get("will_wake")
                 .or_else(|| update.get("willWake"))
@@ -4235,12 +4283,14 @@ pub fn fleet_update_body(kind: &str, update: &Value) -> Option<Value> {
             Some(Value::Object(body))
         }
         "background_tasks" => {
-            let tasks = update
+            let tasks: Vec<Value> = update
                 .get("tasks")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let tasks: Vec<Value> = tasks.into_iter().take(64).collect();
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(64)
+                .map(fleet_clip_snapshot)
+                .collect();
             Some(json!({ "tasks": tasks }))
         }
         _ => None,
@@ -5009,6 +5059,54 @@ mod director_session_new_tests {
 #[cfg(test)]
 mod session_update_decode_tests {
     use super::*;
+
+    #[test]
+    fn subagent_load_replay_does_not_protect_or_resurrect_abandoned_runs() {
+        let params = json!({
+            "sessionId": "parent",
+            "update": { "sessionUpdate": "subagent_spawned", "subagent_id": "child" }
+        });
+        assert!(adopt_session_update(&params, true, Some("parent")).is_empty());
+        let client = AcpClient::test_stub(true);
+        client.handle_session_update(&params);
+        assert!(client.has_active_subagents());
+        client.handle_session_update(&json!({
+            "sessionId": "parent",
+            "update": { "sessionUpdate": "subagent_finished", "subagent_id": "child" }
+        }));
+        assert!(!client.has_active_subagents());
+    }
+
+    #[tokio::test]
+    async fn multibyte_acp_diagnostics_do_not_panic_at_byte_limits() {
+        let client = AcpClient::test_stub(true);
+        client.push_stderr(&"编".repeat(401));
+        let detail = client.format_exit_detail("EOF");
+        assert!(detail.ends_with(&"编".repeat(266)));
+        client.handle_line(&"错".repeat(100)).await;
+    }
+
+    #[test]
+    fn fleet_completion_keeps_outer_ids_and_clips_snapshot_lists() {
+        let done = fleet_update_body(
+            "task_completed",
+            &json!({"taskId": "task-1", "toolCallId": "call-1"}),
+        )
+        .unwrap();
+        assert_eq!(done["task_id"], "task-1");
+        assert_eq!(done["tool_call_id"], "call-1");
+        let batch = fleet_update_body(
+            "background_tasks",
+            &json!({"tasks": vec![json!({
+                "task_id": "task-1",
+                "output": format!("prior history\n{}", "新".repeat(550)),
+            }); 80]}),
+        )
+        .unwrap();
+        assert_eq!(batch["tasks"].as_array().unwrap().len(), 64);
+        assert_eq!(batch["tasks"][0]["output"], "新".repeat(400));
+        assert_eq!(batch["tasks"][0]["output_clipped"], true);
+    }
 
     #[test]
     fn decodes_task_backgrounded_and_completed_as_tool_open_released() {
@@ -5784,6 +5882,16 @@ fn format_jsonrpc_error(err: &Value) -> String {
 }
 
 fn classify_rpc_error(e: &str) -> AgentError {
+    // A provider refusal is a completed response, not a failed process (#1418).
+    let lower = e.to_ascii_lowercase();
+    if lower.contains("403")
+        && (lower.contains("permission-denied") || lower.contains("permission_denied"))
+        && (lower.contains("can't help with that request")
+            || lower.contains("can’t help with that request")
+            || lower.contains("cannot help with that request"))
+    {
+        return AgentError::new(AgentErrorCode::RequestDeclined, e);
+    }
     // Linux bwrap / userns before "stream closed" → NetworkProvider (#541).
     if crate::error::looks_like_linux_sandbox_block(e) {
         return AgentError::new(AgentErrorCode::SandboxBlocked, e);
@@ -5793,7 +5901,6 @@ fn classify_rpc_error(e: &str) -> AgentError {
     if is_terminal_quota_reason(e) {
         return AgentError::new(AgentErrorCode::QuotaExceeded, humanize_quota_reason(e));
     }
-    let lower = e.to_lowercase();
     if lower.contains("quota")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
@@ -5874,6 +5981,23 @@ fn classify_rpc_error(e: &str) -> AgentError {
 #[cfg(test)]
 mod classify_rpc_error_tests {
     use super::*;
+
+    #[test]
+    fn provider_refusal_is_neither_crash_nor_local_permission() {
+        let declined = "HTTP 403: permission-denied: I'm sorry, I can't help with that request";
+        assert_eq!(
+            classify_rpc_error(declined).code,
+            AgentErrorCode::RequestDeclined
+        );
+        assert_eq!(
+            classify_rpc_error("HTTP 403 invalid api key").code,
+            AgentErrorCode::AuthFailed
+        );
+        assert_ne!(
+            classify_rpc_error("permission denied opening file").code,
+            AgentErrorCode::RequestDeclined
+        );
+    }
 
     #[test]
     fn xai_incorrect_api_key_http_400_is_auth_not_crash() {

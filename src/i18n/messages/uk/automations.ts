@@ -155,7 +155,7 @@ export const ukAutomations = {
   "automations.confirmUnexpected.message": "У чаті з’явився конфіг розкладу «{title}» ({frequency} · {time}). Якщо ви лише задали ціль або постійні правила — не таймер — скасуйте. Підтвердіть, щоб зберегти його в «За розкладом».",
   "automations.confirmUnexpected.confirm": "Створити завдання за розкладом",
   "automations.confirmUnexpected.dismissed": "Пропущено — завдання за розкладом не створено",
-  "automations.emptySession": "У цій сесії ще немає повідомлень (агент міг не підключитися). Видаліть її або почніть новий чат.",
+  "automations.emptySession": "Повідомлень ще немає. Надішліть повідомлення, щоб продовжити.",
   "automations.connectFailed": "Завдання за розкладом не змогло підключити агента: {detail}",
   "automations.msgTag": "За розкладом",
   "mirror.connect": "Підключити пристрій",

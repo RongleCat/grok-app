@@ -155,7 +155,7 @@ export const ptBRAutomations = {
   "automations.confirmUnexpected.message": "Uma configuração de agendamento “{title}” ({frequency} · {time}) apareceu no chat. Se você só definiu uma meta ou regras permanentes — não um timer — cancele. Confirme para salvá-la em Agendadas.",
   "automations.confirmUnexpected.confirm": "Criar tarefa agendada",
   "automations.confirmUnexpected.dismissed": "Ignorado — nenhuma tarefa agendada criada",
-  "automations.emptySession": "Ainda não há mensagens nesta sessão (o agente pode ter falhado ao conectar). Exclua-a ou comece um novo chat.",
+  "automations.emptySession": "Ainda não há mensagens. Envie uma mensagem para continuar.",
   "automations.connectFailed": "A tarefa agendada não conseguiu conectar o agente: {detail}",
   "automations.msgTag": "Agendada",
   "mirror.connect": "Conectar dispositivo",

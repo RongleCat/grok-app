@@ -108,6 +108,36 @@ describe("settingsCatalog", () => {
     ).toEqual([]);
   });
 
+  it("keeps CLI generation switches and advanced pins searchable in Runtime and About", () => {
+    for (const query of ["unified", "legacy-stable", "alpha", "锁定版本", "version pin"]) {
+      const ids = searchSettingsEntries(query, createT("zh"), createT("en")).map(
+        (hit) => hit.entry.id,
+      );
+      expect(ids, query).toEqual(expect.arrayContaining(["runtime.cliUpdate", "about.cli"]));
+    }
+  });
+
+  it("routes CLI permission aliases to a single policy picker and Plan to its own setting", () => {
+    const find = (query: string) =>
+      searchSettingsEntries(query, createT("zh"), createT("en"))
+        .filter(({ entry }) => entry.section === "general")
+        .map(({ entry }) => entry.anchorId);
+    for (const query of [
+      "general.cliPermissionMode",
+      "命令行权限",
+      "權限模式",
+      "--permission-mode",
+      "acceptEdits",
+      "bypassPermissions",
+    ]) {
+      expect(find(query), query).toEqual(["settings-anchor-permissionPolicy"]);
+    }
+    expect(find("plan mode")).toContain("settings-anchor-planEnabled");
+    expect(find("plan mode")).not.toContain("settings-anchor-permissionPolicy");
+    expect(find("--background-wait-timeout")).toContain("settings-anchor-backgroundWait");
+    expect(find("后台等待")).toContain("settings-anchor-backgroundWait");
+  });
+
   it("registers the output motion switch on appearance → interface", () => {
     const entry = SETTINGS_ENTRIES.find(
       (e) => e.id === "appearance.outputMotion",

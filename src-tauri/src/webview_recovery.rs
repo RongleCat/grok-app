@@ -8,6 +8,36 @@
 //! `RENDER_PROCESS_UNRESPONSIVE` = 2). Other kinds are logged and left alone:
 //! the runtime restarts GPU and utility processes itself.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+/// A child webview may close without destroying its parent HWND. Its COM
+/// callback owns the only strong token so a recycled address can be hooked
+/// again, even when the new view has the same label.
+#[derive(Default)]
+pub struct LiveHooks {
+    by_view: HashMap<String, (String, usize, Weak<()>)>,
+}
+
+impl LiveHooks {
+    pub fn contains(&mut self, view: &str, ptr: usize) -> bool {
+        self.by_view
+            .retain(|_, (_, _, lifetime)| lifetime.strong_count() > 0);
+        self.by_view
+            .get(view)
+            .is_some_and(|(_, address, _)| *address == ptr)
+    }
+
+    pub fn install(&mut self, window: String, view: String, ptr: usize, lifetime: &Arc<()>) {
+        self.by_view
+            .insert(view, (window, ptr, Arc::downgrade(lifetime)));
+    }
+
+    pub fn forget_window(&mut self, window: &str) {
+        self.by_view.retain(|_, (owner, _, _)| owner != window);
+    }
+}
+
 /// `COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED`
 pub const KIND_BROWSER_PROCESS_EXITED: i32 = 0;
 /// `COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED`
@@ -264,6 +294,29 @@ fn kind_code(kind: ProcessFailedKind) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hooks_follow_live_controls_including_child_close_and_reused_pointers() {
+        let mut hooks = LiveHooks::default();
+        let main = Arc::new(());
+        hooks.install("main".into(), "main".into(), 1, &main);
+        for _ in 0..1000 {
+            let child = Arc::new(());
+            assert!(!hooks.contains("child", 2));
+            hooks.install("main".into(), "child".into(), 2, &child);
+            assert!(hooks.contains("child", 2));
+            assert!(hooks.contains("main", 1));
+            assert_eq!(Arc::strong_count(&child), 1);
+        }
+        assert!(!hooks.contains("child", 2));
+        assert_eq!(hooks.by_view.len(), 1);
+        hooks.install("other".into(), "other".into(), 3, &main);
+        hooks.install("main".into(), "child".into(), 4, &main);
+        hooks.forget_window("main");
+        assert!(!hooks.contains("main", 1));
+        assert!(!hooks.contains("child", 4));
+        assert!(hooks.contains("other", 3));
+    }
 
     #[test]
     fn classifies_the_three_recoverable_kinds() {

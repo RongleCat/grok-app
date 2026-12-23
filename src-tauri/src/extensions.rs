@@ -1307,8 +1307,17 @@ pub fn resolve_mcp_app_session_id<'a>(
 
 /// Full inject (settings / hot swap). `app_session_id` scopes the per-session
 /// App MCPs, so a live agent keeps its tools across a hot MCP swap.
-pub fn build_session_mcp_servers(project_cwd: Option<&str>, app_session_id: Option<&str>) -> Value {
-    build_session_mcp_servers_with_opts(project_cwd, McpInjectOptions::default(), app_session_id)
+pub fn build_session_mcp_servers(
+    project_cwd: Option<&str>,
+    app_session_id: Option<&str>,
+    custom_route: bool,
+) -> Value {
+    build_session_mcp_servers_with_opts(
+        project_cwd,
+        McpInjectOptions::default(),
+        app_session_id,
+        custom_route,
+    )
 }
 
 /// Connect / open_session inject: config-only, no OAuth network, panic-safe.
@@ -1319,6 +1328,7 @@ pub fn build_session_mcp_servers(project_cwd: Option<&str>, app_session_id: Opti
 pub fn build_session_mcp_servers_for_connect(
     project_cwd: Option<&str>,
     app_session_id: Option<&str>,
+    custom_route: bool,
 ) -> Value {
     let start = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1326,6 +1336,7 @@ pub fn build_session_mcp_servers_for_connect(
             project_cwd,
             McpInjectOptions::for_connect(),
             app_session_id,
+            custom_route,
         )
     }));
     match result {
@@ -1357,8 +1368,9 @@ pub fn build_session_mcp_servers_with_opts(
     project_cwd: Option<&str>,
     opts: McpInjectOptions,
     app_session_id: Option<&str>,
+    custom_route: bool,
 ) -> Value {
-    let inject = crate::official_aux::should_inject_mcp_for_main();
+    let inject = crate::official_aux::should_inject_mcp_for_route(custom_route);
     let load_user = !inject || crate::official_aux::should_load_user_mcp_with_official_aux();
 
     let mut arr: Vec<Value> = if load_user {
@@ -2075,27 +2087,32 @@ pub fn sync_user_mcp_for_official_aux_inject(session_data_mode: &str) -> Result<
     }
     let solo = crate::official_aux::should_inject_mcp_for_main()
         && !crate::official_aux::should_load_user_mcp_with_official_aux();
+    let _ = ensure_app_dirs();
+    sync_mcp_for_official_aux(&agent_config_toml(), solo)?;
+    invalidate_mcp_cache();
+    Ok(())
+}
+
+/// Match the chat's actual provider in the process snapshot. A chat picking a
+/// different route must not retoggle every other chat's canonical profile.
+pub fn sync_proc_mcp_for_official_aux(home: &Path, solo: bool) -> Result<(), String> {
+    sync_mcp_for_official_aux(&home.join("config.toml"), solo)
+}
+
+fn sync_mcp_for_official_aux(path: &Path, solo: bool) -> Result<(), String> {
     let prefs = load_prefs();
-    let path = {
-        let _ = ensure_app_dirs();
-        agent_config_toml()
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = fs::read_to_string(path).unwrap_or_default();
     if existing.trim().is_empty() {
         return Ok(());
     }
     let next = apply_inject_mcp_enabled_in_toml(&existing, solo, &prefs);
     if next != existing {
-        fs::write(&path, next).map_err(|e| e.to_string())?;
+        fs::write(path, next).map_err(|e| e.to_string())?;
         tracing::info!(
             target: "official_aux",
             solo_inject = solo,
             "synced agent-home MCP enabled flags for official-aux inject"
         );
-        invalidate_mcp_cache();
     }
     Ok(())
 }
@@ -2397,7 +2414,8 @@ mod tests {
     #[test]
     fn connect_builder_never_panics_returns_array() {
         // Empty cwd / no config — still a JSON array, never panic.
-        let v = build_session_mcp_servers_for_connect(Some("/nonexistent/project/path"), None);
+        let v =
+            build_session_mcp_servers_for_connect(Some("/nonexistent/project/path"), None, false);
         assert!(v.is_array(), "connect inject must always yield an array");
     }
 

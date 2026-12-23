@@ -521,6 +521,7 @@
   font: inherit;
 }
 
+.settings-page__search-hit[aria-selected="true"],
 .settings-page__search-hit:hover {
   background: var(--bg-hover);
 }

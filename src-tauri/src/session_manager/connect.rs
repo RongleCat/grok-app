@@ -510,6 +510,7 @@ impl SessionManager {
                 if s.app_session_id == meta.id && s.acp.as_ref().is_some_and(|c| c.is_alive()) {
                     let preserve = Self::should_preserve_live_process(s);
                     let ready_match = matches!(s.fsm.state(), SessionState::Ready)
+                        && Self::prompt_binding(s).is_ok()
                         && !Self::live_session_is_busy(s)
                         && s.project_path == project_path
                         && s.effort.as_deref() == Some(prefs.effort.as_str());
@@ -1331,6 +1332,7 @@ impl SessionManager {
                         .as_ref()
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty()),
+                    &route,
                 )
             },
             max_agent_turns: meta.max_agent_turns,
@@ -1937,7 +1939,10 @@ impl SessionManager {
             permission_policy: Some(prefs.permission_policy.clone()),
             product_mode: Some(prefs.mode.clone()),
             sandbox_profile: Some(effective_sandbox.clone()),
-            extra_rules: crate::official_aux::merge_extra_rules(None),
+            extra_rules: crate::official_aux::merge_extra_rules(
+                None,
+                &crate::providers::session_route_provider_id(None),
+            ),
             // Director stays on this default. session/new reads the setting
             // later, so toggling it does not require a new process.
             ..Default::default()

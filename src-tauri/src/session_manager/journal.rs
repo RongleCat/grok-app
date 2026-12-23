@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tauri::AppHandle;
 
 use crate::acp_client::AcpClient;
+use crate::cli_sessions::rewind_fence::RewindFence;
 use crate::error::AgentErrorCode;
 use crate::store::{self};
 
@@ -49,20 +50,47 @@ impl SessionManager {
         Ok(())
     }
 
-    fn drop_agent_link_when_no_user_prompt(
+    /// A local-only cut cannot reuse a CLI history containing the abandoned
+    /// branch. With zero prompts there is no native "keep through" index at all.
+    /// Forget the disk link and evict only this chat's warm shell (#1407).
+    /// The caller holds the chat's journal lock. Connect serialization is only
+    /// needed for detach, never for the network round trip to the CLI.
+    pub(super) async fn commit_rewind(
         &self,
         app_sid: &str,
+        fence: RewindFence,
         kept: &[store::ChatMessageStored],
-    ) {
-        if store::user_prompt_count(kept) > 0 {
-            return;
+        reset_agent: bool,
+    ) -> Result<(), String> {
+        let _focus_guard = if reset_agent {
+            Some(
+                self.try_lock_connect(std::time::Duration::from_secs(CONNECT_WALL_CLOCK_SECS))
+                    .await
+                    .ok_or_else(|| connect_gave_up_reason(false))?,
+            )
+        } else {
+            None
+        };
+        if self.rewind_blocked_by_running_turn(app_sid) {
+            return Err("cannot rewind while a turn is running".into());
         }
-        if let Ok(meta) = store::clear_session_agent_link(app_sid) {
-            let _ = self.with_session_mut(app_sid, |s| {
-                s.meta.agent_session_id = meta.agent_session_id.clone();
-                s.meta.fork_agent_session = meta.fork_agent_session;
-            });
+        if reset_agent {
+            // A failed index write must leave the journal intact. If the
+            // journal write fails later, bootstrap still sees the entire chat.
+            store::clear_session_agent_link(app_sid)?;
+            self.detach_session_agent(app_sid).await;
         }
+        fence.replace_journal(app_sid, kept)?;
+        let now = chrono::Utc::now();
+        store::update_sessions_index(|list| {
+            if let Some(meta) = list.iter_mut().find(|row| row.id == app_sid) {
+                meta.updated_at = now;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| tracing::warn!(session = %app_sid, "rewind timestamp: {e}"));
+        self.with_session_mut(app_sid, |s| s.meta.updated_at = now);
+        Ok(())
     }
 
     pub async fn rewind_drop_last_user_turn(
@@ -70,44 +98,38 @@ impl SessionManager {
         app: AppHandle,
         session_id: Option<String>,
     ) -> Result<SessionSnapshot, String> {
-        if let Some(target) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            self.stop_turn_before_rewind(&app, target).await?;
-        }
-        let (backend, app_sid, acp, agent_sid, user_prompt_count) = {
+        let app_sid = self.resolve_target_session(session_id)?;
+        let journal_lock = self.post_turn_journal_lock(&app_sid);
+        let _journal_guard = journal_lock.lock().await;
+        self.stop_turn_before_rewind(&app, &app_sid).await?;
+        let (backend, acp, agent_sid) = {
             let guard = self.inner.lock();
             let s = guard.as_ref().ok_or("no active session")?;
-            if let Some(target) = session_id.as_deref() {
-                if s.app_session_id != target {
-                    return Err(format!(
-                        "{}: chat {target} is not focused — reconnect and retry",
-                        AgentErrorCode::ConnectFailed.as_str()
-                    ));
-                }
-            }
-            let msgs = store::load_messages(&s.app_session_id);
-            let user_prompt_count = store::user_prompt_count(&msgs);
-            if user_prompt_count == 0 {
-                return Err("no user message to rewind".into());
+            if s.app_session_id != app_sid {
+                return Err(format!(
+                    "{}: chat {app_sid} is not focused — reconnect and retry",
+                    AgentErrorCode::ConnectFailed.as_str()
+                ));
             }
             (
                 s.backend.clone(),
-                s.app_session_id.clone(),
                 s.acp.clone(),
                 s.meta.agent_session_id.clone(),
-                user_prompt_count,
             )
         };
-
-        let rewind_fence = crate::cli_sessions::rewind_fence::RewindFence::capture(
-            &app_sid,
-            user_prompt_count.saturating_sub(1),
-        );
+        let msgs = store::load_messages(&app_sid);
+        let user_prompt_count = store::user_prompt_count(&msgs);
+        if user_prompt_count == 0 {
+            return Err("no user message to rewind".into());
+        }
+        let rewind_fence = RewindFence::capture(&app_sid, user_prompt_count.saturating_sub(1));
 
         // Agent: discard last user turn. TUI semantics keep the selected turn and drop after;
         // so for "drop last user" we target the previous turn when count > 1.
-        // When count == 1, execute target 0 with best-effort; host journal is the source of truth for UI.
+        // Target 0 keeps the first turn. For the only turn reset the binding instead.
+        let real_agent = backend != "mock_acp" && !AcpClient::use_mock();
         let mut agent_rewind_ok: Option<bool> = None;
-        if backend != "mock_acp" && !AcpClient::use_mock() {
+        if real_agent && user_prompt_count > 1 {
             if let Some(client) = acp {
                 let target = user_prompt_count.saturating_sub(1);
                 let exec_index =
@@ -223,19 +245,11 @@ impl SessionManager {
         }
 
         // Local journal: keep messages strictly before the last *prompt* user message.
-        let msgs = store::load_messages(&app_sid);
         let cut = store::cut_index_before_last_user_prompt(&msgs);
-        let kept: Vec<_> = msgs.into_iter().take(cut).collect();
-        rewind_fence.replace_journal(&app_sid, &kept)?;
-        self.drop_agent_link_when_no_user_prompt(&app_sid, &kept);
-
-        {
-            let mut guard = self.inner.lock();
-            if let Some(s) = guard.as_mut() {
-                s.meta.updated_at = chrono::Utc::now();
-                let _ = store::update_session_meta(&s.meta);
-            }
-        }
+        let kept = &msgs[..cut];
+        let reset_agent = real_agent && agent_rewind_ok.is_none();
+        self.commit_rewind(&app_sid, rewind_fence, kept, reset_agent)
+            .await?;
         let snap = self.snapshot();
         Self::emit_state(&app, &snap);
         Ok(snap)
@@ -309,6 +323,8 @@ impl SessionManager {
             }
         };
 
+        let journal_lock = self.post_turn_journal_lock(&app_sid);
+        let _journal_guard = journal_lock.lock().await;
         self.stop_turn_before_rewind(&app, &app_sid).await?;
 
         let (live_match, backend, acp, agent_sid) = {
@@ -335,17 +351,12 @@ impl SessionManager {
             ));
         }
 
-        let rewind_fence = crate::cli_sessions::rewind_fence::RewindFence::capture(
-            &app_sid,
-            target_prompt_index.saturating_add(1),
-        );
+        let rewind_fence = RewindFence::capture(&app_sid, target_prompt_index.saturating_add(1));
 
         let mut agent_ok = true;
         let mut agent_error: Option<String> = None;
 
         // Agent path only when this is the live session with a real ACP client.
-        // Never abort the whole command on agent rewind failure — local
-        // journal truncate is the UI source of truth (Feature Parity).
         if live_match && backend != "mock_acp" && !AcpClient::use_mock() {
             if let (Some(client), Some(sid)) = (acp, agent_sid) {
                 match tokio::time::timeout(
@@ -414,7 +425,7 @@ impl SessionManager {
                             tracing::warn!(
                                 target: "session",
                                 error = %e,
-                                "agent rewind failed; applying local journal truncate only"
+                                "agent rewind failed; leaving local journal intact"
                             );
                         }
                     }
@@ -423,7 +434,7 @@ impl SessionManager {
                         agent_error = Some("agent rewind timed out".into());
                         tracing::warn!(
                             target: "session",
-                            "agent rewind timed out; applying local journal truncate only"
+                            "agent rewind timed out; leaving local journal intact"
                         );
                     }
                 }
@@ -446,26 +457,8 @@ impl SessionManager {
 
         let kept = store::truncate_through_user_prompt(&msgs, target_prompt_index)?;
         let kept_count = kept.len();
-        rewind_fence.replace_journal(&app_sid, &kept)?;
-
-        // Touch meta updated_at for index sort.
-        let updated_at = chrono::Utc::now();
-        if let Ok(Some(meta)) = store::update_sessions_index(|list| {
-            let Some(meta) = list.iter_mut().find(|s| s.id == app_sid) else {
-                return Ok(None);
-            };
-            meta.updated_at = updated_at;
-            Ok(Some(meta.clone()))
-        }) {
-            if live_match {
-                let mut guard = self.inner.lock();
-                if let Some(s) = guard.as_mut() {
-                    if s.app_session_id == app_sid {
-                        s.meta.updated_at = meta.updated_at;
-                    }
-                }
-            }
-        }
+        self.commit_rewind(&app_sid, rewind_fence, &kept, !agent_ok)
+            .await?;
 
         let snap = self.snapshot();
         Self::emit_state(&app, &snap);

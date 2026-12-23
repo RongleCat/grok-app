@@ -375,12 +375,18 @@ export const RUNTIME_ENTRIES: readonly SettingsEntry[] = [
     descKeys: [
       "settings.cliUpdateDesc",
       "settings.cliChannel.switchHint",
+      "settings.cliChannel.pinLabel",
       "settings.cliChannel.pinHint",
     ],
     keywords: [
       "cli update",
       "grok update",
       "channel",
+      "unified",
+      "legacy-stable",
+      "Grok Build 2.0",
+      "切换旧版",
+      "切換舊版",
       "alpha",
       "stable",
       "version pin",

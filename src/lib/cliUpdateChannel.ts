@@ -1,40 +1,37 @@
-/**
- * Pure helpers for Grok Build CLI release channels (CLI ≥ 0.2.117).
- *
- * `grok update --check --json` may report `channel: "stable" | "alpha"`.
- * Switch via `grok update --alpha|--stable`; pin via `--version <V>`.
- * Never invent channels — unknown/missing → "unknown".
- */
+/** Release tracks and explicit Grok Build generation switches. */
+export type CliSwitchableChannel = "stable" | "alpha" | "unified" | "legacy-stable";
+export type CliReleaseChannel = CliSwitchableChannel | "unknown";
 
-export type CliReleaseChannel = "stable" | "alpha" | "unknown";
-
-/** Switch targets the CLI actually supports as flags. */
-export type CliSwitchableChannel = "stable" | "alpha";
-
-/**
- * Normalize a raw channel string from CLI JSON or UI.
- * Only `stable` / `alpha` (case-insensitive) are recognized.
- */
 export function normalizeCliChannel(
   raw: string | null | undefined,
 ): CliReleaseChannel {
-  const t = String(raw ?? "")
-    .trim()
-    .toLowerCase();
-  if (t === "stable") return "stable";
-  if (t === "alpha") return "alpha";
-  return "unknown";
+  const value = String(raw ?? "").trim().toLowerCase();
+  switch (value) {
+    case "stable":
+    case "alpha":
+    case "unified":
+    case "legacy-stable":
+      return value;
+    default:
+      return "unknown";
+  }
 }
 
-/** Whether `target` is a different, switchable channel from `current`. */
 export function canSwitchCliChannel(
-  current: CliReleaseChannel | string | null | undefined,
+  current: string | null | undefined,
   target: CliSwitchableChannel,
 ): boolean {
-  const cur = normalizeCliChannel(
-    typeof current === "string" || current == null ? current : String(current),
-  );
+  const cur = normalizeCliChannel(current);
+  if (target === "legacy-stable") return cur === "unified";
+  if (target === "stable" && cur === "legacy-stable") return false;
   return cur !== target;
+}
+
+/** Show the exact command in confirmation, independent of translated names. */
+export function cliSwitchCommand(target: CliSwitchableChannel): string {
+  return target === "unified"
+    ? "grok update --channel unified"
+    : `grok update --${target}`;
 }
 
 /**
@@ -68,22 +65,18 @@ export function isValidCliVersionPin(raw: string | null | undefined): boolean {
   return hasDigit;
 }
 
-/** Display label key suffix for a channel (`stable` / `alpha` / `unknown`). */
-export function cliChannelLabelKey(
-  channel: CliReleaseChannel | string | null | undefined,
-): "settings.cliChannel.stable" | "settings.cliChannel.alpha" | "settings.cliChannel.unknown" {
-  const c = normalizeCliChannel(
-    typeof channel === "string" || channel == null ? channel : String(channel),
-  );
-  if (c === "stable") return "settings.cliChannel.stable";
-  if (c === "alpha") return "settings.cliChannel.alpha";
-  return "settings.cliChannel.unknown";
+const CHANNEL_LABELS = {
+  stable: "settings.cliChannel.stable",
+  alpha: "settings.cliChannel.alpha",
+  unified: "settings.cliChannel.unified",
+  "legacy-stable": "settings.cliChannel.legacy",
+  unknown: "settings.cliChannel.unknown",
+} as const satisfies Record<CliReleaseChannel, string>;
+
+export function cliChannelLabelKey(channel: string | null | undefined) {
+  return CHANNEL_LABELS[normalizeCliChannel(channel)];
 }
 
-/**
- * Summarize version + channel for status chips.
- * Never invents a channel label when JSON omitted it.
- */
 export function formatCliUpdateStatus(input: {
   currentVersion?: string | null;
   latestVersion?: string | null;
@@ -97,7 +90,10 @@ export function formatCliUpdateStatus(input: {
 } {
   const current = String(input.currentVersion ?? "").trim() || "—";
   const latest = String(input.latestVersion ?? "").trim() || current;
-  const channel = normalizeCliChannel(input.channel);
+  // A 2.x check can omit channel, even on a fully up-to-date installation.
+  const channel = /^(?:grok(?: build)?\s+)?v?2\.\d/i.test(current)
+    ? "unified"
+    : normalizeCliChannel(input.channel);
   const updateAvailable = Boolean(input.updateAvailable);
   return { current, latest, channel, updateAvailable };
 }

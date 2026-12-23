@@ -30,6 +30,8 @@ export const jaErrors = {
   "error.deck.authCustom.cause": "現在のルートはカスタムリレーです。公式のブラウザログインでは誤ったリレーキーは直りません。プロバイダーを開いてキーを更新するか、公式に切り替えるか、チャネルを Ping してください。",
   "error.deck.network.problem": "ネットワークまたはモデルプロバイダーのエラー",
   "error.deck.network.cause": "DNS / タイムアウト、リレーの 5xx、base URL の誤り、またはモデル ID が利用できません。制限のあるネットワークでは 設定 → ネットワーク でプロキシを構成してください。",
+  "error.deck.declined.problem": "モデルがこのリクエストを拒否しました",
+  "error.deck.declined.cause": "会話は保存されています。別の質問を入力できます。",
   "error.deck.crash.problem": "エージェントプロセスがクラッシュしました",
   "error.deck.crash.cause": "エージェントが終了したか、プロトコルが壊れました。チャット履歴は保持されています — 再接続して続行してください。",
   "error.deck.quota.problem": "無料利用枠の上限に達しました。",

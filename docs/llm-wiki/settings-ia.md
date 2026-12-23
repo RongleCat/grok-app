@@ -58,6 +58,8 @@ Agent / 贡献者维护设置 UI 时**必读**。目标：层次清晰、可搜�
 
 ## 搜索与跳转
 
+搜索框可用上下键选择、回车跳转、Esc 清空，输入法组合期间保留输入。常规页只保留一个权限选择器，原 CLI 权限锚点继续可用。可用模型和无头任务的后台等待默认折叠，搜索会展开对应项。CLI 更新的通道、指定版本和强制安装沿用原搜索项。
+
 1. 用户输入 → `searchSettingsEntries` 匹配 label/desc/keywords（中英）。
 2. 左栏筛 section + 展示命中列表（路径：`扩展 · MCP`）。
 3. 点击命中 → `section + tab` + `scrollIntoView(anchorId)` + 短暂 `is-search-hit`。

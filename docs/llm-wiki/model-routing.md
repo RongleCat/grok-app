@@ -55,13 +55,13 @@ X / web **不做 Host 关键词预跑**；由 agent 通过 tools 调用 `officia
 
 脚本：`scripts/official-aux-mcp.mjs`（`include_str!` 写入 `agent-home-official/official-aux-mcp.mjs`，打包 App 不依赖仓库路径）。Host：`src-tauri/src/official_aux.rs`。
 
-门闸实现：`should_inject_mcp_for_main()` = inject 开 ∧ 凭证可用 ∧ **`active_route() == Custom`**。
+ACP 连接和热更新以**当前会话实际使用的路由**为准。`should_inject_mcp_for_route` 只在自定义路由、注入开启且凭证可用时生效。官方会话不会继承其他通道的补充提示词、工具禁用列表或媒体钩子。
 
 **Solo inject 与 Claude MCP：**  
 默认 `official_aux_with_user_mcp=false` 时，spawn 设置 `GROK_CLAUDE_MCPS_ENABLED=false` / `GROK_CURSOR_MCPS_ENABLED=false`，避免把 `~/.claude.json` 里的 Playwright 等并进会话、拖慢 30s 才结束 connecting（官方-aux 本身约 10ms 即可就绪）。
 
 **Solo inject 与 GROK_HOME `config.toml` MCP：**  
-ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.toml` 的 `[mcp_servers.*]` 自动拉起 ChatCut 等 HTTP 服务器（AuthRequired 也进 `search_tool`）。独立模式在 spawn / 开关变更时把这些 server 写成 `enabled = false`（`official-aux` 除外）。共享模式不改写 `~/.grok`。
+ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.toml` 的 `[mcp_servers.*]` 自动拉起 ChatCut 等 HTTP 服务器（AuthRequired 也进 `search_tool`）。独立模式在启动时将该进程自己的配置副本里的这些 server 写成 `enabled = false`（`official-aux` 除外）。共享模式不改写 `~/.grok`。
 
 **规则：** custom + inject 时 `--rules` 要求 **直接** `use_tool official-aux__x_keyword_search` / `official-aux__image_gen`，禁止先 `search_tool`（会命中 ChatCut）。预热进程也带同一套 `--rules`，避免 warm-reuse 丢掉指引。
 
@@ -71,7 +71,7 @@ ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.
 
 1. **硬拦截原生 Imagine**（两道）：  
    - CLI `--disallowed-tools image_gen,image_edit,image_to_video,reference_to_video`（**仅 headless `grok -p` 生效**；ACP `agent stdio` 常忽略）。  
-   - **PreToolUse hook**（可靠）：`{agent-home}/hooks/grok-app-block-native-imagine.json`，matcher 匹配上述工具并 `decision: deny`，reason 指引改走 `official-aux__*`。spawn / 开关变更时 `sync_native_media_block_hook`。  
+   - **PreToolUse hook** 只安装在本地自定义进程的 `agent-proc/<id>/hooks/` 中。Windows 使用 PowerShell 的 `.ps1`，macOS 和 Linux 直接执行 Python 3 脚本。脚本读取标准输入，命中原生媒体调用时返回 `deny` 并指向 `official-aux__*`。仅纯文本主模型需要匹配文件读取。脚本超时上限为 2 秒，执行失败由 CLI 按无决策处理，原有工具权限仍有效。
 2. 模型必须 `use_tool` → MCP `official-aux__image_*` / `image_to_video` / `reference_to_video`，侧信道 `GROK_HOME=agent-home-official`：  
    - 有 Settings 官方 API Key → 写入 `[model.grok-4.7] api_key`  
    - 仅 SuperGrok OIDC → 同步 `~/.grok/auth.json`，并 **去掉** 过期/错误 api_key，强制用订阅凭证  
@@ -85,6 +85,10 @@ ACP `mcpServers` 省略用户 MCP **不够**。Grok CLI 仍会从 agent `config.
 - 改 `official_aux_inject` / `official_aux_with_user_mcp` → `settings_set` soft-respawn。  
 - 改完后建议**重连会话**。  
 - 切回官方订阅：自动不注入，无需手关（门闸看路由）。
+
+升级后首次启动本地独立进程会清理旧版托管的 `.json` 和 `.sh`，保留其他钩子。若需排除应用钩子影响，在账户设置里关闭「注入官方工具能力」并重连。此操作不会关闭 Claude、Cursor 或项目自己的钩子。
+
+运行 `python3 scripts/test-provider-acp.py` 可用临时项目验证 CLI 读写、用户拒绝和钩子超时。脚本只对接本机的模拟中转服务，不需要真实凭据。
 
 ## 相关
 

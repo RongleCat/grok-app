@@ -298,12 +298,12 @@ export function CliWorktreeDbPanel({
                 <div className="settings-row__label">
                   {t("settings.cliWorktreeDb.stats")}
                 </div>
-                <div className="settings-row__desc">
+                {!hasStats && <div className="settings-row__desc">
                   {summary ||
                     (loading
                       ? t("settings.cliWorktreeDb.loading")
                       : t("settings.cliWorktreeDb.statsEmpty"))}
-                </div>
+                </div>}
                 {hasStats && statsRes?.stats ? (
                   <div className="settings-row__hint">
                     {[

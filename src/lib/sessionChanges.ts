@@ -3,7 +3,7 @@
  * Pure functions for path normalize, edit-tool detection, and change list merge.
  */
 
-import type { ChatMessage, ToolEventPayload } from "@/lib/session";
+import type { ChatMessage, MessageToolSegment, ToolEventPayload } from "@/lib/session";
 import { isToolStepMessage, parseToolStepContent } from "@/lib/session";
 
 /** One file touched by write/edit tools in a session. */
@@ -26,6 +26,8 @@ export interface SessionFileChange {
   after?: string;
   /** Human label from the tool title when useful. */
   title?: string;
+  /** Concurrent proposals for the same path. Never exposed to Review. */
+  pendingEdits?: SessionFileChange[];
 }
 
 /** Stable empty list so `?? []` does not bust transcript row memos. */
@@ -123,9 +125,12 @@ export function isEditToolKind(kind: string | null | undefined): boolean {
 
 /** True when status means the tool finished (success or fail). */
 export function isTerminalToolStatus(status: string | null | undefined): boolean {
-  const s = (status || "").toLowerCase();
+  const s = (status || "").trim().toLowerCase();
   return (
     s === "completed" ||
+    s === "complete" ||
+    s === "denied" ||
+    s === "rejected" ||
     s === "failed" ||
     s === "error" ||
     s === "cancelled" ||
@@ -133,10 +138,29 @@ export function isTerminalToolStatus(status: string | null | undefined): boolean
   );
 }
 
-/**
- * Merge one write/edit tool event into the session change list (upsert by path).
- * Non-edit tools and empty paths are ignored.
- */
+export function editCompleted(status: string): boolean {
+  return /^completed?$/i.test(status.trim());
+}
+
+/** Only confirmed tool results may drive “Edited files” or a Review diff (#1401). */
+export function completedEditPath(tool: MessageToolSegment): string {
+  if (tool.isError || tool.streaming || !editCompleted(tool.status)) return "";
+  return isEditToolKind(tool.toolKind) ? resolveSessionChangePath(tool) : "";
+}
+
+/** A completed row can still have a pending retry, or two concurrent writes. */
+function withoutPending(change: SessionFileChange): SessionFileChange {
+  if (!change.pendingEdits) return change;
+  const { pendingEdits: _, ...snapshot } = change;
+  return snapshot;
+}
+
+export function completedSessionChanges(list: SessionFileChange[]): SessionFileChange[] {
+  if (list.every((c) => editCompleted(c.status) && !c.pendingEdits)) return list;
+  const visible = list.filter((c) => editCompleted(c.status)).map(withoutPending);
+  return visible.length ? visible : EMPTY_SESSION_FILE_CHANGES;
+}
+
 /**
  * Prefer explicit `path`; otherwise promote a single-line file path from
  * `input` (Host write/edit often put the target only on input).
@@ -165,7 +189,8 @@ export function resolveSessionChangePath(event: {
     !candidate.startsWith("-") &&
     (candidate.includes("/") ||
       candidate.includes("\\") ||
-      candidate.startsWith(".")) &&
+      candidate.startsWith(".") ||
+      /^[\p{L}\p{N}_.-]+$/u.test(candidate)) &&
     /\.[\w]{1,12}$/.test(base);
   if (!looksAbs && !looksRelFile) return "";
   if (!/\.[\w]{1,12}$/.test(base) && looksAbs) {
@@ -180,63 +205,62 @@ export function mergeSessionChange(
   list: SessionFileChange[],
   event: SessionChangeEvent,
 ): SessionFileChange[] {
-  const kind = (event.kind || "").trim();
-  if (!isEditToolKind(kind)) return list;
-
-  const path = resolveSessionChangePath(event);
-  if (!path) return list;
-
-  const status = (event.status || "in_progress").toLowerCase() || "in_progress";
-  const updatedAt = event.updatedAt || new Date().toISOString();
-  const name = pathBaseName(path);
-  const before =
-    typeof event.before === "string" && event.before.length > 0
-      ? event.before
-      : undefined;
-  const after =
-    typeof event.after === "string" && event.after.length > 0
-      ? event.after
-      : undefined;
-  const title = (event.title || "").trim() || undefined;
+  const status = (event.status || "in_progress").trim().toLowerCase();
   const toolCallId = (event.toolCallId || "").trim() || undefined;
+  const explicitKind = (event.kind || "").trim();
+  const generic = !explicitKind || /^(other|tool)$/i.test(explicitKind);
+  if (generic && (!toolCallId || !isTerminalToolStatus(status))) return list;
+  if (!generic && !isEditToolKind(explicitKind)) return list;
 
-  const idx = list.findIndex((c) => normalizePath(c.path) === path);
-  if (idx < 0) {
-    // Newest first
-    return [
-      {
-        path,
-        name,
-        toolKind: kind,
-        status,
-        updatedAt,
-        toolCallId,
-        before,
-        after,
-        title,
-      },
-      ...list,
-    ];
+  // Providers can reuse call IDs across turns. A supplied target takes
+  // precedence. For a sparse update, prefer a live request over a past result.
+  let path = resolveSessionChangePath(event);
+  if (!path && toolCallId) {
+    const active = list.find((c) =>
+      (!editCompleted(c.status) && c.toolCallId === toolCallId) ||
+      c.pendingEdits?.some((p) => p.toolCallId === toolCallId));
+    path = active?.path ?? list.find((c) => c.toolCallId === toolCallId)?.path ?? "";
   }
+  if (!path) return list;
+  const idx = list.findIndex((c) => c.path === path);
+  const row = list[idx];
+  const confirmed = row && editCompleted(row.status) ? withoutPending(row) : undefined;
+  const pending = row?.pendingEdits?.slice() ?? [];
+  if (row && !confirmed) pending.unshift(withoutPending(row));
+  const match = pending.findIndex((p) => p.toolCallId === toolCallId);
+  const proposal = match >= 0 ? pending.splice(match, 1)[0] : undefined;
+  const sameResult = !toolCallId || confirmed?.toolCallId === toolCallId;
+  const prior = proposal ?? (sameResult ? confirmed : undefined);
+  const kind = generic ? prior?.toolKind : explicitKind;
+  if (!kind || !isEditToolKind(kind)) return list;
 
-  const prev = list[idx]!;
-  const next: SessionFileChange = {
-    ...prev,
-    toolKind: kind || prev.toolKind,
-    status: status || prev.status,
-    updatedAt,
-    toolCallId: toolCallId || prev.toolCallId,
-    // Keep prior before if a later event only has after (e.g. write with contents)
-    before: before ?? prev.before,
-    after: after ?? prev.after,
-    title: title || prev.title,
-    name: name || prev.name,
-  };
+  const completed = editCompleted(status);
+  let latest = confirmed;
+  if (isTerminalToolStatus(status) && !completed) {
+    if (!proposal) return list;
+  } else {
+    if (!completed && sameResult && confirmed && !proposal) return list;
+    const snapshot: SessionFileChange = {
+      path,
+      name: pathBaseName(path),
+      toolKind: kind,
+      status,
+      updatedAt: event.updatedAt || new Date().toISOString(),
+      toolCallId: toolCallId || prior?.toolCallId,
+      before: event.before ?? prior?.before ?? confirmed?.before,
+      after: event.after ?? prior?.after,
+      title: (event.title || "").trim() || prior?.title,
+    };
+    if (completed) latest = snapshot;
+    else pending.unshift(snapshot);
+  }
+  // One row per path. Keep other in-flight calls available for a status-only
+  // update, without retaining a recursive chain of earlier edits.
+  const first = latest ?? pending.shift();
   const copy = list.slice();
-  copy[idx] = next;
-  // Most recently touched first
-  copy.splice(idx, 1);
-  return [next, ...copy];
+  if (idx >= 0) copy.splice(idx, 1);
+  if (first) copy.unshift(pending.length ? { ...first, pendingEdits: pending } : first);
+  return copy;
 }
 
 /** Rebuild change list from persisted / live tool_step messages (chronological). */
@@ -251,8 +275,11 @@ export function sessionChangesFromMessages(
         ? parseToolStepContent(m.content)
         : null;
       const kind = m.toolKind || parsed?.kind || "";
-      if (!isEditToolKind(kind)) continue;
-      const path = normalizePath(m.toolPath || parsed?.path || "");
+      if (!isEditToolKind(kind) || m.isError || m.streaming) continue;
+      const path = resolveSessionChangePath({
+        path: m.toolPath || parsed?.path,
+        input: m.toolInput || parsed?.input,
+      });
       if (!path) continue;
       list = mergeSessionChange(list, {
         toolCallId: m.toolCallId,
@@ -270,11 +297,7 @@ export function sessionChangesFromMessages(
     for (const seg of m.segments) {
       if (seg.kind !== "tool") continue;
       const kind = seg.toolKind || "";
-      if (!isEditToolKind(kind)) continue;
-      const path = resolveSessionChangePath({
-        path: seg.path,
-        input: seg.input,
-      });
+      const path = completedEditPath(seg);
       if (!path) continue;
       list = mergeSessionChange(list, {
         toolCallId: seg.toolCallId,
@@ -287,7 +310,7 @@ export function sessionChangesFromMessages(
       });
     }
   }
-  return list;
+  return completedSessionChanges(list);
 }
 
 /** Aggregate stats for the composer session-changes chip. */
@@ -534,7 +557,7 @@ export function buildUnifiedDiff(
     lines.push(
       `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
     );
-    lines.push(...body);
+    for (const line of body) lines.push(line);
     i = end + 1;
   }
 

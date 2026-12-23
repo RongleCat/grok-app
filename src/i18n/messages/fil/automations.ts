@@ -155,7 +155,7 @@ export const filAutomations = {
   "automations.confirmUnexpected.message": "May lumitaw na config ng iskedyul na “{title}” ({frequency} · {time}) sa chat. Kung naglagay ka lang ng goal o standing rules — hindi timer — kanselahin. Kumpirmahin para i-save ito sa Nakaiskedyul.",
   "automations.confirmUnexpected.confirm": "Gumawa ng naka-iskedyul na gawain",
   "automations.confirmUnexpected.dismissed": "Nilaktawan — walang ginawang naka-iskedyul na gawain",
-  "automations.emptySession": "Wala pang mensahe sa session na ito (maaaring nabigo ang agent na kumonekta). Burahin ito o magsimula ng bagong chat.",
+  "automations.emptySession": "Wala pang mensahe. Magpadala ng mensahe para magpatuloy.",
   "automations.connectFailed": "Hindi makakonekta sa agent ang naka-iskedyul na gawain: {detail}",
   "automations.msgTag": "Nakaiskedyul",
   "mirror.connect": "Ikonekta ang device",

@@ -155,7 +155,7 @@ export const esAutomations = {
   "automations.confirmUnexpected.message": "Apareció una configuración de programación «{title}» ({frequency} · {time}) en el chat. Si solo definiste un objetivo o reglas permanentes — no un temporizador — cancela. Confirma para guardarla en Programadas.",
   "automations.confirmUnexpected.confirm": "Crear tarea programada",
   "automations.confirmUnexpected.dismissed": "Omitido — no se creó ninguna tarea programada",
-  "automations.emptySession": "Aún no hay mensajes en esta sesión (el agente puede no haberse conectado). Elimínala o inicia un chat nuevo.",
+  "automations.emptySession": "Aún no hay mensajes. Envía uno para continuar.",
   "automations.connectFailed": "La tarea programada no pudo conectar con el agente: {detail}",
   "automations.msgTag": "Programada",
   "mirror.connect": "Conectar dispositivo",

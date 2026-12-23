@@ -1,6 +1,6 @@
 /**
  * Catalogs aligned with Grok Build CLI (`grok models`, reasoning effort, permission).
- * Live selectable models come from `models_list_available` (CLI cache + custom providers).
+ * Live selectable models come from `models_list_available` (1.x cache or 2.x ACP, plus custom providers).
  * Update docs/llm-wiki/catalog.md when defaults change.
  */
 
@@ -23,6 +23,8 @@ export interface ModelOption {
   isDefault?: boolean;
   /** Catalog source; official list is one group in the composer model menu. */
   source?: string;
+  /** 2.x explicitly reports models without an adjustable reasoning effort. */
+  supportsEffort?: boolean;
   /** Per-model reasoning efforts from CLI cache; empty/undefined → static fallback. */
   reasoningEfforts?: EffortOption[];
   /** Model context window in tokens (live-merged from `initialize`). Catalog default. */
@@ -196,7 +198,7 @@ export type EffortUiOption = {
  * Labels use catalog spawn ids (`xhigh`, `max`) — not Claude's Extra name.
  * Purple (`accent: "ultra"`) marks the strongest stop in this catalog.
  */
-export type EffortPickerStopId = "low" | "medium" | "high" | "xhigh" | "max";
+export type EffortPickerStopId = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type EffortPickerStop = {
   id: EffortPickerStopId;
@@ -453,6 +455,8 @@ export function effortPickerStops(
     const spawn = byLower.get(key);
     if (spawn) stops.push({ id, spawnId: spawn, accent });
   };
+  take("none", "none");
+  take("minimal", "minimal");
   take("low", "low");
   take("medium", "medium");
   take("high", "high");
@@ -572,6 +576,7 @@ export function effortDisplayLabel(
     xhigh?: string;
     max?: string;
     none?: string;
+    minimal?: string;
   },
 ): string {
   const id = (typeof effort === "string" ? effort : effort.id)
@@ -588,6 +593,7 @@ export function effortDisplayLabel(
     if (i18nLabels?.max) return i18nLabels.max;
     if (i18nLabels?.xhigh) return i18nLabels.xhigh;
   }
+  if (id === "minimal" && i18nLabels?.minimal) return i18nLabels.minimal;
   if (id === "none" && i18nLabels?.none) return i18nLabels.none;
 
   if (typeof effort !== "string") {

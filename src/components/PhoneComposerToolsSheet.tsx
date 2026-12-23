@@ -20,15 +20,13 @@ import {
 } from "@/components/icons";
 import { installDialogFocus } from "@/lib/a11yFocus";
 import {
-  GROK_BUILD_MODELS,
   PERMISSION_POLICIES,
   SESSION_MODES,
+  GROK_BUILD_MODELS,
   effortCatalogForRoute,
   effortDisplayLabel,
-  effortUiOptionIsActive,
-  effortUiOptionsForCatalog,
+  effortPickerStops,
   findModel,
-  spawnIdToEffortUiSlot,
   type EffortOption,
   type ModelOption,
   type PermissionPolicyId,
@@ -98,6 +96,8 @@ export type PhoneComposerToolsSheetProps = {
     effortLow: string;
     effortXhigh?: string;
     effortMax?: string;
+    effortNone?: string;
+    effortMinimal?: string;
     contextCurrent: string;
     contextUnknown: string;
     contextCompact: string;
@@ -145,10 +145,10 @@ export type PhoneComposerToolsSheetProps = {
 function effortLabel(
   spawnId: string,
   labels: PhoneComposerToolsSheetProps["labels"],
-  catalog?: EffortOption[] | null,
 ): string {
-  const slot = spawnIdToEffortUiSlot(spawnId, catalog);
-  return effortDisplayLabel(slot ?? spawnId, {
+  return effortDisplayLabel(spawnId, {
+    none: labels.effortNone,
+    minimal: labels.effortMinimal,
     high: labels.effortHigh,
     medium: labels.effortMedium,
     low: labels.effortLow,
@@ -251,7 +251,7 @@ export function PhoneComposerToolsSheet({
   onCloseRef.current = onClose;
   const toolsPanelRef = useRef(panel);
   toolsPanelRef.current = panel;
-  const modelList = models.length > 0 ? models : GROK_BUILD_MODELS;
+  const modelList = models;
   const modelGroups = buildComposerModelGroups({
     officialModels: modelList,
     providers,
@@ -271,7 +271,8 @@ export function PhoneComposerToolsSheet({
     channelEfforts:
       activeSource === "custom" ? channelEfforts : null,
   });
-  const effortUiList = effortUiOptionsForCatalog(effortCatalog);
+  const showEffort = activeSource === "custom" || findModel(modelId, modelList)?.supportsEffort !== false;
+  const effortUiList = effortPickerStops(effortCatalog);
   const officialLabel =
     modelList.find((m) => m.id === modelId)?.label ?? modelId;
   const modelLabel = composerModelChipLabel({
@@ -405,7 +406,7 @@ export function PhoneComposerToolsSheet({
               <SheetRow
                 icon={<IconBolt size={20} />}
                 label={labels.model}
-                value={`${modelLabel} ${effortLabel(effort, labels, effortCatalog)}`}
+                value={showEffort ? `${modelLabel} ${effortLabel(effort, labels)}` : modelLabel}
                 chevron
                 onClick={() => setPanel("model")}
               />
@@ -508,26 +509,22 @@ export function PhoneComposerToolsSheet({
                   })}
                 </div>
               ))}
-              <SheetRow
+              {showEffort && <SheetRow
                 icon={<IconActivity size={20} />}
                 label={labels.effort}
-                value={effortLabel(effort, labels, effortCatalog)}
+                value={effortLabel(effort, labels)}
                 chevron
                 onClick={() => setPanel("effort")}
-              />
+              />}
             </>
           )}
 
           {panel === "effort" &&
             effortUiList.map((e) => {
-              const active = effortUiOptionIsActive(
-                e,
-                effort,
-                effortCatalog,
-              );
+              const active = e.spawnId === effort;
               return (
                 <button
-                  key={e.uiId}
+                  key={e.spawnId}
                   type="button"
                   className={
                     "phone-sheet__row" + (active ? " is-active" : "")
@@ -538,13 +535,7 @@ export function PhoneComposerToolsSheet({
                   }}
                 >
                   <span className="phone-sheet__row-label">
-                    {effortDisplayLabel(e.uiId, {
-                      high: labels.effortHigh,
-                      medium: labels.effortMedium,
-                      low: labels.effortLow,
-                      xhigh: labels.effortXhigh,
-                      max: labels.effortMax ?? labels.effortXhigh,
-                    })}
+                    {effortLabel(e.spawnId, labels)}
                   </span>
                   {active ? (
                     <span className="phone-sheet__row-value" aria-hidden>

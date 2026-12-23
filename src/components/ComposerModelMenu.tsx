@@ -1,7 +1,7 @@
 /**
  * Composer chip menus (Codex combined model+effort + Claude neon slider):
  * - One trigger: model + effort
- * - Simple open: pixel-neon effort slider, Advanced for explicit lists
+ * - Open directly into the searchable model list and effort slider
  * - Access: session mode + permission in one panel
  * Narrow composer widths compress triggers to icon (+ short label).
  */
@@ -15,6 +15,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { ComposerModelChoices } from "./ComposerModelChoices";
 import { createPortal } from "react-dom";
 import {
   GROK_BUILD_MODELS,
@@ -32,7 +33,6 @@ import {
 import {
   buildComposerModelGroups,
   filterComposerModelGroups,
-  isComposerModelEntryActive,
   type ComposerModelPick,
   type ComposerProviderInput,
 } from "@/lib/composerModelGroups";
@@ -363,6 +363,8 @@ export interface ComposerModelMenuProps {
     effortLow: string;
     effortXhigh?: string;
     effortMax?: string;
+    effortNone?: string;
+    effortMinimal?: string;
     /** @deprecated Strongest stop shows the catalog spawn id (xhigh), not Extra. */
     effortExtra?: string;
     /** Search field placeholder in the model flyout list. */
@@ -418,6 +420,8 @@ export interface ComposerModelMenuProps {
 
 function effortI18n(labels: ComposerModelMenuProps["labels"]) {
   return {
+    none: labels.effortNone,
+    minimal: labels.effortMinimal,
     high: labels.effortHigh,
     medium: labels.effortMedium,
     low: labels.effortLow,
@@ -604,7 +608,7 @@ export function ComposerModelMenu({
     anchor: "bottom",
     // Titlebar is 40px; keep the panel below it when the pop opens upward.
     margin: 52,
-    deps: [pane],
+    deps: [pane, modelQuery],
     extraRoots: [flyoutRef],
     exitMs: 320,
   });
@@ -613,6 +617,7 @@ export function ComposerModelMenu({
     const el = stageRef.current;
     if (el) setBodyH(el.offsetHeight);
     setHubFlyout(null);
+    setModelQuery("");
     setPane(next);
   };
 
@@ -624,7 +629,7 @@ export function ComposerModelMenu({
     window.clearTimeout(flyLeave.current);
     flyLeave.current = window.setTimeout(() => setHubFlyout(null), 140);
   };
-  const modelList = models.length > 0 ? models : GROK_BUILD_MODELS;
+  const modelList = models;
   const officialWindowChoices = contextWindowEditable
     ? []
     : selectableContextWindows(findModel(modelId, modelList));
@@ -639,7 +644,8 @@ export function ComposerModelMenu({
     activeSource === "custom" && channelEfforts && channelEfforts.length > 0
       ? effortsForModel(null, channelEfforts)
       : effortsForModel(activeModel);
-  const pickerStops = effortPickerStops(effortCatalog);
+  const showEffort = activeSource === "custom" || activeModel?.supportsEffort !== false;
+  const pickerStops = showEffort ? effortPickerStops(effortCatalog) : [];
 
   const clearModelQuery = () => setModelQuery("");
 
@@ -717,6 +723,13 @@ export function ComposerModelMenu({
     return () => cancelAnimationFrame(id);
   }, [hubFlyout, pane, modelMenu.exiting, modelMenu.pos]);
 
+  const simpleVisible = modelMenu.open && modelMenu.settled && !modelMenu.exiting && pane === "simple";
+  useLayoutEffect(() => {
+    if (!simpleVisible) return;
+    // WebKit keeps focus on the composer when its button is clicked.
+    modelSearchRef.current?.focus({ preventScroll: true });
+  }, [simpleVisible]);
+
   useEffect(() => {
     if (hubFlyout !== "models") clearModelQuery();
   }, [hubFlyout]);
@@ -740,7 +753,14 @@ export function ComposerModelMenu({
           return;
         }
       }
-      if (hubFlyout !== "models") return;
+      if (modelMenu.exiting || (pane !== "simple" && hubFlyout !== "models")) return;
+      if (e.isComposing || e.key === " ") return;
+      if (pane === "simple" && document.activeElement === modelMenu.triggerRef.current &&
+          (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        modelSearchRef.current?.focus();
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key.length !== 1) return;
       const active = document.activeElement;
@@ -757,7 +777,7 @@ export function ComposerModelMenu({
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [modelMenu.open, pane, hubFlyout]);
+  }, [modelMenu.open, modelMenu.exiting, modelMenu.triggerRef, pane, hubFlyout]);
 
   const customRoute =
     activeSource === "custom"
@@ -768,6 +788,23 @@ export function ComposerModelMenu({
       : null;
   const activeCustom = customRoute?.chip ?? null;
   const activeRequestModel = customRoute?.requestModel ?? null;
+  const choices = modelMenu.open ? (
+    <ComposerModelChoices
+      groups={filteredGroups}
+      selection={{ activeSource, activeProviderId, activeRequestModel, modelId }}
+      searchRef={modelSearchRef}
+      query={modelQuery}
+      onQuery={setModelQuery}
+      onPick={(pick) => {
+        selectPick(pick);
+        if (pane === "simple") {
+          modelMenu.requestClose();
+          modelMenu.triggerRef.current?.focus();
+        }
+      }}
+      labels={labels}
+    />
+  ) : null;
   const officialLabel = activeModel?.label ?? modelId;
   const modelLabel = composerModelChipLabel({
     modelId,
@@ -778,10 +815,10 @@ export function ComposerModelMenu({
     effortDisplayLabel(stop.id, effortI18n(labels));
   const activeStop =
     pickerStops.find((s) => s.spawnId === effort) ?? pickerStops[0] ?? null;
-  const eLabel = activeStop
+  const eLabel = !showEffort ? "" : activeStop
     ? stopLabelFor(activeStop)
     : resolveEffortLabel(effort, effortCatalog, labels);
-  const triggerText = `${modelLabel} ${eLabel}`;
+  const triggerText = `${modelLabel} ${eLabel}`.trim();
   const advancedLabel = labels.advanced ?? "Advanced";
   const tickLabels = pickerStops.map((s) => stopLabelFor(s));
   const fasterLabel = labels.effortFaster ?? labels.effortLow;
@@ -804,10 +841,10 @@ export function ComposerModelMenu({
       pinParent
       triggerIcon={<IconBolt size={14} />}
       triggerText={triggerText}
-      triggerShort={eLabel}
+      triggerShort={eLabel || modelLabel}
       widthCandidates={widthCandidates}
       ariaLabel={labels.model}
-      title={`${labels.model}: ${modelLabel} · ${labels.effort}: ${eLabel}`}
+      title={!showEffort ? modelLabel : `${labels.model}: ${modelLabel} · ${labels.effort}: ${eLabel}`}
     >
       <div
         style={{
@@ -824,7 +861,8 @@ export function ComposerModelMenu({
           ref={stageRef}
         >
           <div className="cmm__simple-body" aria-hidden={pane !== "simple"}>
-            <div className="cmm__simple-head">
+            {pane === "simple" ? choices : null}
+            {showEffort && <div className="cmm__simple-head">
               <span
                 className={
                   "cmm__simple-title" +
@@ -833,7 +871,7 @@ export function ComposerModelMenu({
               >
                 {labels.effort} {eLabel}
               </span>
-            </div>
+            </div>}
             {pickerStops.length > 0 ? (
               <EffortStopPicker
                 stops={pickerStops}
@@ -870,7 +908,7 @@ export function ComposerModelMenu({
                 <IconChevronRight size={14} />
               </span>
             </button>
-            <button
+            {showEffort && <button
               ref={effortRowRef}
               type="button"
               className={
@@ -894,7 +932,7 @@ export function ComposerModelMenu({
                 </span>
                 <IconChevronRight size={14} />
               </span>
-            </button>
+            </button>}
             <button
               ref={windowRowRef}
               type="button"
@@ -965,91 +1003,7 @@ export function ComposerModelMenu({
               onMouseLeave={hideFlyoutSoon}
             >
               {hubFlyout === "models" ? (
-                groups.length === 0 ? (
-                  <div className="cmm__opt cmm__opt--muted" role="status">
-                    <span className="cmm__opt-main">
-                      <span className="cmm__opt-title">{modelId || "—"}</span>
-                    </span>
-                  </div>
-                ) : (
-                  <div className="cmm__flyout-stack">
-                    <div className="cmm__search">
-                      <input
-                        ref={modelSearchRef}
-                        type="search"
-                        className="cmm__search-input"
-                        value={modelQuery}
-                        onChange={(e) => setModelQuery(e.target.value)}
-                        placeholder={labels.modelSearchPlaceholder}
-                        aria-label={labels.modelSearchPlaceholder}
-                        autoComplete="off"
-                        spellCheck={false}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.preventDefault();
-                        }}
-                      />
-                    </div>
-                    <div className="cmm__flyout-list">
-                      {filteredGroups.length === 0 ? (
-                        <div className="cmm__opt cmm__opt--muted" role="status">
-                          <span className="cmm__opt-main">
-                            <span className="cmm__opt-title">
-                              {labels.modelSearchEmpty}
-                            </span>
-                          </span>
-                        </div>
-                      ) : (
-                        filteredGroups.map((group) => (
-                          <div key={group.key}>
-                            {filteredGroups.length > 1 ? (
-                              <div className="cmm__section">{group.title}</div>
-                            ) : null}
-                            {group.entries.map((entry) => {
-                              const active = isComposerModelEntryActive(
-                                entry,
-                                {
-                                  activeSource,
-                                  activeProviderId,
-                                  activeRequestModel,
-                                  modelId,
-                                },
-                              );
-                              return (
-                                <button
-                                  key={entry.key}
-                                  type="button"
-                                  className={
-                                    "cmm__opt" + (active ? " is-active" : "")
-                                  }
-                                  title={
-                                    entry.subtitle
-                                      ? `${entry.title} · ${entry.subtitle}`
-                                      : entry.title
-                                  }
-                                  onClick={() => selectPick(entry.pick)}
-                                >
-                                  <span className="cmm__opt-main">
-                                    <span className="cmm__opt-title">
-                                      {entry.title}
-                                    </span>
-                                  </span>
-                                  {active ? (
-                                    <span
-                                      className="cmm__opt-check"
-                                      aria-hidden
-                                    >
-                                      <IconCheck size={16} />
-                                    </span>
-                                  ) : null}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )
+                choices
               ) : hubFlyout === "effort" ? (
                 pickerStops.map((s) => {
                   const active = s.spawnId === effort;

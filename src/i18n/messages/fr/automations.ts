@@ -155,7 +155,7 @@ export const frAutomations = {
   "automations.confirmUnexpected.message": "Une config de planning « {title} » ({frequency} · {time}) est apparue dans le chat. Si vous n’avez défini qu’un objectif ou des règles permanentes — pas un minuteur — annulez. Confirmez pour l’enregistrer sous Planifié.",
   "automations.confirmUnexpected.confirm": "Créer la tâche planifiée",
   "automations.confirmUnexpected.dismissed": "Ignoré — aucune tâche planifiée créée",
-  "automations.emptySession": "Aucun message dans cette session pour l’instant (l’agent a peut-être échoué à se connecter). Supprimez-la ou démarrez une nouvelle conversation.",
+  "automations.emptySession": "Aucun message. Envoyez un message pour continuer.",
   "automations.connectFailed": "La tâche planifiée n’a pas pu se connecter à l’agent : {detail}",
   "automations.msgTag": "Planifié",
   "mirror.connect": "Connecter un appareil",

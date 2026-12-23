@@ -116,6 +116,7 @@ const KNOWN_ERROR_CODES: AgentErrorCode[] = [
   "CLI_NOT_FOUND",
   "AUTH_FAILED",
   "NETWORK_PROVIDER",
+  "REQUEST_DECLINED",
   "AGENT_CRASHED",
   "QUOTA_EXCEEDED",
   "CONNECT_FAILED",
@@ -159,10 +160,10 @@ export function streamFlapCopy(locale: Locale = "en"): string {
 }
 
 const AGENT_ERROR_CODE_RE =
-  /^(CLI_NOT_FOUND|AUTH_FAILED|NETWORK_PROVIDER|AGENT_CRASHED|QUOTA_EXCEEDED|CONNECT_FAILED|PROCESS_LIMIT|CLI_TOO_OLD|SANDBOX_BLOCKED)(?::\s*|\s+)([\s\S]*)$/;
+  /^(CLI_NOT_FOUND|AUTH_FAILED|NETWORK_PROVIDER|REQUEST_DECLINED|AGENT_CRASHED|QUOTA_EXCEEDED|CONNECT_FAILED|PROCESS_LIMIT|CLI_TOO_OLD|SANDBOX_BLOCKED)(?::\s*|\s+)([\s\S]*)$/;
 
 const MARKDOWN_CODE_RE =
-  /^\*\*(CLI_NOT_FOUND|AUTH_FAILED|NETWORK_PROVIDER|AGENT_CRASHED|QUOTA_EXCEEDED|CONNECT_FAILED|PROCESS_LIMIT|CLI_TOO_OLD|SANDBOX_BLOCKED)\*\*(?:\s*[\r\n]+([\s\S]*))?$/;
+  /^\*\*(CLI_NOT_FOUND|AUTH_FAILED|NETWORK_PROVIDER|REQUEST_DECLINED|AGENT_CRASHED|QUOTA_EXCEEDED|CONNECT_FAILED|PROCESS_LIMIT|CLI_TOO_OLD|SANDBOX_BLOCKED)\*\*(?:\s*[\r\n]+([\s\S]*))?$/;
 
 export { stripAnsi };
 
@@ -206,6 +207,8 @@ export function formatTurnErrorBody(
     }
   }
 
+  const deckish = resolveErrorDeckCode(code, `${rawCombined}\n${rest}\n${cleaned}`, opts);
+  if (deckish === "REQUEST_DECLINED") return errorCopyFromDeck(deckish, locale);
   const lower = `${rest}\n${cleaned}`.toLowerCase();
   if (
     rest === "turn_timeout" ||
@@ -228,7 +231,6 @@ export function formatTurnErrorBody(
   // Prefer resolveErrorDeckCode so AUTH_FAILED subtypes (no-context / api key /
   // custom route) get honest bubble copy instead of the generic 401 line.
   // Pass rawCombined so bwrap/userns in "; stderr: …" survives stripErrorNoise.
-  const deckish = resolveErrorDeckCode(code, `${rawCombined}\n${rest}\n${cleaned}`, opts);
   if (isAuthDeckCode(deckish) || deckish === "PERMISSION_DENIED" || deckish === "MCP_AUTH_FAILED" || deckish === "OAUTH_EXPIRED" || deckish === "WORKSPACE_UNTRUSTED" || deckish === "PROJECT_MISSING" || deckish === "SANDBOX_BLOCKED" || deckish === "QUOTA_EXCEEDED" || deckish === "RATE_LIMITED" || deckish === "MODEL_NOT_ALLOWED") {
     return errorCopyFromDeck(deckish, locale);
   }
@@ -447,7 +449,7 @@ export function presentErrorBanner(
   const classified = resolveErrorDeckCode(null, cleaned, opts);
   if (classified !== "GENERIC") {
     const deck = buildErrorDeck(classified, locale);
-    if (isAuthDeckCode(classified)) {
+    if (isAuthDeckCode(classified) || classified === "REQUEST_DECLINED") {
       return bannerFromDeck(deck, classified, null);
     }
     const short =

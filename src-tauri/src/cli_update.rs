@@ -1,19 +1,11 @@
 //! CLI update check via `grok update --check --json`.
 //!
-//! ## Install choice
-//! When a resolved binary exists, install runs `grok update` so the CLI keeps
-//! its channel (stable/alpha) and internal installer. If the binary is missing
-//! or `grok update` fails, we fall back to [`crate::cli_install::install_cli_latest`]
-//! (multi-mirror + checksum trust chain + progress events) — safer for first-time
-//! installs and when self-update is broken.
-//!
-//! ## Channels (CLI ≥ 0.2.117)
-//! `grok update --check --json` may report `channel` (`stable` / `alpha`).
-//! Switch with `grok update --alpha` / `--stable`; pin with `--version <V>`.
-//! App never invents channels — unknown/missing values surface as unknown.
+//! The 2.x CLI omits channel from check JSON. Use its local version banner.
+//! Plain updates preserve the current channel. The App's legacy installer
+//! is a fallback only for a missing binary or a known legacy installation.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +25,8 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 pub enum CliReleaseChannel {
     Stable,
     Alpha,
+    Unified,
+    LegacyStable,
     /// Missing, empty, or unrecognized — UI shows unknown; no switch flag.
     Unknown,
 }
@@ -42,22 +36,15 @@ impl CliReleaseChannel {
         match self {
             Self::Stable => "stable",
             Self::Alpha => "alpha",
+            Self::Unified => "unified",
+            Self::LegacyStable => "legacy-stable",
             Self::Unknown => "unknown",
-        }
-    }
-
-    /// CLI flag for channel switch (`--stable` / `--alpha`), if any.
-    pub fn switch_flag(self) -> Option<&'static str> {
-        match self {
-            Self::Stable => Some("--stable"),
-            Self::Alpha => Some("--alpha"),
-            Self::Unknown => None,
         }
     }
 }
 
-/// Parse a channel string from CLI JSON or user input.
-/// Only `stable` / `alpha` (case-insensitive) are recognized — never invent.
+/// Parse check JSON and explicit switch targets. Legacy stable is an explicit
+/// downgrade, distinct from selecting stable on a 1.x installation.
 pub fn parse_cli_channel(raw: Option<&str>) -> CliReleaseChannel {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return CliReleaseChannel::Unknown;
@@ -65,6 +52,8 @@ pub fn parse_cli_channel(raw: Option<&str>) -> CliReleaseChannel {
     match s.to_ascii_lowercase().as_str() {
         "stable" => CliReleaseChannel::Stable,
         "alpha" => CliReleaseChannel::Alpha,
+        "unified" => CliReleaseChannel::Unified,
+        "legacy-stable" => CliReleaseChannel::LegacyStable,
         _ => CliReleaseChannel::Unknown,
     }
 }
@@ -96,7 +85,7 @@ pub fn app_version_below_cli_upgrade_floor(app_version: &str) -> bool {
 /// Options for `grok update` install / channel switch / version pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliUpdateInstallOpts {
-    /// Switch release channel (`stable` / `alpha`). Mutually exclusive with pin.
+    /// Switch release channel. Mutually exclusive with pin.
     pub channel: Option<String>,
     /// Install a specific version (`--version`). Mutually exclusive with channel.
     pub version: Option<String>,
@@ -152,11 +141,13 @@ pub fn build_update_args(opts: &CliUpdateInstallOpts) -> Result<Vec<String>, Str
     let mut args: Vec<String> = vec!["update".into()];
 
     if let Some(ch) = channel_raw {
-        let parsed = parse_cli_channel(Some(ch));
-        let flag = parsed.switch_flag().ok_or_else(|| {
-            format!("unknown CLI channel `{ch}` — only stable and alpha are supported")
-        })?;
-        args.push(flag.into());
+        match parse_cli_channel(Some(ch)) {
+            CliReleaseChannel::Stable => args.push("--stable".into()),
+            CliReleaseChannel::Alpha => args.push("--alpha".into()),
+            CliReleaseChannel::Unified => args.extend(["--channel".into(), "unified".into()]),
+            CliReleaseChannel::LegacyStable => args.push("--legacy-stable".into()),
+            CliReleaseChannel::Unknown => return Err(format!("unknown CLI channel `{ch}`")),
+        }
     } else if let Some(ver) = version_raw {
         if !is_valid_cli_version_pin(ver) {
             return Err(format!("invalid CLI version pin: {ver}"));
@@ -179,7 +170,7 @@ pub struct CliUpdateCheck {
     pub current_version: String,
     pub latest_version: String,
     pub update_available: bool,
-    /// Raw channel from CLI JSON when present (`stable` / `alpha`); never invented.
+    /// Channel from CLI JSON or the installed unified CLI banner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,7 +241,13 @@ fn parse_update_check_value(v: &Value) -> Result<CliUpdateCheck, String> {
     // failure payloads omit latestVersion while still reporting currentVersion.
     let current = string_field(
         v,
-        &["currentVersion", "current_version", "current", "version"],
+        &[
+            "currentVersion",
+            "current_version",
+            "current",
+            "installedVersion",
+            "version",
+        ],
     );
     let latest = string_field(v, &["latestVersion", "latest_version", "latest"]);
 
@@ -371,46 +368,90 @@ fn normalize_ver(s: &str) -> String {
     s.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliGeneration {
+    Legacy,
+    Unified,
+    Unknown,
+}
+
+fn cli_generation(banner: &str) -> CliGeneration {
+    if banner
+        .split_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("[unified]"))
+    {
+        return CliGeneration::Unified;
+    }
+    // "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]" contains
+    // two semvers. Only the first describes the active CLI.
+    let token = cli_probe::extract_version_token(banner);
+    match token.as_deref().and_then(|v| v.split('.').next()) {
+        Some("0" | "1") => CliGeneration::Legacy,
+        Some("2") => CliGeneration::Unified,
+        _ => CliGeneration::Unknown,
+    }
+}
+
+fn merge_cli_banner(dto: &mut CliUpdateCheck, banner: Option<&str>) {
+    let current = banner.unwrap_or(&dto.current_version);
+    if cli_generation(current) == CliGeneration::Unified {
+        dto.channel = Some("unified".into());
+    }
+    if let Some(version) = banner.and_then(cli_probe::extract_version_token) {
+        dto.current_version = version;
+    }
+}
+
+fn allow_legacy_installer(found: bool, banner: Option<&str>, opts: &CliUpdateInstallOpts) -> bool {
+    opts.channel.is_none()
+        && opts.version.is_none()
+        && (!found || banner.map(cli_generation) == Some(CliGeneration::Legacy))
+}
+
+fn verify_switch(channel: Option<&str>, banner: Option<&str>) -> Result<(), String> {
+    let expected = match parse_cli_channel(channel) {
+        CliReleaseChannel::Unified => CliGeneration::Unified,
+        CliReleaseChannel::LegacyStable => CliGeneration::Legacy,
+        _ => return Ok(()),
+    };
+    if banner.map(cli_generation) == Some(expected) {
+        return Ok(());
+    }
+    Err(format!(
+        "Could not verify CLI channel {} after update (grok --version: {})",
+        parse_cli_channel(channel).as_str(),
+        banner.unwrap_or("unknown")
+    ))
+}
+
+async fn probe_for_update(
+    manual_path: Option<String>,
+) -> Result<cli_probe::CliProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || cli_probe::probe_cli(manual_path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Resolve CLI binary and run `update --check --json`.
-pub fn check_cli_update(manual_path: Option<&str>) -> Result<CliUpdateCheck, String> {
-    let probe = cli_probe::probe_cli(manual_path);
+pub async fn check_cli_update(manual_path: Option<String>) -> Result<CliUpdateCheck, String> {
+    let probe = probe_for_update(manual_path).await?;
     let path = probe.path.filter(|_| probe.found).ok_or_else(|| {
         "Grok Build CLI not found — install or set the path under Runtime".to_string()
     })?;
-
     let output = run_cli_with_timeout(
         Path::new(&path),
         &["update", "--check", "--json"],
         CHECK_TIMEOUT,
-    )?;
+    )
+    .await?;
     let mut dto = parse_update_check_json(&output)?;
     dto.cli_path = Some(path);
-    // Prefer probe version when JSON omits a usable current version.
-    if dto.current_version.is_empty() {
-        if let Some(v) = probe.version {
-            dto.current_version = strip_grok_prefix(&v);
-        }
-    }
+    merge_cli_banner(&mut dto, probe.version.as_deref());
     Ok(dto)
 }
 
-fn strip_grok_prefix(v: &str) -> String {
-    let t = v.trim();
-    // e.g. "grok 0.2.111" / "Grok Build 0.2.111"
-    let lower = t.to_ascii_lowercase();
-    for prefix in ["grok build ", "grok "] {
-        if lower.starts_with(prefix) {
-            return t[prefix.len()..].trim().to_string();
-        }
-    }
-    t.to_string()
-}
-
-/// Install / switch CLI: prefer `grok update` (with optional channel/version),
-/// else App install trust-chain for plain latest only.
-///
-/// Channel switch and version pin never fall back to the App trust-chain
-/// (which always pulls stable latest). Soft-fail with Err instead.
+/// Install or switch via the CLI. Explicit channel changes and pins never
+/// fall back to the legacy installer.
 ///
 /// When the running App is behind (absolute floor and/or newer App on GitHub),
 /// refuse unless `acknowledge_app_behind` (#1009). Network failure on the App
@@ -439,71 +480,39 @@ pub async fn install_cli_update(
         }
     }
 
-    let settings = crate::store::load_settings();
-    let manual = settings.manual_cli_path.clone();
-    let probe = cli_probe::probe_cli(manual.as_deref());
-
+    let manual = crate::store::load_settings().manual_cli_path;
     let args = build_update_args(&opts)?;
-    let specialized = opts.channel.is_some() || opts.version.is_some();
+    let probe = probe_for_update(manual.clone()).await?;
+    let fallback = allow_legacy_installer(probe.found, probe.version.as_deref(), &opts);
     let args_label = args.join(" ");
 
-    if probe.found {
-        if let Some(path) = probe.path.clone() {
-            info!("cli_update_install: running `{path} {args_label}`");
-            let args_owned = args.clone();
-            match tauri::async_runtime::spawn_blocking({
-                let path = path.clone();
-                move || {
-                    let arg_refs: Vec<&str> = args_owned.iter().map(|s| s.as_str()).collect();
-                    run_cli_with_timeout(Path::new(&path), &arg_refs, UPDATE_TIMEOUT)
-                }
-            })
-            .await
-            {
-                Ok(Ok(stdout)) => {
-                    // Re-probe after update.
-                    let after = cli_probe::probe_cli(manual.as_deref());
-                    let version = after
-                        .version
-                        .map(|v| strip_grok_prefix(&v))
-                        .or_else(|| extract_version_hint(&stdout));
-                    let message = if let Some(ch) = opts.channel.as_deref() {
-                        format!("Switched CLI channel via `grok update --{ch}`")
-                    } else if let Some(ver) = opts.version.as_deref() {
-                        format!("Installed CLI {ver} via `grok update --version`")
-                    } else {
-                        "Updated via `grok update`".into()
-                    };
-                    return Ok(CliInstallResult {
-                        ok: true,
-                        path: after.path.or(Some(path)),
-                        version,
-                        mirror_used: Some("grok-update".into()),
-                        message,
-                        sha256: None,
-                        checksum_verified: None,
-                    });
-                }
-                Ok(Err(e)) => {
-                    if specialized {
-                        // Soft-fail: do not pull stable latest when user asked for channel/version.
-                        return Err(format!("grok {args_label} failed: {e}"));
-                    }
-                    warn!(
-                        "cli_update_install: grok update failed ({e}); falling back to install_cli_latest"
-                    );
-                }
-                Err(e) => {
-                    if specialized {
-                        return Err(format!("grok {args_label} join error: {e}"));
-                    }
-                    warn!(
-                        "cli_update_install: join error ({e}); falling back to install_cli_latest"
-                    );
-                }
+    if let Some(path) = probe.path.filter(|_| probe.found) {
+        info!("cli_update_install: running `{path} {args_label}`");
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_cli_with_timeout(Path::new(&path), &arg_refs, UPDATE_TIMEOUT).await {
+            Ok(stdout) => {
+                crate::models_catalog::invalidate_unified();
+                let after = probe_for_update(manual).await?;
+                verify_switch(opts.channel.as_deref(), after.version.as_deref())?;
+                let version = after
+                    .version
+                    .as_deref()
+                    .and_then(cli_probe::extract_version_token)
+                    .or_else(|| extract_version_hint(&stdout));
+                return Ok(CliInstallResult {
+                    ok: true,
+                    path: after.path.or(Some(path)),
+                    version,
+                    mirror_used: Some("grok-update".into()),
+                    message: format!("Updated via `grok {args_label}`"),
+                    sha256: None,
+                    checksum_verified: None,
+                });
             }
+            Err(e) if !fallback => return Err(format!("grok {args_label} failed: {e}")),
+            Err(e) => warn!("cli_update_install: legacy update failed ({e}), using installer"),
         }
-    } else if specialized {
+    } else if !fallback {
         return Err("Grok Build CLI not found — install or set the path under Runtime".into());
     }
 
@@ -536,54 +545,43 @@ fn extract_version_hint(stdout: &str) -> Option<String> {
     None
 }
 
-fn run_cli_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let bin = bin.to_path_buf();
-    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let args_label = args_owned.join(" ");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.args(&args_owned);
-        // PATH + HOME (Windows GUI often lacks $HOME; CLI hub / update cache needs it).
-        process_util::apply_cli_env_std(&mut cmd);
-        // `grok update` downloads over the network — honor the proxy (NEW-02).
-        crate::proxy::apply_to_std_command(&mut cmd);
-        let result = cmd.output();
-        let _ = tx.send(result);
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            if !output.status.success() {
-                let err = stderr.trim();
-                let out = stdout.trim();
-                // Some failures still emit JSON on stdout (e.g. network error payload).
-                if out.starts_with('{') {
-                    return Ok(stdout);
-                }
-                let msg = if !err.is_empty() {
-                    err.chars().take(400).collect()
-                } else if !out.is_empty() {
-                    out.chars().take(400).collect()
-                } else {
-                    format!("grok {args_label} exited with {}", output.status)
-                };
-                return Err(msg);
-            }
-            if stdout.trim().is_empty() && !stderr.trim().is_empty() {
-                // Rare: JSON on stderr
-                return Ok(stderr);
-            }
-            Ok(stdout)
+async fn run_cli_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let args_label = args.join(" ");
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    process_util::apply_cli_env_tokio(&mut cmd);
+    crate::proxy::apply_to_tokio_command(&mut cmd);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| format!("grok {args_label} timed out after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("failed to run grok {args_label}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        // A failed check can still include a structured diagnostics payload.
+        // A failed install must never be reported as successful.
+        if args.contains(&"--check") && stdout.trim().starts_with('{') {
+            return Ok(stdout);
         }
-        Ok(Err(e)) => Err(format!("failed to run grok {args_label}: {e}")),
-        Err(_) => Err(format!(
-            "grok {args_label} timed out after {}s",
-            timeout.as_secs()
-        )),
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(if msg.is_empty() {
+            format!("grok {args_label} exited with {}", output.status)
+        } else {
+            msg.chars().take(400).collect()
+        });
     }
+    if stdout.trim().is_empty() && !stderr.trim().is_empty() {
+        return Ok(stderr.into_owned());
+    }
+    Ok(stdout)
 }
 
 #[cfg(test)]
@@ -862,5 +860,78 @@ mod tests {
         assert!(err.starts_with(APP_BEHIND_ERROR_PREFIX));
         assert!(err.contains("0.2.19"));
         assert!(err.contains("0.2.30"));
+    }
+
+    const UNIFIED_BANNER: &str = "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]";
+
+    #[test]
+    fn unified_check_with_no_channel_uses_local_banner() {
+        let raw = r#"{"currentVersion":"2.0.25","installedVersion":"2.0.25","latestVersion":"2.0.25","updateAvailable":false}"#;
+        let mut dto = parse_update_check_json(raw).unwrap();
+        merge_cli_banner(&mut dto, Some(UNIFIED_BANNER));
+        assert_eq!(dto.channel.as_deref(), Some("unified"));
+        assert_eq!(dto.current_version, "2.0.25");
+        assert_eq!(cli_generation("grok v2.0.3"), CliGeneration::Unified);
+        assert_eq!(
+            cli_generation("grok 1.0.0 [unified]"),
+            CliGeneration::Unified
+        );
+        assert_eq!(
+            cli_generation("grok 1.0.0 (public 2.0.1)"),
+            CliGeneration::Legacy
+        );
+        assert_eq!(cli_generation("unrecognized"), CliGeneration::Unknown);
+        let mut old = parse_update_check_json(r#"{"current":"1.0.0","latest":"2.0.25"}"#).unwrap();
+        merge_cli_banner(&mut old, None);
+        assert_eq!(old.channel, None);
+    }
+
+    #[test]
+    fn switch_uses_correct_flags_and_verifies_new_binary() {
+        for (channel, args, expected, wrong) in [
+            (
+                "unified",
+                vec!["update", "--channel", "unified"],
+                UNIFIED_BANNER,
+                "grok 1.0.116",
+            ),
+            (
+                "legacy-stable",
+                vec!["update", "--legacy-stable"],
+                "grok 1.0.116",
+                UNIFIED_BANNER,
+            ),
+        ] {
+            let opts = CliUpdateInstallOpts {
+                channel: Some(channel.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(build_update_args(&opts).unwrap(), args);
+            assert!(verify_switch(Some(channel), Some(expected)).is_ok());
+            assert!(verify_switch(Some(channel), Some(wrong)).is_err());
+            assert!(verify_switch(Some(channel), None).is_err());
+            assert!(!allow_legacy_installer(true, Some(wrong), &opts));
+            assert!(!allow_legacy_installer(false, None, &opts));
+        }
+    }
+
+    #[test]
+    fn failed_update_never_downgrades_a_modern_or_unrecognized_binary() {
+        let opts = CliUpdateInstallOpts::default();
+        for banner in [
+            Some(UNIFIED_BANNER),
+            Some("grok 2.0.2"),
+            Some("grok future"),
+            None,
+        ] {
+            assert!(!allow_legacy_installer(true, banner, &opts));
+        }
+        assert!(allow_legacy_installer(true, Some("grok 1.0.100"), &opts));
+        assert!(allow_legacy_installer(false, None, &opts));
+        let pin = CliUpdateInstallOpts {
+            version: Some("1.0.100".into()),
+            ..opts
+        };
+        assert!(!allow_legacy_installer(true, Some("grok 1.0.100"), &pin));
     }
 }

@@ -2024,15 +2024,15 @@ pub fn provider_base_url_full_path_for_id(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Extra system-prompt rules configured on the active custom channel.
+/// Extra system-prompt rules configured on this session’s custom channel.
 ///
 /// Relays vary in what they need spelled out (tool syntax, language, refusal
 /// style), so this rides `--rules` — appended to the agent's prompt rather than
 /// replacing it. `None` on the official route or when the channel sets nothing.
-pub fn active_provider_append_prompt() -> Option<String> {
-    let ActiveRoute::Custom { id } = active_route() else {
+pub fn provider_append_prompt(id: &str) -> Option<String> {
+    if is_session_provider_official(id) {
         return None;
-    };
+    }
     list_custom_providers()
         .ok()?
         .providers

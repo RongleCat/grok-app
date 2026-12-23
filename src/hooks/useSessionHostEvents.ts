@@ -29,6 +29,7 @@ import * as api from "@/lib/api";
 import { registerGateAndMetaSubscriptions } from "./sessionHostGateSubscriptions";
 import { isMirrorClient } from "@/lib/mirrorTransport";
 import { planForkTrimmedFollowUp } from "@/lib/sessionFork";
+import { createSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { projectTrimmedJournalToChat } from "@/lib/sessionJournalHydrate";
 import { pushFleetEvent } from "@/lib/backgroundTasksStore";
 import {
@@ -121,8 +122,6 @@ import {
   toolEventNeedsImmediateFlush,
 } from "@/lib/streamCoalesce";
 import {
-  JOURNAL_REHYDRATE_RECONCILE,
-  JOURNAL_REHYDRATE_RETRY_GAPS_MS,
   shouldApplyLateStreamText,
   shouldHealJournalOnStreamDone,
   shouldIgnorePrematureStreamDone,
@@ -439,25 +438,12 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             });
         };
 
-        /**
-         * Heal missed stream tail from Host journal after early ready.
-         * Upgrade is pure against the session cache; React state is set from
-         * the same result.
-         *
-         * Always one delayed retry: Host may still be force-flushing the final
-         * assistant row when the first ready event lands (partial body already
-         * painted). Empty-body-only retry left mid-status text stuck until the
-         * user switched sessions and remounted from disk.
-         */
-        const scheduleJournalRehydrate = (
-          sid: string,
-          attempt: number,
-          opts?: { clearStreaming?: boolean },
-        ) => {
-          void api
-            .sessionMessages(sid, { reconcile: JOURNAL_REHYDRATE_RECONCILE })
-            .then((stored) => {
-              if (cancelled || c.viewingSessionIdRef.current !== sid) return;
+        const { schedule: scheduleJournalRehydrate, dispose: disposeJournalPoll } =
+          createSessionJournalPoll({
+            isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid,
+            projection: (sid) => c.messagesBySessionRef.current.get(sid),
+            read: api.pollSessionJournal,
+            apply: (sid, stored, clearStreaming) => {
               const hostState =
                 c.liveMapRef.current[sid]?.state ??
                 (c.liveHostRef.current?.sessionId === sid
@@ -468,7 +454,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 hostState === "awaiting_permission";
               // Never freeze a turn Host still marks live (switch-back
               // journal heal used to clear streaming and stop the timer).
-              const shouldClear = !!opts?.clearStreaming && !stillBusy;
+              const shouldClear = clearStreaming && !stillBusy;
               const woven = weaveToolsIntoAssistantSegments(
                 mapStoredMessagesToChat(stored),
               );
@@ -502,19 +488,10 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // *viewed* session too (stream `done` alone is not enough).
               void c.tryApplyAutomationFromSession(sid);
               applyResolvedRelativeMedia(sid, next);
-              const gap = JOURNAL_REHYDRATE_RETRY_GAPS_MS[attempt];
-              if (gap != null) {
-                window.setTimeout(() => {
-                  if (!cancelled) {
-                    scheduleJournalRehydrate(sid, attempt + 1, opts);
-                  }
-                }, gap);
-              }
-            })
-            .catch(() => {
-              /* journal rehydrate is best-effort */
-            });
-        };
+              return !stillBusy;
+            },
+          });
+        cleanups.push(disposeJournalPoll);
 
         // Populated before stream/tool listeners; flushed on turn end for honesty.
         let streamCoalescer: StreamCoalescer | null = null;
@@ -598,7 +575,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 void hydrateInitialSnapshot({ adoptHostFocus: false })
                   .then(() => {
                     const sid = c.viewingSessionIdRef.current;
-                    if (sid) scheduleJournalRehydrate(sid, 0);
+                    if (sid) scheduleJournalRehydrate(sid);
                   })
                   .catch((e) => {
                     if (!cancelled) {
@@ -624,7 +601,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 const stillBusy =
                   liveState === "streaming" ||
                   liveState === "awaiting_permission";
-                scheduleJournalRehydrate(sid, 0, {
+                scheduleJournalRehydrate(sid, {
                   clearStreaming: !stillBusy,
                 });
               }
@@ -635,6 +612,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
        track(
           listenWithRetry<SessionSnapshot>("session://state", (s) => {
             if (cancelled) return;
+            if (s.sessionId && s.state === "disconnected") subagentStore.settle(s.sessionId);
             // Host focus slot (the process under the live cursor). Multi-session
             // busy demotions also emit session://runtime so liveMap stays honest.
             const prevLiveState = s.sessionId
@@ -777,7 +755,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                   isTurnDoneReadyTransition(prevLiveState, s.state) &&
                   sid
                 ) {
-                  scheduleJournalRehydrate(sid, 0);
+                  scheduleJournalRehydrate(sid);
                 }
                 applyResolvedRelativeMedia(
                   sid,
@@ -799,6 +777,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
        track(
           listenWithRetry<SessionSnapshot>("session://runtime", (s) => {
             if (cancelled || !s.sessionId) return;
+            if (s.state === "disconnected") subagentStore.settle(s.sessionId);
             const prevLiveState = c.liveMapRef.current[s.sessionId]?.state;
             let background = false;
             if (
@@ -874,7 +853,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 s.state === "ready" &&
                 isTurnDoneReadyTransition(prevLiveState, s.state)
               ) {
-                scheduleJournalRehydrate(s.sessionId, 0, {
+                scheduleJournalRehydrate(s.sessionId, {
                   clearStreaming: true,
                 });
               }
@@ -1086,7 +1065,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 streamDone: true,
               })
             ) {
-              scheduleJournalRehydrate(chunk.sessionId, 0);
+              scheduleJournalRehydrate(chunk.sessionId);
             }
           }
           c.patchSessionMessages(chunk.sessionId, (prev) => {
@@ -1478,6 +1457,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             if (cancelled || !p) return;
             const sid = p.sessionId;
             if (!sid) return;
+            if (p.marker === "turn_cancelled") subagentStore.settle(sid, p.reason === "user_stop");
             // Drain coalesced tool/stream so marker sees final rows.
             flushHostCoalescers();
             c.patchSessionMessages(sid, (prev) => applyTurnMarker(prev, p));
@@ -1527,6 +1507,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               if (cancelled || !p) return;
               // Process gone — never leave sidebar spinner on a recycled chat.
               if (p.sessionId) {
+                subagentStore.settle(p.sessionId);
                 c.setLiveMap((prev) =>
                   settleStoppedSessionInLiveMap(prev, p.sessionId!),
                 );
@@ -1556,6 +1537,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             "session://agents_recycled",
             (p) => {
               if (cancelled || !p) return;
+              subagentStore.settleAll();
               // session_data_mode flip, custom provider route apply (#376), CLI upgrade, etc.
               // Mid-turn hard ends also journal turn_cancelled|<reason> chips; toast is a
               // short global hint (transcript chip is the durable source of truth).
@@ -1920,7 +1902,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           }
         });
         const initialSid = c.viewingSessionIdRef.current;
-        if (initialSid) scheduleJournalRehydrate(initialSid, 0);
+        if (initialSid) scheduleJournalRehydrate(initialSid);
       } catch (e) {
         if (!cancelled) c.setLocalError(String(e));
       }

@@ -39,6 +39,7 @@ import { detectAppPlatform } from "@/lib/appPlatform";
 import { resolveLocale, type MessageKey } from "@/i18n";
 import {
   classifyCliVersionStatus,
+  extractSemverCore,
   cliVersionStatusHintClass,
   cliVersionStatusMessageKey,
   cliVersionStatusMessageParams,
@@ -137,11 +138,10 @@ export function RuntimeSection() {
                   />
                   {cliInfo.version && (
                     <div className="settings-row__hint">
-                      {cliInfo.version}
-                      {cliInfo.path ? ` · ${cliInfo.path}` : ""}
-                      {cliInfo.cliAuthPresent
-                        ? ` · ${t("account.cliAuthOk")}`
-                        : ` · ${t("account.cliAuthMissing")}`}
+                      {cliInfo.path ? `${cliInfo.path} · ` : ""}
+                      {extractSemverCore(cliInfo.version)?.startsWith("2.")
+                        ? t(cliInfo.cliAuthPresent ? "account.signedIn" : "account.signedOut")
+                        : t(cliInfo.cliAuthPresent ? "account.cliAuthOk" : "account.cliAuthMissing")}
                       {lastCliChecksumVerified === true
                         ? ` · ${t("settings.cliChecksumVerified")}`
                         : lastCliChecksumVerified === false
@@ -301,6 +301,7 @@ export function RuntimeSection() {
                   id="settings-anchor-cliUpdate"
                 >
                   <CliUpdateRow
+                    searchHit={!!rowHighlight("settings-anchor-cliUpdate")}
                     t={t}
                     cliFound={cliInfo.found}
                     autoCheck

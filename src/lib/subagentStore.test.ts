@@ -112,3 +112,42 @@ describe("subagentStore", () => {
     );
   });
 });
+
+describe("parent and child lifetime", () => {
+  beforeEach(() => subagentStore.resetForTests());
+
+  it("settles only interrupted children of that parent, preserving completed rows", () => {
+    subagentStore.apply(spawned("a", "open"));
+    subagentStore.apply({ sessionId: "a", subagentId: "done", phase: "finished", status: "completed" });
+    subagentStore.apply(spawned("b", "open"));
+    const peer = subagentStore.list("b");
+    subagentStore.settle("a", true);
+    expect(subagentStore.list("a").map((run) => run.status)).toEqual(["cancelled", "completed"]);
+    expect(subagentStore.list("b")).toBe(peer);
+    subagentStore.apply({ sessionId: "b", phase: "parent_closed" });
+    expect(subagentStore.list("b")[0]).toMatchObject({ finished: true, status: null });
+    subagentStore.apply({ sessionId: "b", subagentId: "open", phase: "finished", status: "failed" });
+    expect(subagentStore.list("b")[0]?.status).toBe("failed");
+  });
+
+  it("ignores stale progress and duplicate notifications after terminal usage", () => {
+    const done = { sessionId: "a", subagentId: "one", phase: "finished", status: "completed", tokensUsed: 700 };
+    subagentStore.apply(done);
+    const runs = subagentStore.list("a");
+    subagentStore.apply(done);
+    subagentStore.apply({ ...done, phase: "progress", status: "running", tokensUsed: 3 });
+    subagentStore.settleAll();
+    expect(subagentStore.list("a")).toBe(runs);
+  });
+
+  it("evicts completed chats ahead of a quiet running child", () => {
+    subagentStore.apply(spawned("first", "live"));
+    for (let i = 0; i < SUBAGENT_STORE_MAX_SESSIONS; i += 1) {
+      subagentStore.apply({ sessionId: String(i), subagentId: "done", phase: "finished" });
+    }
+    expect(subagentStore.list("first")[0]?.subagentId).toBe("live");
+    expect(subagentStore.list("0")).toHaveLength(0);
+    subagentStore.settleAll();
+    expect(subagentStore.list("first")[0]?.finished).toBe(true);
+  });
+});

@@ -16,6 +16,8 @@
 //! Never writes official `auth.json` into the main agent-home while a custom
 //! relay is active (OIDC pollution).
 
+mod native_media_hook;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1230,14 +1232,12 @@ pub fn main_route_is_custom() -> bool {
 /// - official credentials available (for the side-channel home)
 /// - **custom main route** (never inject on official subscription)
 pub fn should_inject_mcp_for_main() -> bool {
-    let settings = store::load_settings();
-    if !settings.official_aux_inject {
-        return false;
-    }
-    if !main_route_is_custom() {
-        return false;
-    }
-    official_aux_available()
+    should_inject_mcp_for_route(main_route_is_custom())
+}
+
+/// Session picks override the global default, including on cold reconnect.
+pub fn should_inject_mcp_for_route(custom_route: bool) -> bool {
+    custom_route && store::load_settings().official_aux_inject && official_aux_available()
 }
 
 /// When inject is on: only load `official-aux` (default), unless user opts into
@@ -1264,10 +1264,10 @@ pub fn native_media_tools_to_disallow_on_custom_main() -> &'static [&'static str
 ///
 /// Note: CLI `--disallowed-tools` is **headless-only** (`grok -p`). ACP
 /// `agent stdio` often ignores it, so custom main also installs a PreToolUse
-/// hook via [`sync_native_media_block_hook`].
-pub fn merge_disallowed_tools_for_main(settings_tools: &[String]) -> Vec<String> {
+/// hook in its private process home.
+pub fn merge_disallowed_tools_for_main(settings_tools: &[String], inject: bool) -> Vec<String> {
     let mut out: Vec<String> = settings_tools.to_vec();
-    if should_inject_mcp_for_main() {
+    if inject {
         for t in native_media_tools_to_disallow_on_custom_main() {
             out.push((*t).to_string());
         }
@@ -1275,209 +1275,18 @@ pub fn merge_disallowed_tools_for_main(settings_tools: &[String]) -> Vec<String>
     out
 }
 
-/// Stable hook filenames under `{GROK_HOME}/hooks/` (agent-home when independent).
-pub const NATIVE_MEDIA_BLOCK_HOOK_FILE: &str = "grok-app-block-native-imagine.json";
-pub const NATIVE_MEDIA_BLOCK_HOOK_SCRIPT: &str = "grok-app-block-native-imagine.sh";
-
-/// Deny reason when native Imagine tools fire on custom main.
-pub fn native_media_block_hook_reason() -> &'static str {
-    "Native Imagine tools (image_gen/image_edit/image_to_video/reference_to_video) are blocked on custom main — agent-home has no official xAI auth. Immediately call use_tool with tool_name official-aux__image_gen (or official-aux__image_edit / official-aux__image_to_video / official-aux__reference_to_video). Do NOT search_tool or use ChatCut. Do NOT fall back to PIL/code art. After a successful official-aux media tool, report the absolute path as plain text — do NOT read_file the image (text-only main models crash on image_url)."
-}
-
-/// Deny reason when read_file targets an image (would inject image_url into DeepSeek etc.).
-pub fn native_media_block_read_image_reason() -> &'static str {
-    "read_file on image files is blocked on custom text-only main: tool results embed image_url and the relay API returns 400 (unknown variant image_url). Report the absolute path as plain text for the user/UI. Vision is already provided via Host vision or official-aux__vision_describe — do not re-open generated PNG/JPG/WebP."
-}
-
-/// Shell script body: inspect PreToolUse stdin; deny native Imagine + image read_file.
-#[allow(dead_code)]
-pub fn native_media_block_hook_script_body() -> String {
-    native_media_block_hook_script_body_with(true)
-}
-
-/// Same hook; when `block_image_read` is false, vision-capable custom mains
-/// may `read_file` PNG/JPG (pixels already go out as `image_url`).
-pub fn native_media_block_hook_script_body_with(block_image_read: bool) -> String {
-    // Reasons embedded as Python triple-quoted constants (no shell env expansion).
-    let reason_imagine = native_media_block_hook_reason().replace('\\', "\\\\");
-    let reason_read = native_media_block_read_image_reason().replace('\\', "\\\\");
-    let block_flag = if block_image_read { "True" } else { "False" };
-    // Grok pipes PreToolUse event JSON on the hook process stdin.
-    // IMPORTANT: do not use `python3 <<'PY'` alone — that steals stdin for the
-    // script body and the event is lost. Save stdin to a temp file first.
-    // Fail-open (exit 0, empty) if python missing or parse fails.
-    format!(
-        r#"#!/bin/sh
-# Managed by Grok App — do not edit; recreated on spawn when inject is on.
-# Denies: bare image_gen/image_edit/video tools; read_file of image extensions.
-f=$(mktemp 2>/dev/null) || exit 0
-cat >"$f" 2>/dev/null || {{ rm -f "$f"; exit 0; }}
-python3 - "$f" <<'PY'
-import json, os, sys
-
-REASON_IMAGINE = r"""{reason_imagine}"""
-REASON_READ_IMAGE = r"""{reason_read}"""
-BLOCK_IMAGE_READ = {block_flag}
-
-def deny(reason: str) -> None:
-    print(json.dumps({{"decision": "deny", "reason": reason}}, ensure_ascii=False))
-    sys.exit(0)
-
-def allow() -> None:
-    sys.exit(0)
-
-path = sys.argv[1] if len(sys.argv) > 1 else ""
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        raw = fh.read()
-finally:
-    try:
-        os.remove(path)
-    except Exception:
-        pass
-
-if not raw.strip():
-    allow()
-try:
-    ev = json.loads(raw)
-except Exception:
-    allow()
-
-name = (ev.get("toolName") or ev.get("tool_name") or "").strip()
-name_l = name.lower()
-inp = ev.get("toolInput") or ev.get("tool_input") or {{}}
-if not isinstance(inp, dict):
-    inp = {{}}
-
-native = {{"image_gen", "image_edit", "image_to_video", "reference_to_video"}}
-if name_l in native or name in native:
-    deny(REASON_IMAGINE)
-
-# read_file / Read — block image paths so image_url never hits text-only relays
-if BLOCK_IMAGE_READ and (
-    name_l in {{"read_file", "read", "notebookread"}} or name in {{"Read", "NotebookRead"}}
-):
-    p = (
-        inp.get("target_file")
-        or inp.get("path")
-        or inp.get("file_path")
-        or inp.get("filePath")
-        or ""
-    )
-    if isinstance(p, list) and p:
-        p = p[0]
-    p = str(p).strip()
-    lower = p.lower()
-    if any(lower.endswith(ext) for ext in (
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".avif", ".svg"
-    )):
-        deny(REASON_READ_IMAGE)
-
-allow()
-PY
-"#
-    )
-}
-
-/// JSON body for the managed PreToolUse hook that denies native Imagine tools
-/// and read_file of image files (custom text-only main safety).
-///
-/// `command` is relative to the hook JSON file (Grok resolves relative paths).
-/// Matcher is broad; the script decides allow vs deny from stdin toolName/input.
-pub fn native_media_block_hook_json() -> String {
-    let doc = serde_json::json!({
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": "^(image_gen|image_edit|image_to_video|reference_to_video|read_file|Read|NotebookRead)$",
-                "hooks": [{
-                    "type": "command",
-                    "command": NATIVE_MEDIA_BLOCK_HOOK_SCRIPT,
-                    "timeout": 5
-                }]
-            }]
-        }
-    });
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
-    )
-}
-
-fn current_main_is_text_only() -> bool {
-    let list = match crate::providers::list_custom_providers() {
-        Ok(l) => l,
-        Err(_) => return true,
-    };
-    let text = fs::read_to_string(&list.config_path).unwrap_or_default();
-    crate::models_aux::main_is_text_only(&text, &list)
-}
-
-/// Install or remove the native-Imagine block hook under agent GROK_HOME.
-///
-/// When `enabled` (custom + inject): write `{home}/hooks/grok-app-block-native-imagine.{json,sh}`.
-/// When disabled: remove those managed files only (never touch user hooks).
-pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> Result<(), String> {
-    if session_data_mode == "shared" {
-        // Never rewrite shared ~/.grok hooks for this App-only policy.
-        return Ok(());
+/// Never install the App-only policy in a shared or canonical profile. Retire
+/// the exact legacy files when upgrading an independent profile.
+pub fn retire_legacy_media_hook(home: &Path) {
+    if let Err(error) = native_media_hook::remove_legacy(home) {
+        tracing::warn!(target: "official_aux", %error, "legacy media hook cleanup failed");
     }
-    let home = crate::paths::resolve_agent_grok_home(session_data_mode);
-    let hooks_dir = home.join("hooks");
-    let path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE);
-    let script_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
-    if enabled {
-        fs::create_dir_all(&hooks_dir).map_err(|e| format!("create agent hooks dir: {e}"))?;
-        let body = native_media_block_hook_json();
-        let block_image_read = current_main_is_text_only();
-        let script = native_media_block_hook_script_body_with(block_image_read);
-        let need_json = match fs::read_to_string(&path) {
-            Ok(existing) => existing != body,
-            Err(_) => true,
-        };
-        let need_script = match fs::read_to_string(&script_path) {
-            Ok(existing) => existing != script,
-            Err(_) => true,
-        };
-        if need_json {
-            fs::write(&path, body).map_err(|e| format!("write native media block hook: {e}"))?;
-        }
-        if need_script {
-            fs::write(&script_path, script)
-                .map_err(|e| format!("write native media block script: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
-            }
-        }
-        if need_json || need_script {
-            tracing::info!(
-                target: "official_aux",
-                path = %path.display(),
-                "installed PreToolUse hook to block native Imagine on custom main"
-            );
-        }
-    } else {
-        if path.is_file() {
-            let _ = fs::remove_file(&path);
-        }
-        if script_path.is_file() {
-            let _ = fs::remove_file(&script_path);
-        }
-        if !path.exists() {
-            tracing::info!(
-                target: "official_aux",
-                path = %path.display(),
-                "removed native Imagine block hook (inject off / official route)"
-            );
-        }
-    }
-    Ok(())
 }
 
-/// Sync hook based on current inject gate (spawn / settings path).
-pub fn sync_native_media_block_hook_for_current(session_data_mode: &str) -> Result<(), String> {
-    sync_native_media_block_hook(session_data_mode, should_inject_mcp_for_main())
+pub fn configure_proc_media_hook(home: &Path, inject: bool, route: &str, model: &str) {
+    if let Err(error) = native_media_hook::configure(home, inject, route, model) {
+        tracing::warn!(target: "official_aux", %error, "skipped private media hook");
+    }
 }
 
 /// Session `--rules` body when official-aux inject is on (always available for tests).
@@ -1534,15 +1343,6 @@ Do NOT:
 If official-aux tools are missing from the session, say so — do not substitute ChatCut. Never busy-wait."#
 }
 
-/// Session `--rules` block when official-aux is active (DeepSeek etc. need this).
-/// Official Grok main route must not receive this (native tools already exist).
-pub fn inject_session_rules() -> Option<String> {
-    if !should_inject_mcp_for_main() {
-        return None;
-    }
-    Some(official_aux_session_rules_text().trim().to_string())
-}
-
 /// Narrow path-citation rules for Grok App UI (all routes).
 ///
 /// Soft guidance only — Host still normalizes shell escapes / rejects site-root
@@ -1562,15 +1362,15 @@ pub fn path_citation_session_rules() -> &'static str {
 }
 
 /// Merge user session extra_rules with always-on path rules + official-aux inject.
-pub fn merge_extra_rules(user: Option<&str>) -> Option<String> {
+pub fn merge_extra_rules(user: Option<&str>, provider_id: &str) -> Option<String> {
     let path = path_citation_session_rules().trim();
-    let inject = inject_session_rules();
+    let custom = !crate::providers::is_session_provider_official(provider_id);
     let user = user
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     // Channel-level rules from the active custom provider (Settings → Providers).
-    let channel = crate::providers::active_provider_append_prompt();
+    let channel = crate::providers::provider_append_prompt(provider_id);
     let mut parts: Vec<String> = Vec::with_capacity(4);
     if let Some(u) = user {
         parts.push(u);
@@ -1582,8 +1382,8 @@ pub fn merge_extra_rules(user: Option<&str>) -> Option<String> {
     if !path.is_empty() {
         parts.push(path.to_string());
     }
-    if let Some(i) = inject {
-        parts.push(i);
+    if should_inject_mcp_for_route(custom) {
+        parts.push(official_aux_session_rules_text().trim().to_string());
     }
     if parts.is_empty() {
         None
@@ -2466,11 +2266,11 @@ A UI screenshot.
     #[test]
     fn merge_rules_appends_inject() {
         // Without credentials inject may be None — still ok to call.
-        let m = merge_extra_rules(Some("prefer tests"));
+        let m = merge_extra_rules(Some("prefer tests"), "official");
         assert!(m.as_deref().unwrap_or("").contains("prefer tests"));
         // Path citation rules always merge (display stays short in UI).
         assert!(m.as_deref().unwrap_or("").contains("Path citations"));
-        let only_path = merge_extra_rules(None).expect("path rules alone");
+        let only_path = merge_extra_rules(None, "official").expect("path rules alone");
         assert!(only_path.contains("Path citations"));
         assert!(only_path.contains("project-relative"));
         // Product guidance: inline backticks, not fenced-only handoff.
@@ -2499,7 +2299,10 @@ A UI screenshot.
         // Regression: official subscription must never inject solely because
         // inject toggle + credentials are on. The gate is `main_route_is_custom()`.
         // (Full env-dependent should_inject_mcp_for_main is integration-tested.)
-        let _ = main_route_is_custom();
+        assert!(!should_inject_mcp_for_route(false));
+        assert!(!merge_extra_rules(None, "official")
+            .unwrap()
+            .contains("official-aux__"));
         let _ = should_load_user_mcp_with_official_aux();
         // prepare_x_search is no longer called from Host send path; keep API for MCP.
         assert!(matches!(
@@ -2512,42 +2315,16 @@ A UI screenshot.
     fn merge_disallowed_includes_imagine_tools_when_list_nonempty() {
         // When inject is off, merge still returns settings tools only (no panic).
         let base = vec!["Bash".into()];
-        let merged = merge_disallowed_tools_for_main(&base);
+        let merged = merge_disallowed_tools_for_main(&base, false);
+        assert_eq!(merged, base);
+        let merged = merge_disallowed_tools_for_main(&base, true);
         assert!(merged.iter().any(|t| t == "Bash"));
-        // Imagine denylist entries are only added when should_inject is true
-        // (env-dependent). Always expose the static list for docs/spawn.
+        assert!(merged.iter().any(|t| t == "image_gen"));
         let natives = native_media_tools_to_disallow_on_custom_main();
         assert!(natives.contains(&"image_gen"));
         assert!(natives.contains(&"image_edit"));
         assert!(natives.contains(&"image_to_video"));
         assert!(natives.contains(&"reference_to_video"));
-    }
-
-    #[test]
-    fn native_media_block_hook_json_is_valid_and_targets_imagine_tools() {
-        let raw = native_media_block_hook_json();
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("hook json");
-        let matcher = v["hooks"]["PreToolUse"][0]["matcher"]
-            .as_str()
-            .unwrap_or("");
-        assert!(matcher.contains("image_gen"));
-        assert!(matcher.contains("image_to_video"));
-        assert!(matcher.contains("read_file"));
-        let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap_or("");
-        assert_eq!(cmd, NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
-        let script = native_media_block_hook_script_body();
-        assert!(script.contains("decision"));
-        assert!(script.contains("deny"));
-        assert!(script.contains("official-aux__image_gen"));
-        assert!(script.contains("read_file"));
-        assert!(native_media_block_hook_reason().contains("blocked"));
-        assert!(native_media_block_read_image_reason().contains("image_url"));
-        let vision = native_media_block_hook_script_body_with(false);
-        assert!(vision.contains("BLOCK_IMAGE_READ = False"));
-        let text_only = native_media_block_hook_script_body_with(true);
-        assert!(text_only.contains("BLOCK_IMAGE_READ = True"));
     }
 
     #[test]

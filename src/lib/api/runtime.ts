@@ -1,5 +1,6 @@
 /** API domain: runtime */
 
+import type { CliSwitchableChannel } from "../cliUpdateChannel";
 import {
   invoke,
 } from "./host";
@@ -11,7 +12,7 @@ export type CliUpdateCheck = {
   currentVersion?: string | null;
   latestVersion?: string | null;
   version?: string | null;
-  /** Raw channel from CLI when known (`stable` / `alpha`); omit/null = unknown. */
+  /** Release channel from CLI JSON or the local version banner. */
   channel?: string | null;
   updateAvailable?: boolean;
   message?: string | null;
@@ -31,8 +32,8 @@ export type CliUpdateCheck = {
 };
 
 export type CliUpdateInstallOpts = {
-  /** Switch to `stable` or `alpha` (`grok update --stable|--alpha`). */
-  channel?: string | null;
+  /** Explicit release channel or generation switch. */
+  channel?: CliSwitchableChannel | null;
   /** Pin a specific version (`grok update --version <V>`). */
   version?: string | null;
   /** Pass `--force-reinstall`. */
@@ -47,7 +48,7 @@ export async function cliUpdateCheck() {
 
 /**
  * Install / switch / pin CLI via host `cli_update_install`.
- * Plain call = current-channel update (App trust-chain fallback).
+ * Plain call updates the current channel. Legacy fallback is disabled on 2.x.
  * Channel/version soft-fail without inventing channels.
  * When App is behind (#1009), pass `acknowledgeAppBehind: true` after UI confirm.
  */

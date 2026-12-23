@@ -4,6 +4,8 @@
 //! stay at `commands::foo` for `generate_handler!` and cross-calls keep working
 //! without path churn. Keep this facade thin (gate: ≤800 lines).
 
+pub(crate) mod journal;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};

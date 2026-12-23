@@ -30,6 +30,8 @@ export const deErrors = {
   "error.deck.authCustom.cause": "Die aktive Route ist ein Custom-Relay. Offizielles Browser-Login behebt keinen ungültigen Relay-Schlüssel. Öffne Anbieter, aktualisiere den Schlüssel, wechsle zu Official oder pinge den Kanal.",
   "error.deck.network.problem": "Netzwerk- oder Anbieterfehler",
   "error.deck.network.cause": "DNS/Timeout, Relay-5xx, falsche Basis-URL oder die Modell-ID ist nicht verfügbar. In eingeschränkten Netzwerken einen Proxy unter Einstellungen → Netzwerk konfigurieren.",
+  "error.deck.declined.problem": "Das Modell hat die Anfrage abgelehnt",
+  "error.deck.declined.cause": "Der Chat ist gespeichert. Du kannst eine andere Frage stellen.",
   "error.deck.crash.problem": "Agent-Prozess abgestürzt",
   "error.deck.crash.cause": "Der Agent wurde beendet oder das Protokoll ist gebrochen. Der Chatverlauf bleibt erhalten; verbinde neu, um fortzufahren.",
   "error.deck.quota.problem": "Du hast dein kostenloses Nutzungslimit erreicht.",

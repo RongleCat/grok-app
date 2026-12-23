@@ -3,6 +3,7 @@ import {
   buildUnifiedDiff,
   changeListKey,
   countLineDelta,
+  completedSessionChanges,
   isEditToolKind,
   EMPTY_SESSION_FILE_CHANGES,
   mergeSessionChange,
@@ -124,6 +125,78 @@ describe("EMPTY_SESSION_FILE_CHANGES", () => {
 });
 
 describe("mergeSessionChange", () => {
+  it("keeps proposed text private until the sparse ACP completion tick", () => {
+    const pending = mergeSessionChange([], {
+      toolCallId: "w1", kind: "write", path: "C:\\repo\\test.txt",
+      status: "in_progress", before: "A", after: "B",
+    });
+    expect(completedSessionChanges(pending)).toEqual([]);
+    const done = mergeSessionChange(pending, { toolCallId: "w1", status: "completed" });
+    expect(completedSessionChanges(done)).toMatchObject([
+      { path: "C:/repo/test.txt", before: "A", after: "B", status: "completed" },
+    ]);
+  });
+
+  it("recovers a generic terminal event only for a known write and preserves empty text", () => {
+    const event = {
+      toolCallId: "w1", kind: "tool", path: "test.txt",
+      status: "completed", before: "actual", after: "",
+    };
+    expect(mergeSessionChange([], event)).toEqual([]);
+    const pending = mergeSessionChange([], {
+      toolCallId: "w1", kind: "write", path: "test.txt",
+      status: "pending", before: "old", after: "proposed",
+    });
+    expect(completedSessionChanges(mergeSessionChange(pending, event))).toMatchObject([
+      { path: "test.txt", toolKind: "write", before: "actual", after: "" },
+    ]);
+  });
+
+  it.each(["w1", "w2"])("keeps %s when concurrent edits to one path finish out of order", (first) => {
+    const second = first === "w1" ? "w2" : "w1";
+    let list: SessionFileChange[] = [];
+    for (const id of ["w1", "w2"]) {
+      list = mergeSessionChange(list, {
+        toolCallId: id, kind: "write", path: "test.txt", status: "pending", after: id,
+      });
+    }
+    expect(completedSessionChanges(list)).toEqual([]);
+    list = mergeSessionChange(list, { toolCallId: first, status: "completed" });
+    const visible = completedSessionChanges(list);
+    expect(visible).toMatchObject([{ path: "test.txt", after: first }]);
+    expect(visible[0]).not.toHaveProperty("pendingEdits");
+    expect(mergeSessionChange(list, { toolCallId: second, status: "denied" })).toEqual(visible);
+    expect(mergeSessionChange(list, { toolCallId: second, status: "completed" }))
+      .toMatchObject([{ path: "test.txt", after: second }]);
+  });
+
+  it("never assigns a reused call ID's new path to the earlier file", () => {
+    const event = { kind: "edit", toolCallId: "same", status: "completed" };
+    let list = mergeSessionChange([], { ...event, path: "a.txt", after: "a" });
+    list = mergeSessionChange(list, { ...event, path: "b.txt", after: "b" });
+    expect(list).toMatchObject([{ path: "b.txt", after: "b" }, { path: "a.txt", after: "a" }]);
+  });
+
+  it.each(["failed", "denied", "cancelled", "rejected", "error"])(
+    "does not turn a %s retry into a Review patch",
+    (status) => {
+      const done = mergeSessionChange([], {
+        toolCallId: "w1", kind: "write", path: "test.txt",
+        status: "completed", before: "A", after: "B",
+      });
+      const pending = mergeSessionChange(done, {
+        toolCallId: "w2", kind: "write", path: "test.txt",
+        status: "pending", before: "B", after: "C",
+      });
+      expect(completedSessionChanges(pending)).toEqual(done);
+      const failed = mergeSessionChange(pending, { toolCallId: "w2", status });
+      expect(failed).toEqual(done);
+      expect(mergeSessionChange([], {
+        toolCallId: "w2", kind: "write", path: "test.txt", status, after: "C",
+      })).toEqual([]);
+    },
+  );
+
   it("ignores non-edit tools and empty paths", () => {
     expect(
       mergeSessionChange([], {
@@ -211,6 +284,14 @@ describe("mergeSessionChange", () => {
 });
 
 describe("sessionChangesFromMessages", () => {
+  it("replays completed paths from input but ignores failed attempts", () => {
+    expect(sessionChangesFromMessages([
+      { id: "tool-1", role: "tool", content: "tool_step|denied|write|Write\ninput:denied.ts" },
+      { id: "tool-2", role: "tool", content: "tool_step|completed|write|Write\ninput:accepted.ts" },
+      { id: "tool-3", role: "tool", content: "tool_step|completed|edit|Edit\ninput:invalid.ts", isError: true },
+    ]).map((c) => c.path)).toEqual(["accepted.ts"]);
+  });
+
   it("builds from tool_step rows with paths", () => {
     const messages: ChatMessage[] = [
       {

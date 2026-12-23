@@ -108,7 +108,6 @@ pub async fn providers_activate(
     .map_err(|e| e.to_string())??;
 
     let mode = store::load_settings_async().await.session_data_mode.clone();
-    let _ = crate::official_aux::sync_native_media_block_hook_for_current(&mode);
     let _ = crate::extensions::sync_user_mcp_for_official_aux_inject(&mode);
     // Settings: drop every warm process so none keeps the old route.
     // Composer: reload only the live chat. Background and parked processes
@@ -249,7 +248,6 @@ pub async fn providers_remove(
     // Removing a provider (esp. the active one) must not leave warm agents on
     // a deleted route id.
     let mode = store::load_settings_async().await.session_data_mode.clone();
-    let _ = crate::official_aux::sync_native_media_block_hook_for_current(&mode);
     let _ = crate::extensions::sync_user_mcp_for_official_aux_inject(&mode);
     mgr.recycle_all_agents(&app, "provider_route").await;
     Ok(result)
@@ -294,7 +292,6 @@ pub async fn providers_set_default(
     .map_err(|e| e.to_string())??;
 
     let mode = store::load_settings_async().await.session_data_mode.clone();
-    let _ = crate::official_aux::sync_native_media_block_hook_for_current(&mode);
     let _ = crate::extensions::sync_user_mcp_for_official_aux_inject(&mode);
     mgr.recycle_all_agents(&app, "provider_route").await;
     Ok(result)

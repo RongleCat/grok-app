@@ -30,6 +30,8 @@ export const esErrors = {
   "error.deck.authCustom.cause": "La ruta activa es un relé personalizado. El inicio de sesión oficial del navegador no corrige una clave de relé incorrecta. Abre Proveedores para actualizar la clave, cambia a Oficial o haz Ping al canal.",
   "error.deck.network.problem": "Error de red o del proveedor del modelo",
   "error.deck.network.cause": "DNS/tiempo agotado, 5xx del relé, URL base incorrecta, o el id del modelo no está disponible. En redes restringidas configura un proxy en Ajustes → Red.",
+  "error.deck.declined.problem": "El modelo rechazó esta solicitud",
+  "error.deck.declined.cause": "Se guardó la conversación. Puedes hacer otra pregunta.",
   "error.deck.crash.problem": "El proceso del agente se bloqueó",
   "error.deck.crash.cause": "El agente terminó o se rompió el protocolo. El historial se conserva; reconecta para continuar.",
   "error.deck.quota.problem": "Has alcanzado tu límite de uso gratuito.",

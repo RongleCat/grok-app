@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { StoredJournalMessage } from "./mapStoredMessages";
 import type { ChatMessage } from "./session";
-import { sessionTranscriptStore } from "./sessionTranscriptStore";
+import {
+  MAX_IDLE_JOURNAL_CHARS,
+  MAX_IDLE_JOURNALS,
+  sessionTranscriptStore,
+} from "./sessionTranscriptStore";
+import { sessionLiveMapStore } from "./sessionLiveMapStore";
+import { emptyLiveSnapshot } from "./sessionLiveStore";
 import {
   hydrateSessionJournal,
   journalHasScheduledUser,
@@ -158,6 +164,71 @@ describe("refineJournalAttachments", () => {
 describe("hydrateSessionJournal", () => {
   beforeEach(() => {
     sessionTranscriptStore.resetForTests();
+    sessionLiveMapStore.resetForTests();
+  });
+
+  it("bounds cold disk history and reloads evicted journals without losing newer edits", async () => {
+    const store = sessionTranscriptStore;
+    async function open(id: string) {
+      store.setViewingSessionId(id);
+      store.beginJournalLoad(id);
+      await hydrateSessionJournal({
+        sessionId: id,
+        sessionScheduled: false,
+        stillThisOpen: () => true,
+        liveState: "idle",
+        io: ioWith([stored({ id, content: "from disk" })]),
+      });
+    }
+    store.cacheSession("__draft__", [user("draft", "pending")]);
+    await open("edited");
+    store.patchSession("edited", (rows) => [...rows, user("u", "not persisted")]);
+    await open("busy");
+    sessionLiveMapStore.setMap({
+      busy: { ...emptyLiveSnapshot("busy"), state: "awaiting_permission" },
+    });
+    for (let i = 0; i < 100; ++i) await open("chat" + i);
+    expect(store.getBySessionMap().size).toBe(MAX_IDLE_JOURNALS + 1 + 3);
+    expect(store.getCached("chat0")).toBeUndefined();
+    expect(store.isJournalHydrated("chat0")).toBe(false);
+    expect(store.getMessages()[0]?.id).toBe("chat99");
+    expect(store.getCached("edited")?.at(-1)?.content).toBe("not persisted");
+    expect(store.getCached("busy")).toHaveLength(1);
+    expect(store.getCached("__draft__")?.[0]?.content).toBe("pending");
+    await open("chat0");
+    expect(store.getMessages()[0]?.content).toBe("from disk");
+    expect(store.isJournalHydrated("chat0")).toBe(true);
+    sessionLiveMapStore.resetForTests();
+  });
+
+  it("keeps oversized history in the active view and drops only its cold copy", () => {
+    const store = sessionTranscriptStore;
+    const large = [assistant("a", "x".repeat(MAX_IDLE_JOURNAL_CHARS + 1))];
+    store.setViewingSessionId("big");
+    store.setMessages(large);
+    store.rememberDiskSnapshot("big", undefined, large);
+    expect(store.getCached("big")).toBe(large);
+    const small = [assistant("b", "short")];
+    store.setViewingSessionId("small");
+    store.setMessages(small);
+    store.rememberDiskSnapshot("small", undefined, small);
+    expect(store.getCached("big")).toBeUndefined();
+    expect(store.getCached("small")).toBe(small);
+  });
+
+  it("does not warm an abandoned open over a newer rewind", async () => {
+    const store = sessionTranscriptStore;
+    store.cacheSession("s", [assistant("old", "old")]);
+    const read = hydrateSessionJournal({
+      sessionId: "s",
+      sessionScheduled: false,
+      stillThisOpen: () => false,
+      liveState: "idle",
+      io: ioWith([stored({ id: "old", content: "old" })]),
+    });
+    store.cacheSession("s", []);
+    expect((await read).status).toBe("aborted");
+    expect(store.getCached("s")).toEqual([]);
   });
 
   it("aborts after fetch: caches prefer(), does not paint viewing", async () => {

@@ -11,6 +11,8 @@ import type {
   SessionSnapshot,
 } from "../session";
 import { IDLE_SNAPSHOT } from "../session";
+import type { StoredJournalMessage } from "../mapStoredMessages";
+import { JOURNAL_REHYDRATE_RECONCILE } from "../streamLateToken";
 import type { WorkflowRunRecord } from "../workflowRunView";
 import {
   SESSION_CONNECT_CLIENT_TIMEOUT_MS,
@@ -790,6 +792,25 @@ export async function sessionMessages(
     id,
     reconcile: opts?.reconcile ?? true,
   });
+}
+
+export type JournalPollResult = {
+  revision: string;
+  /** Null means unchanged. An empty array is a real empty journal. */
+  messages: StoredJournalMessage[] | null;
+};
+
+/** Only the post-turn repair loop opts into conditional journal reads. */
+export async function pollSessionJournal(
+  id: string,
+  knownRevision: string,
+): Promise<JournalPollResult> {
+  const result = await invoke<JournalPollResult | StoredJournalMessage[]>(
+    "session_messages",
+    { id, reconcile: JOURNAL_REHYDRATE_RECONCILE, knownRevision },
+  );
+  // A mirror can still be attached to an older host returning the plain array.
+  return Array.isArray(result) ? { revision: "", messages: result } : result;
 }
 
 /** Agent session folder under GROK_HOME (contains images/, etc.). */

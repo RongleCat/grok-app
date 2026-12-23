@@ -2216,12 +2216,13 @@ pub fn set_session_pinned(id: &str, pinned: bool) -> Result<SessionMeta, String>
     })
 }
 
-/// Drop the CLI session link after a rewind that removed every user prompt.
+/// Drop a CLI session link that cannot represent the rewound journal.
 /// The next send starts a new agent session. Does not bump `updated_at`.
 pub fn clear_session_agent_link(id: &str) -> Result<SessionMeta, String> {
     update_session_row(id, |s| {
         s.agent_session_id = None;
         s.fork_agent_session = false;
+        s.fork_rewind_prompt_index = None;
         Ok(s.clone())
     })
 }

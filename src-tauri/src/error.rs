@@ -12,6 +12,8 @@ pub enum AgentErrorCode {
     AuthFailed,
     /// DNS / timeout / provider 5xx / model 404.
     NetworkProvider,
+    /// Model explicitly declined this request (HTTP 403).
+    RequestDeclined,
     /// Process died or protocol crashed.
     AgentCrashed,
     /// Quota / rate limit / insufficient credits.
@@ -36,6 +38,7 @@ impl AgentErrorCode {
             Self::CliNotFound => "CLI_NOT_FOUND",
             Self::AuthFailed => "AUTH_FAILED",
             Self::NetworkProvider => "NETWORK_PROVIDER",
+            Self::RequestDeclined => "REQUEST_DECLINED",
             Self::AgentCrashed => "AGENT_CRASHED",
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::ConnectFailed => "CONNECT_FAILED",
@@ -100,6 +103,7 @@ mod tests {
             AgentErrorCode::CliNotFound,
             AgentErrorCode::AuthFailed,
             AgentErrorCode::NetworkProvider,
+            AgentErrorCode::RequestDeclined,
             AgentErrorCode::AgentCrashed,
             AgentErrorCode::QuotaExceeded,
             AgentErrorCode::ConnectFailed,
@@ -111,6 +115,7 @@ mod tests {
             "CLI_NOT_FOUND",
             "AUTH_FAILED",
             "NETWORK_PROVIDER",
+            "REQUEST_DECLINED",
             "AGENT_CRASHED",
             "QUOTA_EXCEEDED",
             "CONNECT_FAILED",

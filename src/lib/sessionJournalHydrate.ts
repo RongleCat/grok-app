@@ -228,15 +228,18 @@ async function refinePaintedJournal(opts: {
     classifyFailed = true;
   }
   if (!resolved.length && !classifyByPath && !classifyFailed) return;
-  const latest = store.getCached(sessionId) ?? source;
+  // An older classification must not recreate an evicted or rewound chat.
+  if (!stillThisOpen()) return;
+  const latest = store.getCached(sessionId);
+  if (!latest) return;
   const next = refineJournalAttachments(latest, {
     resolved,
     classifyByPath,
     classifyFailed,
   });
-  store.cacheSession(sessionId, next);
-  if (!stillThisOpen()) return;
-  store.setMessages(stripAutomationFences(next));
+  const stripped = stripAutomationFences(next);
+  store.setMessages(stripped);
+  store.rememberDiskSnapshot(sessionId, latest, stripped);
 }
 
 export async function hydrateSessionJournal(opts: {
@@ -256,6 +259,7 @@ export async function hydrateSessionJournal(opts: {
   const reconcile = opts.reconcile === true;
   const emptyUsage = restoreContextUsageForSession(sessionId, []);
   const loadTimeoutMs = opts.loadTimeoutMs ?? SESSION_JOURNAL_LOAD_TIMEOUT_MS;
+  const initial = store.getCached(sessionId);
 
   try {
     const stored = await withJournalLoadDeadline(
@@ -263,15 +267,15 @@ export async function hydrateSessionJournal(opts: {
       loadTimeoutMs,
     );
     if (!opts.stillThisOpen()) {
-      // First open: keep cache warm. Deferred reconcile: just drop.
-      if (!reconcile) {
+      // Warm an abandoned open only if a newer send/rewind has not replaced
+      // the cache during the read. Deferred reconciles always drop.
+      if (!reconcile && initial === store.getCached(sessionId)) {
         try {
           const mappedEarly = mapStoredMessagesToChat(stored);
-          store.cacheSession(
-            sessionId,
-            preferSessionMessages(store.getCached(sessionId), mappedEarly),
-          );
+          const early = preferSessionMessages(initial, mappedEarly);
+          store.cacheSession(sessionId, early);
           store.finishJournalLoad(sessionId);
+          store.rememberDiskSnapshot(sessionId, initial, early);
         } catch {
           store.abortJournalLoad(sessionId);
         }
@@ -285,9 +289,10 @@ export async function hydrateSessionJournal(opts: {
       };
     }
 
+    const cachedBeforePaint = store.getCached(sessionId);
     const chosen = projectJournalToChat({
       stored,
-      cached: store.getCached(sessionId),
+      cached: cachedBeforePaint,
       liveState: opts.liveState,
     });
 
@@ -312,6 +317,7 @@ export async function hydrateSessionJournal(opts: {
     const stripped = stripAutomationFences(chosen);
     store.setMessages(stripped);
     if (!reconcile) store.finishJournalLoad(sessionId);
+    store.rememberDiskSnapshot(sessionId, cachedBeforePaint, stripped);
 
     const refinePromise = reconcile
       ? undefined

@@ -236,6 +236,21 @@ describe("grokActivitySteps explore-group", () => {
     expect(steps.map((s) => s.type)).toEqual(["tool", "tool"]);
   });
 
+  it("counts distinct completed files and leaves unsuccessful attempts visible", () => {
+    const items: GrokPhaseItem[] = ["completed", "complete", "denied", "pending", "failed"].map(
+      (status, index) => ({
+        kind: "tool", tool: tool(String(index), "search_replace", "Edit", {
+          status, path: "C:/repo/app.ts",
+        }),
+      }),
+    );
+    const steps = buildGrokActivitySteps(items);
+    expect(steps.map((step) => step.type)).toEqual(["edit-group", "tool", "tool", "tool"]);
+    expect(steps[0]).toMatchObject({ count: 1 });
+    expect(steps[1]).toMatchObject({ failed: true });
+    expect(steps[3]).toMatchObject({ failed: true });
+  });
+
   it("folds consecutive bash / edit bursts and keeps speech as its own step", () => {
     const items: GrokPhaseItem[] = [
       { kind: "speech", text: "先核对仓库。" },

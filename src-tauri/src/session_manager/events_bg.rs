@@ -532,6 +532,9 @@ impl SessionManager {
                         already_terminal,
                     );
                 }
+                // A write can finish after the user switches tabs. Preserve
+                // its confirmed contents just as the foreground handler does.
+                let (before_snip, after_snip) = extract_tool_content_snippets(&raw);
                 let mut tool_payload = serde_json::json!({
                     "sessionId": app_sid,
                     "toolCallId": tool_call_id,
@@ -542,6 +545,8 @@ impl SessionManager {
                     "detail": detail,
                     // Call argument (target file / command / query) for primary labels.
                     "input": input2,
+                    "before": before_snip,
+                    "after": after_snip,
                 });
                 if let Some(hint) = crate::acp_client::fleet_tool_hint(&raw) {
                     tool_payload["fleetHint"] = hint;
@@ -569,11 +574,9 @@ impl SessionManager {
                 // Emit only while the demoted session still exists — a frame in
                 // flight when it was reclaimed must not create a row for a chat
                 // the user no longer has (and session ids can be reused).
-                let owned = self
-                    .background
-                    .lock()
-                    .get(app_session_id)
-                    .is_some_and(|s| !Self::is_session_load_replay(s));
+                let owned = self.background.lock().get(app_session_id).is_some_and(|s| {
+                    s.process_id == process_id && !Self::is_session_load_replay(s)
+                });
                 if owned {
                     let _ = app.emit("session://subagent", sub.to_payload(app_session_id));
                 }

@@ -10,6 +10,7 @@
  */
 
 import type { MessageToolSegment } from "./session";
+import { completedEditPath } from "./sessionChanges";
 import { extractThinkingSummary } from "./thinkingSummary";
 import {
   classifyToolKind,
@@ -460,6 +461,7 @@ function buildStepsInternal(
     if (grouping) {
       const bucket = classifyToolKind(tool.toolKind, tool.title, tool.toolCallId);
       if (bucket === "bash" || bucket === "edit") {
+        const edited = new Set<string>();
         let runEnd = i;
         while (runEnd < items.length) {
           const it = items[runEnd]!;
@@ -472,6 +474,13 @@ function buildStepsInternal(
             ) !== bucket
           ) {
             break;
+          }
+          if (bucket === "edit") {
+            // Keep rejected, pending and unconfirmed attempts individually
+            // visible instead of labeling them as completed file edits.
+            const path = completedEditPath(it.tool);
+            if (!path) break;
+            edited.add(path);
           }
           runEnd += 1;
         }
@@ -487,7 +496,7 @@ function buildStepsInternal(
           steps.push({
             type: bucket === "bash" ? "bash-group" : "edit-group",
             key: `${bucket}-${i}`,
-            count: runEnd - i,
+            count: bucket === "edit" ? edited.size : runEnd - i,
             failed,
             running,
             children: buildStepsInternal(items.slice(i, runEnd), options, false),

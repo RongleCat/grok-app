@@ -155,7 +155,7 @@ export const trAutomations = {
   "automations.confirmUnexpected.message": "Sohbette “{title}” ({frequency} · {time}) zamanlama yapılandırması belirdi. Zamanlayıcı değil de yalnızca bir hedef ya da kalıcı kurallar belirlediyseniz iptal edin. Zamanlanmış altına kaydetmek için onaylayın.",
   "automations.confirmUnexpected.confirm": "Zamanlanmış görev oluştur",
   "automations.confirmUnexpected.dismissed": "Atlandı; zamanlanmış görev oluşturulmadı",
-  "automations.emptySession": "Bu oturumda henüz mesaj yok (ajan bağlanamamış olabilir). Silin ya da yeni bir sohbet başlatın.",
+  "automations.emptySession": "Henüz mesaj yok. Devam etmek için bir mesaj gönderin.",
   "automations.connectFailed": "Zamanlanmış görev ajana bağlanamadı: {detail}",
   "automations.msgTag": "Zamanlanmış",
   "mirror.connect": "Cihaz bağla",

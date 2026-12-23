@@ -182,6 +182,8 @@
 }
 
 .settings-models-list {
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;

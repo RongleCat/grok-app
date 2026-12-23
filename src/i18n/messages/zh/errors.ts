@@ -30,6 +30,8 @@ export const zhErrors = {
   "error.deck.authCustom.cause": "当前通道是自定义中转。官方重新登录修不好中转 Key。请到「服务商」更新 Key、切换官方，或对通道做 Ping。",
   "error.deck.network.problem": "网络或模型服务异常",
   "error.deck.network.cause": "DNS/超时、中转 5xx、base URL 错误，或模型 ID 不可用。受限网络请到「设置 → 网络」配置代理——短连接探测通过不代表流式请求不超时。",
+  "error.deck.declined.problem": "模型拒绝了这次请求",
+  "error.deck.declined.cause": "对话已保留，可以继续提问。",
   "error.deck.crash.problem": "Agent 进程异常退出",
   "error.deck.crash.cause": "Agent 崩溃或协议中断。对话记录仍保留，可重新连接后继续。",
   "error.deck.quota.problem": "已达到免费用量上限",

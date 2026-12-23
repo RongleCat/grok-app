@@ -4,7 +4,10 @@
 //! the script assigned, so a later agent joins the phase that is already there.
 //! This module copies those fields and drops prompts.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -66,15 +69,19 @@ pub struct WorkflowRunDto {
 
 fn one_line(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut count = 0;
     for ch in raw.chars() {
         if ch == '\n' || ch == '\r' {
             if !out.is_empty() && !out.ends_with(' ') {
                 out.push(' ');
+            } else {
+                continue;
             }
-            continue;
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
-        if out.chars().count() >= max_chars {
+        count += 1;
+        if count >= max_chars {
             break;
         }
     }
@@ -182,12 +189,28 @@ fn json_string_at(value: &Value, path: &[&str]) -> Option<String> {
     }
 }
 
-fn read_model_at(path: &Path, keys: &[&str]) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    json_string_at(&value, keys)
+/// A writer can replace or grow a file between stat and read. Bound the
+/// actual read as well and skip partial JSON until the next poll.
+fn read_json(path: &Path, limit: u64) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
+fn read_model_at(path: &Path, keys: &[&str]) -> Option<String> {
+    let value = read_json(path, MAX_AGENT_META_BYTES)?;
+    json_string_at(&value, keys).map(|model| one_line(&model, 256))
+}
+
+#[derive(Default)]
 struct AgentSideMeta {
     model: Option<String>,
     started_at_ms: Option<i64>,
@@ -195,12 +218,6 @@ struct AgentSideMeta {
 
 /// The workflow state has no model or start clock. The sub-agent meta does.
 fn side_meta_for_agent(session_dir: &Path, agent_id: &str) -> AgentSideMeta {
-    if !agent_id_ok(agent_id) {
-        return AgentSideMeta {
-            model: None,
-            started_at_ms: None,
-        };
-    }
     let meta_path = session_dir
         .join("subagents")
         .join(agent_id)
@@ -222,20 +239,11 @@ fn side_meta_for_agent(session_dir: &Path, agent_id: &str) -> AgentSideMeta {
 }
 
 fn read_agent_meta(path: &Path) -> AgentSideMeta {
-    let Some(text) = fs::read_to_string(path).ok() else {
-        return AgentSideMeta {
-            model: None,
-            started_at_ms: None,
-        };
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return AgentSideMeta {
-            model: None,
-            started_at_ms: None,
-        };
+    let Some(value) = read_json(path, MAX_AGENT_META_BYTES) else {
+        return AgentSideMeta::default();
     };
     AgentSideMeta {
-        model: json_string_at(&value, &["effective_model_id"]),
+        model: json_string_at(&value, &["effective_model_id"]).map(|model| one_line(&model, 256)),
         started_at_ms: json_string_at(&value, &["started_at"])
             .and_then(|text| parse_unix_ms(&text)),
     }
@@ -281,14 +289,29 @@ fn shorten_fraction_to_millis(text: &str) -> String {
     out
 }
 
-fn attach_agent_meta(session_dir: &Path, agents: &mut [WorkflowAgentDto]) {
-    for agent in agents.iter_mut() {
-        let side = side_meta_for_agent(session_dir, &agent.agent_id);
-        if agent.model.is_none() {
-            agent.model = side.model;
-        }
-        if agent.started_at_ms.is_none() {
-            agent.started_at_ms = side.started_at_ms;
+/// Bound side-file probes per sample, including misses. Prioritize live
+/// children, reuse ids across runs and keep every row even without metadata.
+fn attach_agent_meta(session_dir: &Path, runs: &mut [WorkflowRunDto]) {
+    let mut seen = HashMap::new();
+    for live in [true, false] {
+        for run in runs.iter_mut() {
+            for agent in &mut run.agents {
+                if (run.running && agent.running) != live || !agent_id_ok(&agent.agent_id) {
+                    continue;
+                }
+                let side = if let Some(side) = seen.get(&agent.agent_id) {
+                    side
+                } else if seen.len() < MAX_AGENT_PROBES {
+                    seen.entry(agent.agent_id.clone())
+                        .or_insert_with(|| side_meta_for_agent(session_dir, &agent.agent_id))
+                } else {
+                    continue;
+                };
+                if agent.model.is_none() {
+                    agent.model.clone_from(&side.model);
+                }
+                agent.started_at_ms = agent.started_at_ms.or(side.started_at_ms);
+            }
         }
     }
 }
@@ -312,60 +335,65 @@ fn parse_agent(item: &Value) -> Option<WorkflowAgentDto> {
     })
 }
 
-/// One call parses only the newest directories, and skips a huge state file.
+/// Directory enumeration is unordered. Keep only the newest candidates
+/// while walking, rather than collecting and sorting every directory.
 const MAX_DIRS_VISITED: usize = 256;
 const MAX_RUNS_RETURNED: usize = 32;
 const MAX_STATE_BYTES: u64 = 256 * 1024;
+const MAX_AGENT_META_BYTES: u64 = 128 * 1024;
+const MAX_AGENT_PROBES: usize = 128;
 
 pub fn read_runs_in_session_dir(dir: &Path) -> Vec<WorkflowRunDto> {
     let workflows = dir.join("workflows");
     let Ok(entries) = fs::read_dir(&workflows) else {
         return Vec::new();
     };
-    let mut candidates = Vec::new();
+    let mut newest = BinaryHeap::with_capacity(MAX_DIRS_VISITED + 1);
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        let folder = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-            .to_string();
-        let state_path = path.join("state.json");
-        let modified = fs::metadata(&state_path)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((modified, path, folder));
+        let Ok(meta) = fs::symlink_metadata(entry.path().join("state.json")) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        newest.push(Reverse((modified, Reverse(entry.file_name()))));
+        if newest.len() > MAX_DIRS_VISITED {
+            newest.pop();
+        }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
-    if candidates.len() > MAX_DIRS_VISITED {
-        candidates.truncate(MAX_DIRS_VISITED);
-    }
+
     let mut out = Vec::new();
-    for (_modified, path, folder) in candidates {
-        if out.len() >= MAX_RUNS_RETURNED {
-            break;
+    let mut history = Vec::new();
+    for Reverse((_, Reverse(folder))) in newest.into_sorted_vec() {
+        let path = workflows.join(&folder).join("state.json");
+        let Some(value) = read_json(&path, MAX_STATE_BYTES) else {
+            continue;
+        };
+        // Older live workflows outrank newer history. Skip building agent
+        // lists for completed snapshots once there is enough history.
+        if history.len() >= MAX_RUNS_RETURNED {
+            let status = value
+                .pointer("/state/status")
+                .or_else(|| value.get("status"));
+            if !status.and_then(Value::as_str).is_some_and(run_is_open) {
+                continue;
+            }
         }
-        let state_path = path.join("state.json");
-        let Ok(meta) = fs::metadata(&state_path) else {
-            continue;
-        };
-        if meta.len() > MAX_STATE_BYTES {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&state_path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(mut run) = parse_workflow_state(&value, &folder) {
-            attach_agent_meta(dir, &mut run.agents);
-            out.push(run);
+        if let Some(run) = parse_workflow_state(&value, &folder.to_string_lossy()) {
+            if run.running {
+                out.push(run);
+            } else {
+                history.push(run);
+            }
         }
     }
+    history.truncate(MAX_RUNS_RETURNED.saturating_sub(out.len()));
+    out.extend(history);
+    attach_agent_meta(dir, &mut out);
     out.sort_by(|a, b| {
         b.running
             .cmp(&a.running)
@@ -583,6 +611,85 @@ mod tests {
         let runs = read_runs_in_session_dir(&root);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].run_id, "small");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_runs_keeps_live_work_amid_large_history() {
+        let root = std::env::temp_dir().join(format!("grok-workflow-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let base = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let total = MAX_DIRS_VISITED * 2;
+        for i in 0..total {
+            write_run(
+                &root,
+                &format!("run-{i}"),
+                base + std::time::Duration::from_secs(i as u64),
+            );
+        }
+        // Older than the visible history window, but still running.
+        let live = root
+            .join("workflows")
+            .join(format!("run-{}", total - 100))
+            .join("state.json");
+        fs::write(&live, sample().to_string()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs((total - 100) as u64))
+            .unwrap();
+        let runs = read_runs_in_session_dir(&root);
+        assert_eq!(runs.len(), MAX_RUNS_RETURNED);
+        assert_eq!(runs[0].run_id, "wf_abc");
+        assert!(runs
+            .iter()
+            .any(|r| r.run_id == format!("run-{}", total - 1)));
+        assert!(!runs.iter().any(|r| r.run_id == "run-0"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workflow_metadata_is_bounded_and_prefers_running_children() {
+        let root = std::env::temp_dir().join(format!("grok-workflow-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut run = parse_workflow_state(&sample(), "test").unwrap();
+        let live = run.agents.pop().unwrap();
+        let finished = run.agents.pop().unwrap();
+        let write_meta = |id: &str, body: &str| {
+            let path = root.join("subagents").join(id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("meta.json"), body).unwrap();
+        };
+        write_meta("oversize", &serde_json::json!({"effective_model_id":"skip","pad":"x".repeat(MAX_AGENT_META_BYTES as usize)}).to_string());
+        write_meta("agent-2", r#"{"effective_model_id":"active-model"}"#);
+        write_meta("late", r#"{"effective_model_id":"skipped"}"#);
+        for i in 0..(MAX_AGENT_PROBES * 8) {
+            let id = if i == 0 {
+                "oversize".into()
+            } else {
+                format!("past-{i}")
+            };
+            run.agents.push(WorkflowAgentDto {
+                agent_id: id,
+                ..finished.clone()
+            });
+        }
+        run.agents.push(WorkflowAgentDto {
+            agent_id: "late".into(),
+            ..finished.clone()
+        });
+        run.agents.push(live.clone());
+        run.agents.push(WorkflowAgentDto {
+            agent_id: live.agent_id,
+            ..finished
+        });
+        attach_agent_meta(&root, std::slice::from_mut(&mut run));
+        let n = run.agents.len();
+        assert!(run.agents[0].model.is_none());
+        assert!(run.agents[n - 3].model.is_none());
+        assert_eq!(run.agents[n - 2].model.as_deref(), Some("active-model"));
+        assert_eq!(run.agents[n - 1].model.as_deref(), Some("active-model"));
         let _ = fs::remove_dir_all(&root);
     }
 }

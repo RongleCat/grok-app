@@ -755,3 +755,132 @@ fn parked_followup_recovery_accepts_start_and_armed_end_only() {
         .parked_session_for_followup("proc-1", Some("agent-a"), &stream)
         .is_none());
 }
+
+#[test]
+fn rewind_missing_binding_refuses_before_opening_a_turn() {
+    let mut s = bare_live_session("chat-a", "p-a");
+    s.backend = "grok_agent_stdio".into();
+    s.acp = Some(crate::acp_client::AcpClient::test_stub(true));
+    for id in [None, Some("  ".into())] {
+        s.meta.agent_session_id = id;
+        let error = SessionManager::prompt_binding(&s).err().unwrap();
+        assert!(error.starts_with("CONNECT_FAILED:"));
+        assert!(error.contains("no live agent process"));
+        assert!(!s.prompt_in_flight);
+        assert!(s.active_turn_id.is_none());
+    }
+    s.meta.agent_session_id = Some("bound".into());
+    let (_, agent) = SessionManager::prompt_binding(&s).unwrap().unwrap();
+    assert_eq!(agent, "bound");
+    s.acp = Some(crate::acp_client::AcpClient::test_stub(false));
+    assert!(SessionManager::prompt_binding(&s).is_err());
+}
+
+#[test]
+fn rewind_reset_detaches_only_its_live_or_parked_binding() {
+    use crate::acp_client::AcpClient;
+    use crate::cli_sessions::rewind_fence::RewindFence;
+    let _lock = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = std::env::temp_dir().join(format!("grok-rewind-agent-{}", uuid::Uuid::new_v4()));
+    let previous = std::env::var_os("GROK_APP_HOME");
+    std::env::set_var("GROK_APP_HOME", &tmp);
+    crate::paths::ensure_app_dirs().unwrap();
+    let mgr = SessionManager::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let row = ChatMessageStored {
+        id: "user".into(),
+        role: "user".into(),
+        content: "keep".into(),
+        thought: None,
+        created_at: chrono::Utc::now(),
+        is_error: false,
+        attachments: None,
+        marker: None,
+    };
+    for parked in [false, true] {
+        let mut meta = store::create_session(None, None, false).unwrap();
+        let sid = meta.id.clone();
+        meta.agent_session_id = Some("old-cli-id".into());
+        store::update_session_meta(&meta).unwrap();
+        store::replace_messages(&sid, &[row.clone(), row.clone()]).unwrap();
+        let mut target = bare_live_session(&sid, "p-target");
+        target.backend = "grok_agent_stdio".into();
+        target.meta = meta;
+        target.acp = Some(AcpClient::test_stub(true));
+        let mut peer = bare_live_session("peer", "p-peer");
+        peer.acp = Some(AcpClient::test_stub(true));
+        let kept = if parked {
+            mgr.parked.lock().insert(sid.clone(), parked_for(&target, true));
+            *mgr.inner.lock() = Some(peer);
+            std::slice::from_ref(&row)
+        } else {
+            *mgr.inner.lock() = Some(target);
+            mgr.parked.lock().insert("peer".into(), parked_for(&peer, true));
+            &[][..]
+        };
+        runtime
+            .block_on(mgr.commit_rewind(&sid, RewindFence::default(), kept, true))
+            .unwrap();
+        let stored = store::load_sessions_index().into_iter().find(|s| s.id == sid).unwrap();
+        assert!(stored.agent_session_id.is_none());
+        assert_eq!(store::load_messages(&sid).len(), kept.len());
+        assert!(!mgr.parked.lock().contains_key(&sid));
+        if parked {
+            assert!(mgr.is_live_session("peer"));
+            assert!(mgr.inner.lock().as_ref().unwrap().acp.as_ref().unwrap().is_alive());
+        } else {
+            let snap = mgr.snapshot();
+            assert_eq!(snap.state, SessionState::Disconnected);
+            assert!(snap.last_error.is_none());
+            assert!(snap.agent_session_id.is_none());
+            assert!(mgr.inner.lock().as_ref().unwrap().acp.is_none());
+            assert!(mgr.parked.lock().remove("peer").unwrap().acp.is_alive());
+        }
+    }
+    if let Some(home) = previous {
+        std::env::set_var("GROK_APP_HOME", home);
+    } else {
+        std::env::remove_var("GROK_APP_HOME");
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn subagent_owner_tracks_parked_parent_without_opening_a_turn_or_crossing_chats() {
+    let mgr = SessionManager::new();
+    let mut owner = bare_live_session("a", "shared");
+    owner.meta.agent_session_id = Some("cli-a".into());
+    let mut peer = bare_live_session("b", "shared");
+    peer.meta.agent_session_id = Some("cli-b".into());
+    peer.sent_prompt_this_visit = true;
+    *mgr.inner.lock() = Some(peer);
+    mgr.parked.lock().insert("a".into(), parked_for(&owner, false));
+    assert!(mgr.subagent_owner("shared", "cli-a").is_none(), "load replay");
+    mgr.parked.lock().get_mut("a").unwrap().sent_prompt_this_visit = true;
+    assert_eq!(mgr.subagent_owner("shared", "cli-a").as_deref(), Some("a"));
+    assert!(mgr.subagent_owner("old-process", "cli-a").is_none());
+    assert!(mgr.subagent_owner("shared", "unknown").is_none());
+    assert!(mgr.is_live_session("b"));
+    assert!(mgr.parked.lock().contains_key("a"));
+    assert!(!mgr.any_turn_busy());
+    mgr.parked.lock().remove("a");
+    owner.prompt_in_flight = true;
+    mgr.background.lock().insert("a".into(), owner);
+    assert_eq!(mgr.subagent_owner("shared", "cli-a").as_deref(), Some("a"));
+}
+
+#[test]
+fn rewind_lock_cache_prunes_idle_chats_without_splitting_current_owners() {
+    let mgr = SessionManager::new();
+    let first = mgr.post_turn_journal_lock("current");
+    for i in 0..1_000 {
+        drop(mgr.post_turn_journal_lock(&format!("old-{i}")));
+    }
+    assert!(Arc::ptr_eq(&first, &mgr.post_turn_journal_lock("current")));
+    assert!(mgr.post_turn_journal_locks.lock().len() <= 64);
+}

@@ -156,7 +156,7 @@ export const zhTWAutomations = {
   "automations.confirmUnexpected.message": "對話裡出現了定時設定「{title}」（{frequency} · {time}）。若你只是在設目標/原則而不是鬧鐘，請取消。確認後才會寫入已排程。",
   "automations.confirmUnexpected.confirm": "建立定時任務",
   "automations.confirmUnexpected.dismissed": "已略過，未建立定時任務",
-  "automations.emptySession": "此對話尚無訊息（可能建立後連線 Agent 失敗）。可刪除後重試，或新增對話。",
+  "automations.emptySession": "尚無訊息，傳送訊息即可繼續。",
   "automations.connectFailed": "已排程任務無法連線 Agent：{detail}",
   "automations.msgTag": "已排程",
   "mirror.connect": "連接裝置",

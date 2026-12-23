@@ -30,6 +30,8 @@ export const filErrors = {
   "error.deck.authCustom.cause": "Custom relay ang aktibong ruta. Hindi inaayos ng opisyal na login sa browser ang masamang relay key. Buksan ang Mga provider para i-update ang key, lumipat sa Opisyal, o i-Ping ang channel.",
   "error.deck.network.problem": "Error sa network o sa provider ng modelo",
   "error.deck.network.cause": "DNS/timeout, 5xx ng relay, maling base URL, o hindi available ang model id. Sa mahigpit na network, mag-configure ng proxy sa Settings → Network.",
+  "error.deck.declined.problem": "Tinanggihan ng modelo ang kahilingang ito",
+  "error.deck.declined.cause": "Naka-save ang usapan. Maaari kang magtanong ng iba.",
   "error.deck.crash.problem": "Nag-crash ang proseso ng agent",
   "error.deck.crash.cause": "Lumabas ang agent o nasira ang protocol. Nananatili ang kasaysayan ng chat; kumonekta ulit para magpatuloy.",
   "error.deck.quota.problem": "Naabot mo na ang libreng limitasyon ng paggamit.",

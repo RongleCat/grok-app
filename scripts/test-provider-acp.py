@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Exercise Grok Build 2's real ACP tools against a loopback-only model stub.
+
+Run manually with python3 scripts/test-provider-acp.py [--cli /path/to/grok].
+Each case uses an empty home, a temporary project and deterministic tool calls.
+No external inference endpoint, user settings or credentials are required.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import shutil
+import subprocess
+import tempfile
+from threading import Event, Thread
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOOKS = Path(__file__).resolve().parents[1] / "src-tauri" / "src" / "official_aux"
+TASK_CASES = ("parallel", "cancel")
+CASES = ("allow", "deny", "timeout") + TASK_CASES
+
+
+class Tasks:
+    """Hold both child model requests open to prove overlap without sleeps."""
+
+    def __init__(self, inbox, cancel):
+        self.inbox = inbox
+        self.cancel = cancel
+        self.release = Event()
+        self.inflight = set()
+        self.spawned = set()
+        self.task_ids = {}
+        self.finished = {}
+        self.messages = {}
+
+    def respond(self, request):
+        last = request["messages"][-1]
+        query = str(last["content"]) if last["role"] == "user" else ""
+        if "Local integration test" in query:
+            return [(f"task_{i}", "Task", {
+                "description": f"测试子任务{i}", "prompt": f"Worker #{i}", "model": "localtest",
+                "run_in_background": False, "subagent_type": "generalPurpose",
+            }) for i in range(2)], None
+        for i in range(2):
+            if f"Worker #{i}" in query:
+                self.inbox.put(i)
+                if not self.release.wait(30) or self.cancel:
+                    return [], None
+                return [], f"Child {i} done"
+        return [], "Parent ready"
+
+    def observe(self, sid, params, update):
+        kind = update.get("sessionUpdate")
+        session = params.get("sessionId")
+        if kind in ("subagent_spawned", "subagent_finished"):
+            child = update["child_session_id"]
+            if session != sid or child == sid or child != update["subagent_id"]:
+                raise RuntimeError("Incorrect parent/child routing")
+            if kind == "subagent_spawned":
+                if (child in self.spawned or update["parent_session_id"] != sid
+                        or update["model"] != "localtest"):
+                    raise RuntimeError("Unexpected subagent spawn")
+                self.spawned.add(child)
+            else:
+                if child not in self.spawned or child in self.finished:
+                    raise RuntimeError("Missing spawn or duplicate subagent result")
+                self.finished[child] = update["status"]
+        if kind == "user_message_chunk" and session != sid:
+            self.task_ids[update["_meta"]["taskCallId"]] = session
+        if kind == "agent_message_chunk":
+            self.messages[session] = self.messages.get(session, "") + update["content"]["text"]
+
+    def verify(self, sid, terminal, result, permissions):
+        cancelled = self.cancel
+        ids = {"task_0", "task_1"}
+        if permissions != ids or self.inflight != {0, 1} or len(self.spawned) != 2:
+            raise RuntimeError("Two approved concurrent child requests required")
+        if set(self.task_ids) != ids or set(self.task_ids.values()) != self.spawned:
+            raise RuntimeError("Child session/task IDs did not match")
+        expected = "cancelled" if cancelled else "completed"
+        if self.finished != dict.fromkeys(self.spawned, expected):
+            raise RuntimeError(f"Unexpected child results {self.finished}")
+        if result["stopReason"] != ("cancelled" if cancelled else "end_turn"):
+            raise RuntimeError("Unexpected parent stop reason")
+        # On cancellation 2.0.25 emits subagent_finished without a final Task update.
+        if cancelled:
+            if self.messages or "completed" in terminal.values():
+                raise RuntimeError("Cancelled tasks produced output")
+        else:
+            expected_text = {self.task_ids[f"task_{i}"]: f"Child {i} done" for i in range(2)}
+            expected_text[sid] = "Parent ready"
+            if self.messages != expected_text or terminal != dict.fromkeys(ids, "completed"):
+                raise RuntimeError("Subagent output leaked across sessions")
+
+
+def relay(project, tasks):
+    """A scripted Chat Completions SSE stream. The CLI executes every tool."""
+    target = str(project / "test.txt")
+    calls = [
+        ("Read", {"path": str(project / "MEMORY.md")}),
+        ("Read", {"path": target}),
+        ("Write", {"path": target, "contents": "AFTER"}),
+        ("Read", {"path": target}),
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            if not self.path.endswith("/chat/completions"):
+                self.send_error(404)
+                return
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            tools = {t["function"]["name"] for t in request.get("tools", [])}
+            # Session title and other background prompts aren't part of this turn.
+            index = self.server.step if {"Read", "Write"} <= tools else len(calls)
+            frames = []
+
+            def frame(delta, reason=None):
+                chunk = {
+                    "id": f"chatcmpl-{index}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": request["model"],
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                }
+                frames.append(f"data: {json.dumps(chunk)}\n\n")
+
+            frame({"role": "assistant"})
+            actions, content = [], "Local test complete."
+            if tasks and {"Read", "Write"} <= tools:
+                actions, content = tasks.respond(request)
+            elif not tasks and index < len(calls):
+                actions = [(f"call_{index}", *calls[index])]
+                self.server.step += 1
+            for i, (call_id, name, arguments) in enumerate(actions):
+                frame({"tool_calls": [{
+                    "index": i, "id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]})
+            if actions:
+                frame({}, "tool_calls")
+            elif content:
+                frame({"content": content})
+                frame({}, "stop")
+            else:
+                return  # A cancelled child request gets no model response.
+            body = ("".join(frames) + "data: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.step = 0
+    return server
+
+
+def fixture(root, port, slow):
+    home = root / "grok"
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    (home / "config.toml").write_text(f"""
+[models]
+default = "localtest"
+[model.localtest]
+model = "local-test"
+base_url = "http://127.0.0.1:{port}/v1"
+name = "Local test"
+api_backend = "chat_completions"
+api_key = "local-placeholder"
+[compat.claude]
+hooks = false
+[compat.cursor]
+hooks = false
+""", encoding="utf-8")
+
+    # Run the checked-in hook through the CLI's own launcher. Rust unit tests
+    # separately check the generated manifest, deny messages and migration.
+    suffix = ".ps1" if os.name == "nt" else ".py"
+    guard = hooks / ("grok-app-block-native-imagine" + suffix)
+    shutil.copyfile(HOOKS / ("native_media_hook" + suffix), guard)
+    guard.chmod(0o700)
+    commands = [{"type": "command", "command": guard.name, "timeout": 2, "failClosed": False}]
+    if slow:
+        sleeper = hooks / ("slow" + suffix)
+        sleeper.write_text("Start-Sleep -Seconds 10\n" if os.name == "nt" else
+                           "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n",
+                           encoding="utf-8")
+        sleeper.chmod(0o700)
+        commands.append({"type": "command", "command": sleeper.name, "timeout": 1})
+    doc = {"hooks": {"PreToolUse": [{
+        "matcher": "^(image_gen|image_edit|image_to_video|reference_to_video|read_file|Read|NotebookRead|hashline_read)$",
+        "hooks": commands,
+    }]}}
+    guard.with_suffix(".json").write_text(json.dumps(doc), encoding="utf-8")
+    env = {key: os.environ[key] for key in
+           ("PATH", "SystemRoot", "ComSpec", "PATHEXT", "LANG") if key in os.environ}
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP"):
+        env[key] = str(root)
+    env.update(GROK_HOME=str(home), GROK_CLAUDE_MCPS_ENABLED="false",
+               GROK_CURSOR_MCPS_ENABLED="false", NO_PROXY="127.0.0.1,localhost",
+               HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
+    return env
+
+
+def exercise(process, project, case, inbox, tasks):
+    terminal = {}
+    hooks_ok = timed_out = 0
+    permissions = set()
+
+    def pump():
+        for line in process.stdout:
+            inbox.put(line)
+        inbox.put(None)
+
+    Thread(target=pump, daemon=True).start()
+
+    def send(**packet):
+        packet["jsonrpc"] = "2.0"
+        process.stdin.write((json.dumps(packet) + "\n").encode())
+        process.stdin.flush()
+
+    def call(number, method, **params):
+        nonlocal hooks_ok, timed_out
+        send(id=number, method=method, params=params)
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                line = inbox.get(timeout=max(0.01, deadline - time.monotonic()))
+            except Empty:
+                break
+            if line is None:
+                raise RuntimeError(f"{method}: CLI exited early")
+            if isinstance(line, int):
+                # The HTTP threads cannot finish until both children are in flight.
+                if line in tasks.inflight:
+                    raise RuntimeError("Duplicate child model request")
+                tasks.inflight.add(line)
+                if len(tasks.inflight) == 2:
+                    if tasks.cancel:
+                        send(method="session/cancel", params={"sessionId": sid})
+                    else:
+                        tasks.release.set()
+                continue
+            message = json.loads(line)
+            if message.get("method") == "session/request_permission":
+                request = message["params"]
+                tool = request["toolCall"]
+                call_id = tool.get("toolCallId")
+                if tasks:
+                    metadata = tool.get("_meta", {}).get("x.ai/tool", {})
+                    allowed = call_id in ("task_0", "task_1") and metadata.get("name") == "spawn_subagent"
+                else:
+                    allowed = call_id == "call_2" and tool.get("kind") == "edit"
+                if not allowed or call_id in permissions:
+                    raise RuntimeError("Unexpected permission request")
+                permissions.add(call_id)
+                choice = "reject_once" if case == "deny" else "allow_once"
+                option = next(o for o in request["options"] if o["kind"] == choice)
+                send(id=message["id"], result={"outcome": {
+                    "outcome": "selected", "optionId": option["optionId"],
+                }})
+                continue
+            update = message.get("params", {}).get("update", {})
+            if tasks and number >= 4 and update:
+                tasks.observe(sid, message["params"], update)
+            if update.get("sessionUpdate") == "hook_execution":
+                runs = update["runs"]
+                hooks_ok += runs[0]["status"]["status"] == "success"
+                timed_out += sum(bool(run["status"].get("timed_out")) for run in runs)
+            if update.get("sessionUpdate") == "tool_call_update" and update.get("status"):
+                terminal[update["toolCallId"]] = update["status"]
+            if message.get("id") == number:
+                if "error" in message:
+                    raise RuntimeError(f"{method}: ACP error {message['error'].get('code')}")
+                return message["result"]
+        raise TimeoutError(f"{method} timed out")
+
+    call(1, "initialize", protocolVersion=1, clientCapabilities={},
+         clientInfo={"name": "grok-app", "version": "test"})
+    sid = call(2, "session/new", cwd=str(project), mcpServers=[])["sessionId"]
+    call(3, "session/set_model", sessionId=sid, modelId="localtest")
+    result = call(4, "session/prompt", sessionId=sid,
+                  prompt=[{"type": "text", "text": "Local integration test"}])
+    if tasks:
+        tasks.verify(sid, terminal, result, permissions)
+        if tasks.cancel:
+            tasks.release.set()
+            resumed = call(5, "session/prompt", sessionId=sid,
+                           prompt=[{"type": "text", "text": "Check recovery"}])
+            if resumed["stopReason"] != "end_turn" or tasks.messages != {sid: "Parent ready"}:
+                raise RuntimeError("Parent did not recover after cancellation")
+        print(f"PASS {case} — 2 concurrent children, terminal events and parent verified")
+        return
+    denied = case == "deny"
+    reads = 2 if denied else 3
+    expected = {"call_0": "completed", "call_1": "completed",
+                "call_2": "failed" if denied else "completed"}
+    if not denied:
+        expected["call_3"] = "completed"
+    if terminal != expected or permissions != {"call_2"}:
+        raise RuntimeError(f"Unexpected tool results {terminal} or permissions {permissions}")
+    if hooks_ok != reads or timed_out != (reads if case == "timeout" else 0):
+        raise RuntimeError(f"Unexpected hook results {hooks_ok} successes, {timed_out} timeouts")
+    if result["stopReason"] != ("cancelled" if denied else "end_turn"):
+        raise RuntimeError("Unexpected stop reason")
+    if (project / "test.txt").read_text(encoding="utf-8").strip() != ("BEFORE" if denied else "AFTER"):
+        raise RuntimeError("File contents disagree with permission outcome")
+    print(f"PASS {case} — {reads} reads, {timed_out} timeouts, disk verified")
+
+
+def run(cli, case):
+    with tempfile.TemporaryDirectory(prefix="grok acp ") as directory:
+        root = Path(directory)
+        project = root / "project"
+        project.mkdir()
+        (project / "MEMORY.md").write_text("PROJECT", encoding="utf-8")
+        (project / "test.txt").write_text("BEFORE", encoding="utf-8")
+        inbox = Queue()
+        tasks = Tasks(inbox, case == "cancel") if case in TASK_CASES else None
+        with relay(project, tasks) as server:
+            env = fixture(root, server.server_port, case == "timeout")
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                args = [cli, "--no-auto-update", "--trust", "--permission-mode", "default",
+                        "agent", "--no-leader", "--model", "localtest", "stdio"]
+                with subprocess.Popen(args, cwd=project, env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                    try:
+                        exercise(child, project, case, inbox, tasks)
+                    finally:
+                        child.terminate()
+                        try:
+                            child.wait(3)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+            finally:
+                if tasks:
+                    tasks.release.set()
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", default="grok", help="Grok Build 2 executable")
+    parser.add_argument("--case", choices=CASES, help="Run just one case")
+    args = parser.parse_args()
+    executable = shutil.which(args.cli)
+    if not executable:
+        parser.error("Grok Build CLI not found")
+    for scenario in ([args.case] if args.case else CASES):
+        run(os.path.abspath(executable), scenario)

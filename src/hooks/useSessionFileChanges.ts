@@ -9,8 +9,9 @@
  * Extracted from AppWorkbench (WP: knowledge hiding — the host only routes
  * writers and readers; the record shape and fallback are this hook's business).
  */
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
+  completedSessionChanges,
   EMPTY_SESSION_FILE_CHANGES,
   type SessionFileChange,
 } from "@/lib/sessionChanges";
@@ -20,13 +21,22 @@ export function useSessionFileChanges() {
     Record<string, SessionFileChange[]>
   >({});
 
+  // Keep provisional snapshots inside the event accumulator until ACP confirms
+  // success. Memoize only the requested lists, never scan inactive sessions.
+  const completed = useMemo(() => new WeakMap<SessionFileChange[], SessionFileChange[]>(), []);
   /** Changes recorded for a session; empty list when none recorded. */
   const changesFor = useCallback(
-    (sessionId: string | null | undefined): SessionFileChange[] =>
-      sessionId
-        ? (sessionChangesById[sessionId] ?? EMPTY_SESSION_FILE_CHANGES)
-        : EMPTY_SESSION_FILE_CHANGES,
-    [sessionChangesById],
+    (sessionId: string | null | undefined): SessionFileChange[] => {
+      const list = sessionId ? sessionChangesById[sessionId] : undefined;
+      if (!list) return EMPTY_SESSION_FILE_CHANGES;
+      let visible = completed.get(list);
+      if (!visible) {
+        visible = completedSessionChanges(list);
+        completed.set(list, visible);
+      }
+      return visible;
+    },
+    [sessionChangesById, completed],
   );
 
   return { sessionChangesById, setSessionChangesById, changesFor };

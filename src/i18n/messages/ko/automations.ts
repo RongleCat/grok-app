@@ -155,7 +155,7 @@ export const koAutomations = {
   "automations.confirmUnexpected.message": "대화에 일정 설정 “{title}”({frequency} · {time})이(가) 나타났습니다. 타이머가 아니라 목표나 상시 규칙만 설정한 경우 취소하세요. 확인하면 예약에 저장됩니다.",
   "automations.confirmUnexpected.confirm": "예약된 작업 만들기",
   "automations.confirmUnexpected.dismissed": "건너뜀 — 예약된 작업을 만들지 않았습니다",
-  "automations.emptySession": "이 세션에 아직 메시지가 없습니다(에이전트 연결이 실패했을 수 있음). 삭제하거나 새 대화를 시작하세요.",
+  "automations.emptySession": "아직 메시지가 없습니다. 메시지를 보내 대화를 이어가세요.",
   "automations.connectFailed": "예약된 작업이 에이전트에 연결하지 못했습니다: {detail}",
   "automations.msgTag": "예약됨",
   "mirror.connect": "기기 연결",

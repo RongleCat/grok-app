@@ -56,6 +56,10 @@ class SubagentStore {
     const sid =
       typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
     if (!sid) return;
+    if (payload.phase === "parent_closed") {
+      this.settle(sid);
+      return;
+    }
     const prev = this.bySession.get(sid) ?? [];
     const next = applySubagentEvent(prev, payload);
     if (next === prev) return;
@@ -64,12 +68,34 @@ class SubagentStore {
     this.bySession.delete(sid);
     this.bySession.set(sid, trimSubagentRuns(next, SUBAGENT_STORE_MAX_RUNS));
     while (this.bySession.size > SUBAGENT_STORE_MAX_SESSIONS) {
-      const oldest = this.bySession.keys().next().value;
+      const oldest =
+        Array.from(this.bySession).find(([, runs]) => runs.every((run) => run.finished))?.[0] ??
+        this.bySession.keys().next().value;
       if (oldest === undefined) break;
       this.bySession.delete(oldest);
     }
     this.rev += 1;
     for (const l of this.listeners) l();
+  }
+
+  /** Stop orphan spinners. An interrupted connection gives no terminal
+   * outcome. A later real finish is still authoritative for its counters. */
+  settle(sessionId: string, cancelled = false): void {
+    const runs = this.bySession.get(sessionId);
+    if (!runs?.some((run) => !run.finished)) return;
+    this.bySession.set(sessionId, runs.map((run) =>
+      run.finished ? run : {
+        ...run,
+        finished: true,
+        status: cancelled ? "cancelled" : null,
+      },
+    ));
+    this.rev += 1;
+    for (const l of this.listeners) l();
+  }
+
+  settleAll(): void {
+    for (const id of this.bySession.keys()) this.settle(id);
   }
 
   resetForTests(): void {

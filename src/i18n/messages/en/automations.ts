@@ -156,7 +156,7 @@ export const enAutomations = {
   "automations.confirmUnexpected.message": "A schedule config “{title}” ({frequency} · {time}) appeared in chat. If you only set a goal or standing rules — not a timer — cancel. Confirm to save it under Scheduled.",
   "automations.confirmUnexpected.confirm": "Create scheduled task",
   "automations.confirmUnexpected.dismissed": "Skipped — no scheduled task created",
-  "automations.emptySession": "No messages in this session yet (the agent may have failed to connect). Delete it or start a new chat.",
+  "automations.emptySession": "No messages yet. Send a message to continue.",
   "automations.connectFailed": "Scheduled task could not connect to the agent: {detail}",
   "automations.msgTag": "Scheduled",
   "mirror.connect": "Connect device",

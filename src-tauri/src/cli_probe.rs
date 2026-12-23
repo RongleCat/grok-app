@@ -398,7 +398,7 @@ fn which_grok_variants() -> Vec<PathBuf> {
     found
 }
 
-fn candidate_paths(manual: Option<&str>) -> Vec<PathBuf> {
+pub(crate) fn candidate_paths(manual: Option<&str>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 

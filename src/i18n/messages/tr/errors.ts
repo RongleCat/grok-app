@@ -30,6 +30,8 @@ export const trErrors = {
   "error.deck.authCustom.cause": "Etkin yol özel bir aktarıcı. Resmi tarayıcı girişi hatalı bir aktarıcı anahtarını düzeltmez. Anahtarı güncellemek için Sağlayıcılar'ı açın, Resmi'ye geçin ya da kanala Ping atın.",
   "error.deck.network.problem": "Ağ veya model sağlayıcı hatası",
   "error.deck.network.cause": "DNS/zaman aşımı, aktarıcıda 5xx hatası, yanlış temel URL ya da model kimliği kullanılamıyor. Kısıtlı ağlarda Ayarlar → Ağ altından vekil sunucu ayarlayın; kısa denemeler başarılı olsa da akış yine zaman aşımına uğrayabilir.",
+  "error.deck.declined.problem": "Model bu isteği reddetti",
+  "error.deck.declined.cause": "Sohbet kaydedildi. Başka bir soru sorabilirsiniz.",
   "error.deck.crash.problem": "Ajan süreci çöktü",
   "error.deck.crash.cause": "Ajan kapandı ya da protokol bozuldu. Sohbet geçmişi korunur; devam etmek için yeniden bağlanın.",
   "error.deck.quota.problem": "Ücretsiz kullanım sınırına ulaştınız.",

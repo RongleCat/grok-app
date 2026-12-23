@@ -484,6 +484,7 @@ export function SettingsPage({
   } = { section: sectionGate, tab: tabGate, onSection: onSectionGate, onBack: onBackGate, phoneLayout: phoneLayoutGate, labels: labelsGate, locale: localeGate, focusAnchorId: focusAnchorIdGate, prHubHighlightPr: prHubHighlightPrGate, onFocusAnchorConsumed: onFocusAnchorConsumedGate, ...rest } as SettingsPageProps;
 
   const [query, setQuery] = useState("");
+  const [searchIndex, setSearchIndex] = useState(0);
   const [settingsHint, setSettingsHint] = useState(() =>
     formatShortcutHint("settings"),
   );
@@ -1172,6 +1173,7 @@ export function SettingsPage({
   const jumpToHit = useCallback(
     (sectionId: SettingsSectionId, tab?: SettingsTabId, anchorId?: string) => {
       setQuery("");
+      setSearchIndex(0);
       navigateTo(sectionId, tab ?? defaultTabFor(sectionId), anchorId ?? null);
     },
     [navigateTo],
@@ -1871,7 +1873,37 @@ export function SettingsPage({
           <IconSearch size={14} />
           <input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            role="combobox"
+            aria-expanded={searchHits.length > 0}
+            aria-autocomplete="list"
+            aria-controls={searchHits.length ? "settings-search-results" : undefined}
+            aria-activedescendant={searchHits[searchIndex] ? `setting-hit-${searchIndex}` : undefined}
+            onChange={(event) => {
+              setSearchIndex(0);
+              setQuery(event.target.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearchIndex(0);
+                setQuery("");
+                return;
+              }
+              if (!searchHits.length) return;
+              if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                event.preventDefault();
+                const index = nextIndex(Math.min(searchHits.length, 12), searchIndex,
+                  event.key === "ArrowDown" ? "next" : "prev");
+                setSearchIndex(index);
+                document.getElementById(`setting-hit-${index}`)?.scrollIntoView?.({ block: "nearest" });
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                const { entry } = searchHits[searchIndex] ?? searchHits[0];
+                jumpToHit(entry.section, entry.tab, entry.anchorId);
+              }
+            }}
             placeholder={t("settings.searchPlaceholder")}
             aria-label={t("settings.searchPlaceholder")}
           />
@@ -1896,13 +1928,15 @@ export function SettingsPage({
         ) : null}
 
         {searchHits.length > 0 ? (
-          <div className="settings-page__search-hits" role="listbox" aria-label={t("settings.searchResults")}>
+          <div id="settings-search-results" className="settings-page__search-hits" role="listbox" aria-label={t("settings.searchResults")}>
             <div className="settings-page__group-label">
               {t("settings.searchResults")}
             </div>
-            {searchHits.slice(0, 12).map((hit) => (
+            {searchHits.slice(0, 12).map((hit, index) => (
               <button
                 key={hit.entry.id}
+                id={`setting-hit-${index}`}
+                aria-selected={index === searchIndex}
                 type="button"
                 role="option"
                 className="settings-page__search-hit"

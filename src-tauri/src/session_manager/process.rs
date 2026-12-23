@@ -973,7 +973,8 @@ impl SessionManager {
     ) -> Result<bool, AgentError> {
         // Live focus already on target with a living ACP.
         if self.inner.lock().as_ref().is_some_and(|s| {
-            s.app_session_id == target_sid && s.acp.as_ref().is_some_and(|c| c.is_alive())
+            s.app_session_id == target_sid
+                && (s.backend == "mock_acp" || s.acp.as_ref().is_some_and(|c| c.is_alive()))
         }) {
             return Ok(true);
         }
@@ -1042,6 +1043,7 @@ impl SessionManager {
                 let oldest_pid = parked
                     .values()
                     .filter(|p| !process_recycle_is_blocked(&p.process_id, &protected_process_ids))
+                    .filter(|p| !p.acp.has_active_subagents())
                     .min_by_key(|p| p.last_activity)
                     .map(|p| p.process_id.clone());
                 match oldest_pid {
@@ -1296,9 +1298,10 @@ impl SessionManager {
             let mut expired: Vec<(String, Vec<ParkedAgent>)> = Vec::new();
             for (pid, entries) in groups {
                 if !process_recycle_is_blocked(&pid, &protected_process_ids)
-                    && entries
-                        .iter()
-                        .all(|p| is_idle_expired(p.last_activity, idle_mins, now))
+                    && entries.iter().all(|p| {
+                        !p.acp.has_active_subagents()
+                            && is_idle_expired(p.last_activity, idle_mins, now)
+                    })
                 {
                     expired.push((pid, entries));
                 } else {
@@ -1331,7 +1334,9 @@ impl SessionManager {
                 let idle = is_idle_expired(s.last_activity, idle_mins, now);
                 let ready_idle = matches!(s.fsm.state(), SessionState::Ready)
                     && !Self::live_session_is_busy(s)
-                    && s.acp.as_ref().is_some_and(|c| c.is_alive());
+                    && s.acp
+                        .as_ref()
+                        .is_some_and(|c| c.is_alive() && !c.has_active_subagents());
                 if idle && ready_idle {
                     Some((s.app_session_id.clone(), s.process_id.clone()))
                 } else {
@@ -1370,7 +1375,9 @@ impl SessionManager {
                     let idle = is_idle_expired(s.last_activity, idle_mins, now);
                     let ready_idle = matches!(s.fsm.state(), SessionState::Ready)
                         && !Self::live_session_is_busy(s)
-                        && s.acp.as_ref().is_some_and(|c| c.is_alive());
+                        && s.acp
+                            .as_ref()
+                            .is_some_and(|c| c.is_alive() && !c.has_active_subagents());
                     if idle && ready_idle {
                         if let Some(acp) = s.acp.take() {
                             s.fsm.soft_disconnect();

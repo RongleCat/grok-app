@@ -13,17 +13,19 @@
 
 #![cfg(windows)]
 
+mod memory;
+pub use memory::on_main_focus;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindow};
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2ProcessFailedEventArgs, ICoreWebView2ProcessFailedEventArgs2,
-        ICoreWebView2ProcessFailedEventHandler, COREWEBVIEW2_PROCESS_FAILED_KIND,
-        COREWEBVIEW2_PROCESS_FAILED_REASON,
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_REASON,
     },
     ProcessFailedEventHandler,
 };
@@ -31,7 +33,8 @@ use windows::core::Interface;
 
 use crate::webview_recovery::{
     action_for, blocks_exit_for_rebuild, classify_kind, logical_px, logical_signed_px,
-    recovery_log_line, restored_url, BudgetDecision, RecoveryAction, RecoveryBudget, RestoredUrl,
+    recovery_log_line, restored_url, BudgetDecision, LiveHooks, RecoveryAction, RecoveryBudget,
+    RestoredUrl,
 };
 
 static HOLD: AtomicUsize = AtomicUsize::new(0);
@@ -39,9 +42,9 @@ static BUDGETS: Mutex<Option<HashMap<String, RecoveryBudget>>> = Mutex::new(None
 static PENDING: Mutex<Option<HashMap<String, Option<WindowSnapshot>>>> = Mutex::new(None);
 
 thread_local! {
-    static HANDLERS: RefCell<Vec<ICoreWebView2ProcessFailedEventHandler>> =
-        const { RefCell::new(Vec::new()) };
-    static INSTALLED: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+    // WebView2 owns registered COM handlers. Keeping another strong reference
+    // here pinned every closed window's callback and AppHandle for process life.
+    static INSTALLED: RefCell<LiveHooks> = RefCell::new(LiveHooks::default());
 }
 
 #[derive(Clone)]
@@ -88,7 +91,14 @@ pub fn install(webview: &tauri::Webview) {
 /// The HWND is gone. Build the replacement on a later event-loop turn.
 /// Creating it inside this callback re-enters wry's window map borrow.
 pub fn on_window_destroyed(app: &AppHandle, label: &str) {
+    INSTALLED.with(|hooks| hooks.borrow_mut().forget_window(label));
+    if label == "main" {
+        memory::invalidate_focus();
+    }
     if !is_pending(label) {
+        if let Some(budgets) = BUDGETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            budgets.remove(label);
+        }
         return;
     }
     let snap = take_snapshot(label);
@@ -125,14 +135,17 @@ fn attach(
         }
     };
     let ptr = core.as_raw() as usize;
-    let already =
-        INSTALLED.with(|installed| installed.borrow().get(&webview_label).copied() == Some(ptr));
+    let already = INSTALLED.with(|hooks| hooks.borrow_mut().contains(&webview_label, ptr));
     if already {
         return;
     }
 
+    let lifetime = Arc::new(());
+    let captured = lifetime.clone();
+    let target = window_label.clone();
     let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
-        on_process_failed(&app, &window_label, sender, args);
+        let _alive = &captured;
+        on_process_failed(&app, &target, sender, args);
         Ok(())
     }));
     let mut token = 0i64;
@@ -145,10 +158,14 @@ fn attach(
         );
         return;
     }
-    INSTALLED.with(|installed| {
-        installed.borrow_mut().insert(webview_label, ptr);
+    if window_label == "main" && webview_label == "main" {
+        memory::observe_browser(&core, Arc::downgrade(&lifetime));
+    }
+    INSTALLED.with(|hooks| {
+        hooks
+            .borrow_mut()
+            .install(window_label, webview_label, ptr, &lifetime);
     });
-    HANDLERS.with(|handlers| handlers.borrow_mut().push(handler));
 }
 
 fn on_process_failed(

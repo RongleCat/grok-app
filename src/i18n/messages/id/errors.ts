@@ -30,6 +30,8 @@ export const idErrors = {
   "error.deck.authCustom.cause": "Rute aktif adalah relai kustom. Masuk peramban resmi tidak memperbaiki kunci relai yang buruk. Buka Penyedia untuk memperbarui kunci, beralih ke Resmi, atau Ping saluran.",
   "error.deck.network.problem": "Galat jaringan atau penyedia model",
   "error.deck.network.cause": "DNS/waktu habis, relai 5xx, base URL salah, atau id model tidak tersedia. Pada jaringan terbatas, atur proksi di Pengaturan → Jaringan.",
+  "error.deck.declined.problem": "Model menolak permintaan ini",
+  "error.deck.declined.cause": "Percakapan tersimpan. Anda dapat mengajukan pertanyaan lain.",
   "error.deck.crash.problem": "Proses agen mengalami crash",
   "error.deck.crash.cause": "Agen keluar atau protokolnya rusak. Riwayat obrolan tetap tersimpan; sambungkan ulang untuk melanjutkan.",
   "error.deck.quota.problem": "Anda mencapai batas pemakaian gratis.",

@@ -155,7 +155,7 @@ export const itAutomations = {
   "automations.confirmUnexpected.message": "Una configurazione di pianificazione «{title}» ({frequency} · {time}) è comparsa in chat. Se hai solo impostato un obiettivo o regole permanenti — non un timer — annulla. Conferma per salvarla in Pianificate.",
   "automations.confirmUnexpected.confirm": "Crea attività pianificata",
   "automations.confirmUnexpected.dismissed": "Saltata — nessuna attività pianificata creata",
-  "automations.emptySession": "Ancora nessun messaggio in questa sessione (l’agente potrebbe non essersi connesso). Eliminala o avvia una nuova chat.",
+  "automations.emptySession": "Nessun messaggio. Invia un messaggio per continuare.",
   "automations.connectFailed": "L’attività pianificata non ha potuto connettersi all’agente: {detail}",
   "automations.msgTag": "Pianificata",
   "mirror.connect": "Collega dispositivo",

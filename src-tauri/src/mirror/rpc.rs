@@ -88,10 +88,16 @@ pub async fn dispatch(
         "session.messages" => {
             let id = param_string(&params, &["sessionId", "session_id", "id"])
                 .ok_or_else(|| RpcError::bad_params("sessionId required"))?;
-            // Same as desktop `session_messages`: recover missing assistant bodies
-            // and backfill user attachment cards from agent chat_history.
-            let _ = crate::cli_sessions::try_reconcile_linked_session(&id);
-            let msgs = store::load_messages(&id);
+            // Same blocking pool, fast switch and conditional reads as desktop.
+            // The first poll explicitly sends an empty revision.
+            let reconcile = params.get("reconcile").and_then(Value::as_bool);
+            let known = params
+                .get("knownRevision")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let msgs = crate::commands::session_messages(id, reconcile, known)
+                .await
+                .map_err(RpcError::host)?;
             Ok(serde_json::to_value(msgs).map_err(|e| RpcError::host(e.to_string()))?)
         }
         "session.getState" => {
@@ -139,7 +145,9 @@ pub async fn dispatch(
             }))
         }
         "models.list" => {
-            let models = crate::models_catalog::list_available_models();
+            let models = crate::models_catalog::list_for_menu()
+                .await
+                .map_err(RpcError::host)?;
             Ok(serde_json::to_value(models).map_err(|e| RpcError::host(e.to_string()))?)
         }
         "composer.prefsResolve" => {

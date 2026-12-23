@@ -30,7 +30,7 @@ import {
 } from "@/lib/floatingMenu";
 import { OPEN_PRESENCE_MS, useOpenPresence } from "@/lib/openPresence";
 import type { AccountStatus, CustomProvider, SavedAccount } from "@/lib/api";
-import { formatQuotaResetTime } from "@/lib/accountUi";
+import { formatQuotaResetTime, supportsSavedAccounts } from "@/lib/accountUi";
 import {
   formatQuotaRemainLabel,
   resolveQuotaPercents,
@@ -168,7 +168,7 @@ export function UserMenu({
   accountBusy,
   officialQuota = null,
   providerBalance = null,
-  savedAccounts = [],
+  savedAccounts: snapshots = [],
   activeAccountId = null,
   accountQuotas = {},
   onSwitchAccount,
@@ -181,6 +181,7 @@ export function UserMenu({
   onLogout,
   children,
 }: UserMenuProps) {
+  const savedAccounts = supportsSavedAccounts(account) ? snapshots : [];
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);

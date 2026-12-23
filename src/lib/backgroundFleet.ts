@@ -352,7 +352,24 @@ export function fleetToolsFromMessages(messages: readonly ChatMessage[]): FleetT
     }
     byId.set(rec.id, mergeRec(prev, rec));
   };
+  let turnStart = 0;
   for (const message of messages) {
+    if (message.role === "user") turnStart = order.length;
+    // A cancelled 2.x prompt can omit the terminal tool_call_update and
+    // never report a child id on foreground spawns. Do not match by title or
+    // sibling order. Detached children have their own completion signal.
+    if (message.marker === "turn_cancelled" || message.marker === "turn_end") {
+      for (let i = turnStart; i < order.length; i += 1) {
+        const tool = byId.get(order[i]!);
+        if (tool && isSpawnName(tool.name) && tool.hint?.background !== true &&
+            !/subagent started in background/i.test(tool.output || "") &&
+            runningStatus(tool.status, tool.streaming)) {
+          tool.status = "cancelled";
+          tool.streaming = false;
+        }
+      }
+      turnStart = order.length;
+    }
     put(fromMessage(message));
     if (message.role !== "assistant" || !message.segments) continue;
     for (const seg of message.segments) {
@@ -592,7 +609,18 @@ function applyWireEvent(
     const link = shellLink(snap, body);
     if (!link.id) return;
     adoptTaskId(rows, link.toolCallId, link.taskId);
-    putShell(rows, link.id, snap, nextSeq, "completed");
+    // An id-only completion can refer back to the original tool after a
+    // task id was assigned. Resolve that exact alias in this chat only.
+    let id = link.id;
+    if (link.toolCallId && !link.taskId && !rows.has(id)) {
+      for (const row of rows.values()) {
+        if (row.kind === "shell" && row.toolCallId === link.toolCallId) {
+          id = row.id;
+          break;
+        }
+      }
+    }
+    putShell(rows, id, snap, nextSeq, "completed");
   }
 }
 

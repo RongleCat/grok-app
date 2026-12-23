@@ -16,6 +16,17 @@ import {
 } from "./formatCompactCount";
 import { intlLocale, isTightScript } from "@/i18n";
 
+/**
+ * Saved profiles belong to the 1.x auth.json store. Unified CLI identity
+ * comes from whoami, even when signed out. A failed whoami can leave only
+ * the billing source marker. isUnifiedBillingUser also occurs on 1.x.
+ */
+export function supportsSavedAccounts(status: AccountStatus | null): boolean {
+  return !!status &&
+    status.profile?.authMode !== "unified" &&
+    status.billing?.source !== "unified";
+}
+
 export function accountDisplayName(
   profile: AccountProfile,
   fallback = "Local",
