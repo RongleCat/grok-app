@@ -190,10 +190,14 @@ foreach ($rdn in 'C=US','ST=Texas','L=Bastrop','O=X Corp.','CN=X Corp.') {
     if ($rdns -cnotcontains $rdn) { exit 1 }
 }
 exit 0"#;
-    let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows system root")?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = tokio::process::Command::new(exe);
+    // Launching from pwsh 7 can leave PSModulePath pointing to incompatible
+    // modules. Use only the inbox modules matching this PowerShell process.
+    let ps_home =
+        PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows system root")?)
+            .join(r"System32\WindowsPowerShell\v1.0");
+    let mut cmd = tokio::process::Command::new(ps_home.join("powershell.exe"));
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PSModulePath", ps_home.join("Modules"))
         .env("GROK_INSTALL_STAGE", path)
         .kill_on_drop(true);
     crate::process_util::apply_no_window_tokio(&mut cmd);
