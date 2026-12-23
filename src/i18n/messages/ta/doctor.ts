@@ -18,8 +18,6 @@ export const taDoctor = {
   "setup.cli.path": "பாதை: {path}",
   "setup.cli.missing": "Grok Build கிடைக்கவில்லை",
   "setup.install": "Grok Build ஐ நிறுவு",
-  "setup.installUnverified": "செக்சம் இல்லாமல் நிறுவு",
-  "setup.checksumMissingHint": "அதிகாரப்பூர்வ கண்ணாடியில் வெளியிடப்பட்ட SHA-256 இல்லை. நீங்கள் HTTPS அனுமதிப்பட்டியல் + பைனரி சோதனைகள் மூலம் நிறுவலாம் அல்லது ஷெல் கட்டளையைப் பயன்படுத்தலாம் / உள்ளூர் பைனரியைத் தேர்ந்தெடுக்கலாம்.",
   "setup.installing": "நிறுவுகிறது…",
   "setup.recheck": "ஏற்கனவே நிறுவப்பட்டது - மீண்டும் சரிபார்க்கவும்",
   "setup.pickBinary": "உள்ளூர் பைனரியைத் தேர்ந்தெடு…",

@@ -93,8 +93,6 @@ export const idSettings = {
   "settings.clearWorkspaceMemoryDone": "Memori ruang kerja dihapus",
   "settings.codebaseIndexingDesc": "Tampilan jujur `[features].codebase_indexing` Grok Build di config.toml GROK_HOME aktif (0.2.117+). Pengindeksan **graf** kode untuk pencarian/navigasi kode — bukan embedding memori. Kunci yang hilang tetap belum diatur (bawaan CLI aktif). Agent-home mandiri dapat menulis bool + respawn lunak; mode bersama hanya-baca. Bentuk non-bool (glob) tetap kustom hanya-baca. Gagal lunak saat CLI diketahui lebih lama.",
   "settings.codebaseSearchDesc": "Cari proyek aktif menurut jalur/nama berkas dan/atau isi berkas. Host memakai ripgrep jika tersedia, jika tidak berjalan terbatas. Dicakup jalur ke proyek tepercaya — hanya kata kunci; tidak pernah mengada-ada embedding atau hasil graf kode CLI.",
-  "settings.allowUnverifiedCli": "Izinkan instal CLI tidak terverifikasi",
-  "settings.allowUnverifiedCliDesc": "Cermin resmi sering menghilangkan sidecar SHA-256; checksum yang hilang diizinkan secara bawaan (daftar izinkan HTTPS + probe biner). Aktifkan ini untuk menginstal bahkan saat GROK_CLI_REQUIRE_CHECKSUM=1. Checksum yang tidak cocok selalu gagal.",
   "settings.cliChecksumVerified": "checksum instal terakhir OK",
   "settings.cliChecksumUnverified": "instal terakhir tidak terverifikasi",
   "settings.cliPath": "Jalur CLI",

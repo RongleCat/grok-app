@@ -155,6 +155,29 @@ describe("settingsCatalog", () => {
     }
   });
 
+  it("keeps agent CLI switches searchable independently of translated help text", () => {
+    for (const [id, queries] of [
+      ["maxAgentTurns", ["--max-turns"]],
+      ["backgroundWaitPolicy", ["--background-wait-timeout", "--no-wait-for-background"]],
+      ["preferredAgent", ["--agent", "Agent 定义", "Agent 定義"]],
+      ["agentProfilePath", ["--agent-profile", "Agent profile 文件", "Agent profile 檔案"]],
+      ["agentsJson", ["--agents"]],
+      ["experimentalMemory", ["--experimental-memory", "--no-memory", "GROK_MEMORY"]],
+      ["subagents", ["--no-subagents"]],
+      ["plan", ["--no-plan"]],
+      ["disableWebSearch", ["--disable-web-search"]],
+      ["noAskUser", ["--no-ask-user"]],
+      ["allowedTools", ["--tools"]],
+      ["disallowedTools", ["--disallowed-tools"]],
+      ["useLeader", ["--leader", "--no-leader"]],
+    ] as const) {
+      for (const query of queries) {
+        const entries = searchSettingsEntries(query, () => "").map((hit) => hit.entry.id);
+        expect(entries, query).toContain(`general.${id}`);
+      }
+    }
+  });
+
   it("registers the output motion switch on appearance → interface", () => {
     const entry = SETTINGS_ENTRIES.find(
       (e) => e.id === "appearance.outputMotion",

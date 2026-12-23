@@ -18,8 +18,6 @@ export const filDoctor = {
   "setup.cli.path": "Path: {path}",
   "setup.cli.missing": "Hindi nahanap ang Grok Build",
   "setup.install": "I-install ang Grok Build",
-  "setup.installUnverified": "I-install nang walang checksum",
-  "setup.checksumMissingHint": "Walang nai-publish na SHA-256 ang opisyal na mirror. Puwede kang mag-install gamit ang HTTPS allowlist + binary check, o gamitin ang shell command / pumili ng lokal na binary.",
   "setup.installing": "Ini-install…",
   "setup.recheck": "Naka-install na — i-check ulit",
   "setup.pickBinary": "Pumili ng lokal na binary…",

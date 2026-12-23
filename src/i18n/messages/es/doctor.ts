@@ -18,8 +18,6 @@ export const esDoctor = {
   "setup.cli.path": "Ruta: {path}",
   "setup.cli.missing": "No se encontró Grok Build",
   "setup.install": "Instalar Grok Build",
-  "setup.installUnverified": "Instalar sin suma de comprobación",
-  "setup.checksumMissingHint": "El espejo oficial no tiene SHA-256 publicado. Puedes instalar con lista HTTPS permitida + comprobaciones del binario, o usar el comando de shell / elegir un binario local.",
   "setup.installing": "Instalando…",
   "setup.recheck": "Ya está instalado — volver a comprobar",
   "setup.pickBinary": "Elegir binario local…",

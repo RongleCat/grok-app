@@ -18,8 +18,6 @@ export const ptBRDoctor = {
   "setup.cli.path": "Caminho: {path}",
   "setup.cli.missing": "Grok Build não encontrado",
   "setup.install": "Instalar o Grok Build",
-  "setup.installUnverified": "Instalar sem checksum",
-  "setup.checksumMissingHint": "O mirror oficial não tem SHA-256 publicado. Você pode instalar com allowlist HTTPS + checagens do binário, ou usar o comando do shell / escolher um binário local.",
   "setup.installing": "Instalando…",
   "setup.recheck": "Já instalado — verificar de novo",
   "setup.pickBinary": "Escolher binário local…",

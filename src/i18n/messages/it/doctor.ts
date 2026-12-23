@@ -18,8 +18,6 @@ export const itDoctor = {
   "setup.cli.path": "Percorso: {path}",
   "setup.cli.missing": "Grok Build non trovato",
   "setup.install": "Installa Grok Build",
-  "setup.installUnverified": "Installa senza checksum",
-  "setup.checksumMissingHint": "Il mirror ufficiale non ha uno SHA-256 pubblicato. Puoi installare con allowlist HTTPS + controlli del binario, oppure usare il comando shell / scegliere un binario locale.",
   "setup.installing": "Installazione…",
   "setup.recheck": "Già installato — ricontrolla",
   "setup.pickBinary": "Scegli binario locale…",

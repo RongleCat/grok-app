@@ -93,8 +93,6 @@ export const filSettings = {
   "settings.clearWorkspaceMemoryDone": "Na-clear ang memorya ng workspace",
   "settings.codebaseIndexingDesc": "Tapat na view ng Grok Build `[features].codebase_indexing` sa aktibong GROK_HOME config.toml (0.2.117+). Code **graph** indexing para sa search/code-nav — hindi memory embeddings. Nanatiling unset ang nawawalang key (naka-on ang default ng CLI). Puwedeng magsulat ng bool + soft-respawn ang independent agent-home; read-only ang shared mode. Read-only custom ang mga hindi bool na form (glob). Soft-fail kapag kilalang mas luma ang CLI.",
   "settings.codebaseSearchDesc": "Hanapin ang aktibong proyekto ayon sa path/pangalan ng file at/o nilalaman ng file. Gumagamit ang host ng ripgrep kapag available, kung hindi ay naka-cap na walk. Path-scoped sa pinagkakatiwalaang proyekto — keyword lang; hindi kailanman gumagawa ng embeddings o resulta ng CLI code-graph.",
-  "settings.allowUnverifiedCli": "Payagan ang hindi na-verify na install ng CLI",
-  "settings.allowUnverifiedCliDesc": "Madalas alisin ng mga opisyal na mirror ang SHA-256 sidecar; pinapayagan bilang default ang nawawalang checksum (HTTPS allowlist + binary probe). I-on ito para mag-install kahit naka-GROK_CLI_REQUIRE_CHECKSUM=1. Palaging nabibigo ang hindi tugmang checksum.",
   "settings.cliChecksumVerified": "OK ang checksum ng huling install",
   "settings.cliChecksumUnverified": "hindi na-verify ang huling install",
   "settings.cliPath": "Path ng CLI",

@@ -18,8 +18,6 @@ export const ukDoctor = {
   "setup.cli.path": "Шлях: {path}",
   "setup.cli.missing": "Grok Build не знайдено",
   "setup.install": "Установити Grok Build",
-  "setup.installUnverified": "Установити без контрольної суми",
-  "setup.checksumMissingHint": "Офіційне дзеркало не публікує SHA-256. Можна встановити зі списком дозволених HTTPS + перевірками бінарника або скористатися командою оболонки / вибрати локальний бінарник.",
   "setup.installing": "Встановлення…",
   "setup.recheck": "Уже встановлено — перевірити знову",
   "setup.pickBinary": "Вибрати локальний бінарник…",

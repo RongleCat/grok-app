@@ -18,8 +18,6 @@ export const deDoctor = {
   "setup.cli.path": "Pfad: {path}",
   "setup.cli.missing": "Grok Build nicht gefunden",
   "setup.install": "Grok Build installieren",
-  "setup.installUnverified": "Ohne Prüfsumme installieren",
-  "setup.checksumMissingHint": "Der offizielle Spiegel hat kein veröffentlichtes SHA-256. Du kannst mit HTTPS-Allowlist + Binärprüfungen installieren oder den Shell-Befehl / lokale Binärdatei wählen.",
   "setup.installing": "Installieren…",
   "setup.recheck": "Bereits installiert — erneut prüfen",
   "setup.pickBinary": "Lokale Binärdatei wählen…",

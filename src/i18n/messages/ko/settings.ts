@@ -93,8 +93,6 @@ export const koSettings = {
   "settings.clearWorkspaceMemoryDone": "작업 공간 메모리를 지웠습니다",
   "settings.codebaseIndexingDesc": "활성 GROK_HOME config.toml의 Grok Build `[features].codebase_indexing`에 대한 정직한 보기입니다(0.2.117+). 검색/코드 탐색용 코드 **그래프** 인덱싱이며 메모리 임베딩이 아닙니다. 없는 키는 미설정으로 유지됩니다(CLI 기본 켜짐). 독립 agent-home은 bool을 쓰고 소프트 재시작할 수 있으며, 공유 모드는 읽기 전용입니다. 비 bool 형태(글롭)는 읽기 전용 사용자 지정으로 유지됩니다. CLI가 더 오래된 것으로 알려지면 소프트 실패합니다.",
   "settings.codebaseSearchDesc": "파일 경로/이름 및/또는 파일 내용으로 활성 프로젝트를 검색합니다. 가능하면 호스트가 ripgrep을 쓰고, 아니면 제한된 walk를 씁니다. 신뢰된 프로젝트로 경로가 범위가 지정됩니다 — 키워드만이며 임베딩이나 CLI 코드 그래프 결과를 만들어 내지 않습니다.",
-  "settings.allowUnverifiedCli": "검증되지 않은 CLI 설치 허용",
-  "settings.allowUnverifiedCliDesc": "공식 미러는 SHA-256 sidecar를 자주 생략합니다. 없는 체크섬은 기본적으로 허용됩니다(HTTPS 허용 목록 + 바이너리 프로브). GROK_CLI_REQUIRE_CHECKSUM=1일 때도 설치하려면 이 항목을 켜세요. 일치하지 않는 체크섬은 항상 실패합니다.",
   "settings.cliChecksumVerified": "마지막 설치 체크섬 정상",
   "settings.cliChecksumUnverified": "마지막 설치 미검증",
   "settings.cliPath": "CLI 경로",

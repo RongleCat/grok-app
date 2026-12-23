@@ -18,8 +18,6 @@ export const enDoctor = {
   "setup.cli.path": "Path: {path}",
   "setup.cli.missing": "Grok Build not found",
   "setup.install": "Install Grok Build",
-  "setup.installUnverified": "Install without checksum",
-  "setup.checksumMissingHint": "The official mirror has no published SHA-256. You can install with HTTPS allowlist + binary checks, or use the shell command / pick a local binary.",
   "setup.installing": "Installing…",
   "setup.recheck": "Already installed — recheck",
   "setup.pickBinary": "Choose local binary…",

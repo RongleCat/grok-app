@@ -18,8 +18,6 @@ export const koDoctor = {
   "setup.cli.path": "경로: {path}",
   "setup.cli.missing": "Grok Build를 찾을 수 없습니다",
   "setup.install": "Grok Build 설치",
-  "setup.installUnverified": "체크섬 없이 설치",
-  "setup.checksumMissingHint": "공식 미러에 게시된 SHA-256이 없습니다. HTTPS 허용 목록 + 바이너리 검사로 설치하거나, 셸 명령을 쓰거나 로컬 바이너리를 선택하세요.",
   "setup.installing": "설치 중…",
   "setup.recheck": "이미 설치됨 — 다시 확인",
   "setup.pickBinary": "로컬 바이너리 선택…",

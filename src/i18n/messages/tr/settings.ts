@@ -116,8 +116,6 @@ export const trSettings = {
   "settings.clearWorkspaceMemoryDone": "Çalışma alanı hafızası temizlendi",
   "settings.codebaseIndexingDesc": "Etkin GROK_HOME config.toml içindeki Grok Build `[features].codebase_indexing` ayarının gerçek görünümü (0.2.117+). Arama/kod gezinme için kod **grafiği** dizinlemesidir, hafıza gömmesi değildir. Eksik anahtar ayarsız kalır (CLI varsayılanı açık). Bağımsız ajan dizini bool yazıp yumuşak yeniden başlatabilir; paylaşımlı mod salt okunurdur. Bool olmayan biçimler (glob'lar) salt okunur özel değer olarak kalır. CLI'nin eski olduğu biliniyorsa sessizce atlanır.",
   "settings.codebaseSearchDesc": "Etkin projede dosya yolu/adı ve/veya dosya içeriğine göre arayın. Varsa ripgrep, yoksa sınırlı bir tarama kullanılır. Güvenilen projeyle sınırlıdır; yalnızca anahtar kelime, asla gömme ya da CLI kod grafiği sonucu uydurmaz.",
-  "settings.allowUnverifiedCli": "Doğrulanmamış CLI kurulumuna izin ver",
-  "settings.allowUnverifiedCliDesc": "Resmî aynalar çoğu zaman SHA-256 dosyalarını içermez; eksik sağlama toplamlarına varsayılan olarak izin verilir (HTTPS izin listesi + program denemesi). GROK_CLI_REQUIRE_CHECKSUM=1 olsa bile kurmak için bunu açın. Uyuşmayan sağlama toplamı her zaman başarısız olur.",
   "settings.cliChecksumVerified": "son kurulumun sağlama toplamı tamam",
   "settings.cliChecksumUnverified": "son kurulum doğrulanmadı",
   "settings.cliPath": "CLI yolu",

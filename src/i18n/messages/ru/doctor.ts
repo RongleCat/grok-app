@@ -18,8 +18,6 @@ export const ruDoctor = {
   "setup.cli.path": "Путь: {path}",
   "setup.cli.missing": "Grok Build не найден",
   "setup.install": "Установить Grok Build",
-  "setup.installUnverified": "Установить без контрольной суммы",
-  "setup.checksumMissingHint": "На официальном зеркале не опубликована SHA-256. Можно установить через HTTPS allowlist + проверку бинарного файла либо использовать команду оболочки/выбрать локальный бинарный файл.",
   "setup.installing": "Установка…",
   "setup.recheck": "Уже установлен — проверить снова",
   "setup.pickBinary": "Выбрать локальный бинарный файл…",

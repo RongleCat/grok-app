@@ -18,8 +18,6 @@ export const jaDoctor = {
   "setup.cli.path": "パス: {path}",
   "setup.cli.missing": "Grok Build が見つかりません",
   "setup.install": "Grok Build をインストール",
-  "setup.installUnverified": "チェックサムなしでインストール",
-  "setup.checksumMissingHint": "公式ミラーに公開 SHA-256 がありません。HTTPS 許可リスト + バイナリ検査でインストールするか、シェルコマンド / ローカルバイナリを選んでください。",
   "setup.installing": "インストール中…",
   "setup.recheck": "既にインストール済み — 再確認",
   "setup.pickBinary": "ローカルバイナリを選ぶ…",

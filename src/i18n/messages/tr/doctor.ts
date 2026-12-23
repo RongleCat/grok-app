@@ -18,8 +18,6 @@ export const trDoctor = {
   "setup.cli.path": "Yol: {path}",
   "setup.cli.missing": "Grok Build bulunamadı",
   "setup.install": "Grok Build'i kur",
-  "setup.installUnverified": "Sağlama toplamı olmadan kur",
-  "setup.checksumMissingHint": "Resmî yansıda yayınlanmış SHA-256 yok. HTTPS izin listesi + program denetimleriyle kurabilir ya da kabuk komutunu kullanabilir / yerel bir program seçebilirsiniz.",
   "setup.installing": "Kuruluyor…",
   "setup.recheck": "Zaten kurulu; yeniden denetle",
   "setup.pickBinary": "Yerel program seç…",

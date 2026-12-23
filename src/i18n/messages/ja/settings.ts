@@ -93,8 +93,6 @@ export const jaSettings = {
   "settings.clearWorkspaceMemoryDone": "ワークスペースメモリを消去しました",
   "settings.codebaseIndexingDesc": "アクティブ GROK_HOME の config.toml にある Grok Build `[features].codebase_indexing` の正直な表示（0.2.117+）。検索 / コードナビ用のコード**グラフ**インデックス — メモリ埋め込みではありません。欠けたキーは未設定のまま（CLI 既定オン）。独立エージェントホームは bool を書いてソフト再起動できます。共有モードは読み取り専用。非 bool 形式（glob）は読み取り専用カスタムのまま。CLI が古いと分かっているときはソフトフェイルします。",
   "settings.codebaseSearchDesc": "アクティブプロジェクトをファイルパス / 名前および / またはファイル本文で検索します。ホストは使えるとき ripgrep、なければ上限付き walk を使います。信頼したプロジェクトにパス範囲限定 — キーワードのみ。埋め込みや CLI コードグラフ結果は捏造しません。",
-  "settings.allowUnverifiedCli": "未検証の CLI インストールを許可",
-  "settings.allowUnverifiedCliDesc": "公式ミラーは SHA-256 サイドカーを省略することが多く、欠けたチェックサムは既定で許可します（HTTPS 許可リスト + バイナリ検査）。GROK_CLI_REQUIRE_CHECKSUM=1 のときでもインストールするにはこれをオンにしてください。不一致のチェックサムは常に失敗します。",
   "settings.cliChecksumVerified": "前回のインストールチェックサム OK",
   "settings.cliChecksumUnverified": "前回のインストールは未検証",
   "settings.cliPath": "CLI パス",

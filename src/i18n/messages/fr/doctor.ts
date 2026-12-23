@@ -18,8 +18,6 @@ export const frDoctor = {
   "setup.cli.path": "Chemin : {path}",
   "setup.cli.missing": "Grok Build introuvable",
   "setup.install": "Installer Grok Build",
-  "setup.installUnverified": "Installer sans somme de contrôle",
-  "setup.checksumMissingHint": "Le miroir officiel n’a pas de SHA-256 publié. Vous pouvez installer avec liste HTTPS + contrôles du binaire, ou utiliser la commande shell / choisir un binaire local.",
   "setup.installing": "Installation…",
   "setup.recheck": "Déjà installé — revérifier",
   "setup.pickBinary": "Choisir un binaire local…",

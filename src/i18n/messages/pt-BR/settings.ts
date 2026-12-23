@@ -93,8 +93,6 @@ export const ptBRSettings = {
   "settings.clearWorkspaceMemoryDone": "Memória do espaço de trabalho limpa",
   "settings.codebaseIndexingDesc": "Visão honesta de `[features].codebase_indexing` do Grok Build no config.toml do GROK_HOME ativo (0.2.117+). Indexação de **grafo** de código para busca/navegação — não embeddings de memória. A chave ausente permanece indefinida (padrão da CLI ligado). O agent-home independente pode gravar um bool + respawn suave; o modo compartilhado é somente leitura. Formas não bool (globs) permanecem personalizadas somente leitura. Falha suave quando a CLI é conhecida como mais antiga.",
   "settings.codebaseSearchDesc": "Busque o projeto ativo por caminho/nome de arquivo e/ou conteúdo. O host usa ripgrep quando disponível, senão uma varredura com teto. Com escopo de caminho no projeto confiável — só palavra-chave; nunca inventa embeddings nem resultados de grafo de código da CLI.",
-  "settings.allowUnverifiedCli": "Permitir instalação de CLI não verificada",
-  "settings.allowUnverifiedCliDesc": "Os mirrors oficiais costumam omitir sidecars SHA-256; checksums ausentes são permitidos por padrão (allowlist HTTPS + sonda do binário). Ligue isto para instalar mesmo com GROK_CLI_REQUIRE_CHECKSUM=1. Um checksum divergente sempre falha.",
   "settings.cliChecksumVerified": "checksum da última instalação OK",
   "settings.cliChecksumUnverified": "última instalação não verificada",
   "settings.cliPath": "Caminho da CLI",

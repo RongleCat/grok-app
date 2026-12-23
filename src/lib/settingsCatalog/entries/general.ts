@@ -385,7 +385,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     anchorId: "settings-anchor-maxAgentTurns",
     labelKey: "settings.maxAgentTurns",
     descKeys: ["settings.maxAgentTurnsDesc", "settings.section.agent"],
-    keywords: ["max turns", "turns", "最大轮数", "最大輪數", "轮数上限", "輪數上限"],
+    keywords: ["--max-turns", "max turns", "turns", "最大轮数", "最大輪數", "轮数上限", "輪數上限"],
   },
   {
     id: "general.backgroundWaitPolicy",
@@ -436,6 +436,8 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.preferredAgent.apply.invalidChars",
     ],
     keywords: [
+      "Agent 定义",
+      "Agent 定義",
       "preferred agent",
       "agent definition",
       "--agent",
@@ -461,6 +463,8 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.agentProfilePathClear",
     ],
     keywords: [
+      "Agent profile 文件",
+      "Agent profile 檔案",
       "agent profile",
       "agent-profile",
       "profile path",
@@ -536,7 +540,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     anchorId: "settings-anchor-experimentalMemory",
     labelKey: "settings.experimentalMemory",
     descKeys: ["settings.experimentalMemoryDesc"],
-    keywords: ["memory", "记忆", "記憶", "实验性记忆", "實驗性記憶"],
+    keywords: ["--experimental-memory", "--no-memory", "GROK_MEMORY", "memory", "记忆", "記憶", "实验性记忆", "實驗性記憶"],
   },
   {
     id: "general.compactionMode",
@@ -656,6 +660,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.memoryOps.presenceNote",
     ],
     keywords: [
+      "GROK_HOME",
       "memory browser",
       "memory ops",
       "memory operations",
@@ -707,6 +712,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.memoryEmbed.sharedWarning",
     ],
     keywords: [
+      "GROK_HOME",
       "memory embedding",
       "embedding model",
       "base url",
@@ -743,6 +749,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.codeGraph.mode.graphUnavailable",
     ],
     keywords: [
+      "GROK_HOME",
       "codebase indexing",
       "codebase_indexing",
       "code graph",
@@ -803,6 +810,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     labelKey: "settings.subagentsEnabled",
     descKeys: ["settings.subagentsEnabledDesc"],
     keywords: [
+      "--no-subagents",
       "subagents",
       "sub-agent",
       "子代理",
@@ -904,7 +912,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     anchorId: "settings-anchor-planEnabled",
     labelKey: "settings.planEnabled",
     descKeys: ["settings.planEnabledDesc", "cliPermission.plan"],
-    keywords: ["plan mode", "计划模式", "計劃模式", "规划模式", "規劃模式"],
+    keywords: ["--no-plan", "plan mode", "计划模式", "計劃模式", "规划模式", "規劃模式"],
   },
   {
     id: "general.director",
@@ -969,6 +977,9 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     labelKey: "settings.disableWebSearch",
     descKeys: ["settings.disableWebSearchDesc"],
     keywords: [
+      "--disable-web-search",
+      "web_search",
+      "web_fetch",
       "web search",
       "禁用联网搜索",
       "禁用聯網搜索",
@@ -986,6 +997,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     labelKey: "settings.noAskUser",
     descKeys: ["settings.noAskUserDesc"],
     keywords: [
+      "--no-ask-user",
       "no ask user",
       "no-ask-user",
       "ask_user_question",
@@ -1035,6 +1047,7 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "settings.allowedTools.bothSet",
     ],
     keywords: [
+      "--disallowed-tools",
       "disallowed tools",
       "deny tools",
       "web_search",
@@ -1055,6 +1068,6 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     anchorId: "settings-anchor-useLeader",
     labelKey: "settings.useLeader",
     descKeys: ["settings.useLeaderDesc"],
-    keywords: ["leader", "领导者", "領導者", "主从调度", "主從調度"],
+    keywords: ["--leader", "--no-leader", "leader", "领导者", "領導者", "主从调度", "主從調度"],
   },
 ];

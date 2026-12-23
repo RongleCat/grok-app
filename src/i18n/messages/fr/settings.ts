@@ -93,8 +93,6 @@ export const frSettings = {
   "settings.clearWorkspaceMemoryDone": "Mémoire de l’espace de travail effacée",
   "settings.codebaseIndexingDesc": "Vue honnête de Grok Build `[features].codebase_indexing` dans le config.toml GROK_HOME actif (0.2.117+). Indexation de **graphe** de code pour recherche/navigation — pas d’embeddings mémoire. Une clé manquante reste non définie (défaut CLI activé). L’agent-home indépendant peut écrire un bool + relance souple ; le mode partagé est en lecture seule. Les formes non bool (globs) restent personnalisées en lecture seule. Échec souple si la CLI est connue plus ancienne.",
   "settings.codebaseSearchDesc": "Rechercher le projet actif par chemin/nom de fichier et/ou contenu. L’hôte utilise ripgrep si disponible, sinon une marche plafonnée. Portée limitée au projet approuvé — mot-clé uniquement ; n’invente jamais d’embeddings ni de résultats de graphe CLI.",
-  "settings.allowUnverifiedCli": "Autoriser l’installation CLI non vérifiée",
-  "settings.allowUnverifiedCliDesc": "Les miroirs officiels omettent souvent les sidecars SHA-256 ; les sommes manquantes sont autorisées par défaut (liste HTTPS + sonde du binaire). Activez ceci pour installer même lorsque GROK_CLI_REQUIRE_CHECKSUM=1. Une somme incorrecte échoue toujours.",
   "settings.cliChecksumVerified": "somme de contrôle de la dernière installation OK",
   "settings.cliChecksumUnverified": "dernière installation non vérifiée",
   "settings.cliPath": "Chemin CLI",

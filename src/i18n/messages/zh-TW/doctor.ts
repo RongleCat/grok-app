@@ -18,8 +18,6 @@ export const zhTWDoctor = {
   "setup.cli.path": "路徑：{path}",
   "setup.cli.missing": "未找到 Grok Build",
   "setup.install": "安裝 Grok Build",
-  "setup.installUnverified": "略過校驗並安裝",
-  "setup.checksumMissingHint": "官方鏡像未發佈 SHA-256。可繼續以 HTTPS 白名單 + 二進位檢查安裝，或複製 shell 指令 / 選擇本機檔案。",
   "setup.installing": "正在安裝…",
   "setup.recheck": "已安裝，重新偵測",
   "setup.pickBinary": "選擇本機二進位檔…",

@@ -93,8 +93,6 @@ export const deSettings = {
   "settings.clearWorkspaceMemoryDone": "Workspace-Memory geleert",
   "settings.codebaseIndexingDesc": "Ehrliche Sicht auf Grok Build `[features].codebase_indexing` in der aktiven GROK_HOME config.toml (0.2.117+). Code-**Graph**-Indexierung für Suche/Code-Nav — keine Memory-Embeddings. Fehlender Key bleibt unset (CLI-Standard an). Independent-agent-home kann ein Bool schreiben + Soft-Respawn; Shared-Modus ist nur lesen. Nicht-Bool-Formen (Globs) bleiben Nur-Lesen-Custom. Soft-Fail, wenn CLI bekanntermaßen älter ist.",
   "settings.codebaseSearchDesc": "Aktives Projekt nach Dateipfad/Name und/oder Dateiinhalt durchsuchen. Host nutzt ripgrep wenn verfügbar, sonst einen begrenzten Walk. Pfad-scoped auf das vertrauenswürdige Projekt — nur Keyword; erfindet nie Embeddings oder CLI-Code-Graph-Ergebnisse.",
-  "settings.allowUnverifiedCli": "Unverifizierte CLI-Installation erlauben",
-  "settings.allowUnverifiedCliDesc": "Offizielle Spiegel lassen oft SHA-256-Sidecars weg; fehlende Prüfsummen sind standardmäßig erlaubt (HTTPS-Allowlist + Binärprobe). Einschalten, um auch bei GROK_CLI_REQUIRE_CHECKSUM=1 zu installieren. Eine nicht passende Prüfsumme scheitert immer.",
   "settings.cliChecksumVerified": "letzte Installations-Prüfsumme OK",
   "settings.cliChecksumUnverified": "letzte Installation unverifiziert",
   "settings.cliPath": "CLI-Pfad",

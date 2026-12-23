@@ -18,8 +18,6 @@ export const idDoctor = {
   "setup.cli.path": "Jalur: {path}",
   "setup.cli.missing": "Grok Build tidak ditemukan",
   "setup.install": "Pasang Grok Build",
-  "setup.installUnverified": "Pasang tanpa checksum",
-  "setup.checksumMissingHint": "Mirror resmi tidak memiliki SHA-256 yang diterbitkan. Anda dapat memasang dengan daftar izinkan HTTPS + pemeriksaan biner, atau gunakan perintah shell / pilih biner lokal.",
   "setup.installing": "Memasang…",
   "setup.recheck": "Sudah terpasang — periksa ulang",
   "setup.pickBinary": "Pilih biner lokal…",
