@@ -52,6 +52,8 @@ See `docs/llm-wiki/release.md`.
 - File previews and rejected edits no longer count as completed changes.
 - Reading files and signing into older plugins no longer hang on Windows.
 - Model refusals leave the conversation ready for another message.
+- Session history survives app restarts and rejects unsafe rewinds.
+- Journal repairs no longer overwrite an active streamed reply.
 - Clicking the title bar after restoring a Mac window keeps it in place.
 - Markdown exports preserve blank lines and search highlights align with Unicode text.
 - Files dropped from Windows network shares keep their original paths.
@@ -65,6 +67,8 @@ See `docs/llm-wiki/release.md`.
 - 文件预览和被拒绝的写入不再显示为已修改。
 - 修复 Windows 读取文件和旧版插件登录时卡住的问题。
 - 模型拒绝请求后可以继续对话，界面不再误报崩溃。
+- 重启应用后会话历史仍可继续使用，并会拒绝不安全的回退。
+- 修复会话记录补偿覆盖正在流式生成回复的问题。
 - 修复 Mac 窗口恢复后点击标题栏发生偏移的问题。
 - 导出 Markdown 时保留空行，搜索高亮能对齐 Unicode 文本。
 - 从 Windows 网络共享拖入的文件保留完整路径。
