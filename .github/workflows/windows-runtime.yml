@@ -70,7 +70,7 @@ jobs:
           $test = $tests[0]
           & $mt.FullName -nologo -manifest windows-test-manifest.xml -outputresource:"${test};#1"
           if ($LASTEXITCODE -ne 0) { throw 'Could not embed manifest' }
-          & $test 'webview_recovery::' 'win_shell::' 'cli_install::' 'cli_update::'
+          & $test 'permission::' 'permission_host_test::' 'webview_recovery::' 'win_shell::' 'cli_install::' 'cli_update::'
           if ($LASTEXITCODE -ne 0) { throw 'Lifecycle or installer tests failed' }
           & $test --ignored --nocapture 'real_unified_install'
           if ($LASTEXITCODE -ne 0) { throw 'Fresh installation failed' }

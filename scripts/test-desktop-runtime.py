@@ -27,15 +27,24 @@ HARNESS = runpy.run_path(str(HERE / "test-provider-acp.py"))
 class RuntimeModel:
     def __init__(self, project):
         target = str(project / "__init__.py")
+        new_file = str(project / "新建 文件.md")
         self.actions = [
             ("Read", {"path": str(project / "MEMORY.md")}),
             ("Read", {"path": target}),
             ("Write", {"path": target, "contents": "AFTER"}),
             ("Read", {"path": target}),
+            ("Write", {"path": new_file, "contents": "CREATED"}),
+            ("Read", {"path": new_file}),
         ]
         self.step = 0
         self.turns = []
-        self.readback = False
+        self.readbacks = []
+
+    def writes_match(self, project):
+        return self.readbacks == [True, True] and all(
+            (project / filename).read_text(encoding="utf-8").strip() == expected
+            for filename, expected in (("__init__.py", "AFTER"), ("新建 文件.md", "CREATED"))
+        )
 
     def respond(self, request):
         last = request["messages"][-1]
@@ -44,12 +53,16 @@ class RuntimeModel:
             if not matches:
                 return [], "Local test"
             self.turns.append(int(matches[-1]))
+        # Each read follows a write. Verify what the CLI returned, then
+        # independently verify both files from the test process.
+        if len(self.turns) == 1 and self.step >= 2:
+            (prev, args), (current, _) = self.actions[self.step - 2:self.step]
+            if prev == "Write" and current == "Read":
+                self.readbacks.append(last["role"] == "tool" and args["contents"] in str(last["content"]))
         if self.step < len(self.actions):
             action = self.actions[self.step]
             self.step += 1
             return [(f"call_{self.step}", *action)], None
-        if len(self.turns) == 1:
-            self.readback = "AFTER" in str(last["content"])
         return [], f"Round {self.turns[-1]} ready\n\n- **Desktop**\n- `local`\n"
 
 
@@ -155,9 +168,9 @@ def exercise(child, app, sid, project, model, turns):
             if state["status"] == "idle" and f"Round {turn} ready" in str(state.get("lastAssistantMessage")):
                 break
         if turn == 1:
-            if (project / "__init__.py").read_text(encoding="utf-8").strip() != "AFTER" or not model.readback:
+            if not model.writes_match(project):
                 raise RuntimeError("Disk or CLI readback differs")
-            print("PASS Windows-compatible Unicode path, Read/Write/Read, CLI and disk agree", flush=True)
+            print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
         if turn % 25 == 0 or turn == turns:
             print(f"Turns {turn} / {turns}, elapsed {time.monotonic() - start:.1f}s", flush=True)
         time.sleep(.25)
@@ -169,9 +182,11 @@ def exercise(child, app, sid, project, model, turns):
     rows = json.loads(journal.read_text(encoding="utf-8"))
     edits = [r["content"] for r in rows if r.get("role") == "tool" and
              r["content"].startswith(("tool_step|completed|write|", "tool_step|completed|edit|"))]
-    if len(edits) != 1 or "__init__.py" not in edits[0]:
+    if len(edits) != 2 or any(
+        sum(name in row for row in edits) != 1 for name in ("__init__.py", "新建 文件.md")
+    ):
         raise RuntimeError("Missing or duplicated confirmed edit in desktop journal")
-    print("PASS one confirmed edit in the desktop journal")
+    print("PASS one edit and one creation in the desktop journal")
     print(f"PASS desktop: {turns} turns, {turns // 10} duplicate submissions")
 
 

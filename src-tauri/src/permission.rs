@@ -206,39 +206,37 @@ pub fn is_outside_project(project_root: &Path, target: &str) -> bool {
     if t.is_empty() || t == "*" {
         return false;
     }
-    // Bare commands (shell) — path policy N/A; not treated as outside.
-    if !t.contains('/') && !t.contains('\\') {
-        return false;
-    }
-
     let Ok(proj) = project_root.canonicalize() else {
         return true; // fail closed
     };
     let proj = lexical_normalize(&proj);
-
-    let target_path = PathBuf::from(t);
-    let joined = if target_path.is_absolute() {
-        target_path
-    } else {
-        proj.join(&target_path)
-    };
-
-    // Prefer real canonicalize when path exists; always also lexical-clean.
-    let target_norm = if joined.exists() {
-        lexical_normalize(&joined.canonicalize().unwrap_or_else(|_| joined.clone()))
-    } else {
-        lexical_normalize(&joined)
-    };
-
-    // If after cleaning we still have `..` as a component, we escaped the root.
-    if target_norm
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+    let path = Path::new(t);
+    // Drive-relative and root-relative Windows paths depend on process state.
+    if !proj.is_dir()
+        || (!path.is_absolute()
+            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))))
     {
         return true;
     }
 
-    !target_norm.starts_with(&proj)
+    // A new file has no canonical path yet. Resolve its nearest existing
+    // ancestor so both sides use the same Windows verbatim prefix (and macOS
+    // /var alias). Never skip a dangling link or an inaccessible component.
+    let joined = project_root.join(path);
+    for ancestor in joined.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let Ok(real) = ancestor.canonicalize() else {
+                    return true;
+                };
+                return (ancestor != joined && !real.is_dir()) || !real.starts_with(&proj);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && ancestor.file_name().is_some() => {}
+            Err(_) => return true,
+        }
+    }
+    true
 }
 
 /// Extract a path-like target from ACP permission / tool_call payload.
@@ -438,6 +436,11 @@ pub fn extract_download_destinations(cmd: &str) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        // Scan bytes, but slice the string only at an ASCII option marker.
+        if bytes[i] != b'-' {
+            i += 1;
+            continue;
+        }
         let rest = &cmd[i..];
         if rest.starts_with("--output=") {
             i += 9;
@@ -463,7 +466,7 @@ pub fn extract_download_destinations(cmd: &str) -> Vec<String> {
             continue;
         }
         // Short clusters: -o FILE, -sLo FILE, -O (remote name → no path)
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] != b'-' {
+        if i + 1 < bytes.len() && bytes[i + 1] != b'-' {
             i += 1;
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
@@ -489,28 +492,6 @@ pub fn extract_download_destinations(cmd: &str) -> Vec<String> {
     out
 }
 
-/// Whether `dest` is under `project_root` for download auto-allow.
-/// Uses strict `is_outside_project` first; falls back to lexical prefix so that
-/// non-existent paths still match when macOS `/var` vs `/private/var` canonicalize differs.
-fn download_dest_in_project(project_root: &Path, dest: &str) -> bool {
-    if !is_outside_project(project_root, dest) {
-        return true;
-    }
-    let dest_n = lexical_normalize(Path::new(dest));
-    let root_n = lexical_normalize(project_root);
-    if dest_n.starts_with(&root_n) {
-        return true;
-    }
-    // Compare against canonical project if available (dest may already be canonical).
-    if let Ok(root_c) = project_root.canonicalize() {
-        let root_c = lexical_normalize(&root_c);
-        if dest_n.starts_with(&root_c) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Default-allow download shell when destinations stay inside the project (or cwd download with a project).
 pub fn may_auto_allow_download(
     policy: PermissionPolicy,
@@ -533,7 +514,7 @@ pub fn may_auto_allow_download(
         // guaranteed to be the project root (P1-22). Ask unless YOLO.
         return matches!(policy, PermissionPolicy::AlwaysApprove);
     }
-    dests.iter().all(|d| download_dest_in_project(root, d))
+    dests.iter().all(|d| !is_outside_project(root, d))
 }
 
 /// Decide whether Host may auto-approve without UI.
@@ -1233,6 +1214,26 @@ mod tests {
     }
 
     #[test]
+    fn unicode_download_arguments_preserve_destinations_and_policy() {
+        let cmd = r#"curl "https://example.com/图标🎨" -sLo "素材/图 1.png" --output=预览.png"#;
+        assert_eq!(
+            extract_download_destinations(cmd),
+            ["素材/图 1.png", "预览.png"]
+        );
+        let root = std::env::temp_dir().join(format!("grok-dl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let allowed = |s| may_auto_allow_download(PermissionPolicy::Ask, Some(&root), s);
+        assert!(allowed(cmd));
+        assert!(!allowed("curl -o ../外部.png https://example.com/图标"));
+        assert!(!may_auto_allow_download(
+            PermissionPolicy::DontAsk,
+            Some(&root),
+            cmd
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn extract_shell_command_from_raw() {
         let raw = serde_json::json!({
             "toolCall": {
@@ -1286,6 +1287,81 @@ mod tests {
         // Inside relative
         let _ = std::fs::create_dir_all(root.join("src"));
         assert!(!is_outside_project(&root, "src/a.rs"));
+    }
+
+    #[test]
+    fn absolute_new_file_uses_the_same_project_boundary_as_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("grok-edit-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("测试 项目");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("src").join("文档.md");
+        let target = file.to_string_lossy();
+        let empty = SessionAllowCache::default();
+        let mut cache = SessionAllowCache::default();
+        cache.allow_tool_family("Write");
+        let check = || {
+            assert!(!is_outside_project(&root, &target));
+            let allowed = |policy, cache| {
+                may_auto_allow(
+                    policy,
+                    cache,
+                    &scope_key("Write", &target),
+                    Some(&root),
+                    &target,
+                    "Write",
+                    "",
+                )
+            };
+            assert!(allowed(PermissionPolicy::AcceptEdits, &empty));
+            assert!(allowed(PermissionPolicy::Ask, &cache));
+            assert!(!allowed(PermissionPolicy::Ask, &empty));
+            assert!(!allowed(PermissionPolicy::Deny, &cache));
+        };
+        check();
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        check();
+        std::fs::write(&file, "ok").unwrap();
+        check();
+        assert!(is_outside_project(
+            &root,
+            &dir.join("other.txt").to_string_lossy()
+        ));
+        assert!(is_outside_project(&root, "../other.txt"));
+        assert!(is_outside_project(&root, "src/文档.md/new.txt"));
+        assert!(is_outside_project(&root, "src/bad\0name"));
+        #[cfg(windows)]
+        {
+            assert!(is_outside_project(&root, r"C:relative.txt"));
+            assert!(is_outside_project(&root, r"\rooted.txt"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_resolve_parent_links_and_do_not_fall_back_to_a_lexical_prefix() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("grok-link-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("project");
+        let alias = dir.join("alias");
+        std::fs::create_dir_all(&root).unwrap();
+        symlink(&root, &alias).unwrap();
+        symlink(&dir, root.join("outside")).unwrap();
+        symlink(dir.join("absent"), root.join("dangling")).unwrap();
+        assert!(!is_outside_project(
+            &root,
+            &alias.join("new.txt").to_string_lossy()
+        ));
+        for name in ["outside/new.txt", "dangling", "dangling/new.txt"] {
+            let target = root.join(name);
+            assert!(is_outside_project(&root, &target.to_string_lossy()));
+            assert!(!may_auto_allow_download(
+                PermissionPolicy::Ask,
+                Some(&root),
+                &format!("curl -o \"{}\" https://example.com/图", target.display()),
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

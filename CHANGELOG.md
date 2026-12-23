@@ -31,6 +31,8 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 
+- New files inside a Windows project follow the same approval rules as existing files.
+- Download approvals handle non-ASCII URLs and filenames without interrupting the task.
 - Reopening the last chat waits for your settings and conversation list to load.
 - New background replies keep your current search result in view.
 - Retrying the same session API request no longer duplicates queued messages.
@@ -41,6 +43,8 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 修复**
 
+- Windows 项目内的新文件与已有文件遵循相同的授权规则。
+- 下载链接或文件名含中文时，权限检查不再中断任务。
 - 启动时会先加载设置和会话列表，再恢复上次对话。
 - 后台回复到达时，当前搜索结果仍停留在视野内。
 - 同一条会话请求并发重试时，消息只排队一次。
