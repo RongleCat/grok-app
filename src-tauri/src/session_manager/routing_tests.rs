@@ -13,6 +13,35 @@ use crate::store::{self, ChatMessageStored, SessionMeta};
 use super::*;
 
 #[test]
+fn failed_background_writes_preserve_the_reason_without_recording_regular_stdout() {
+    let raw = serde_json::json!({
+        "status":"failed",
+        "content":[{"type":"content","content":{"type":"text","text":"写入失败"}}]
+    });
+    let mut job = PendingCompletedToolJournal {
+        app_sid: "session".into(),
+        tool_call_id: "w".into(),
+        mid: "tool-w".into(),
+        content: "tool_step|failed|write|Write\ninput:test.txt".into(),
+        is_error: true,
+    };
+    let header = job.content.clone();
+    assert_eq!(
+        job.background_failure_output(&raw).as_deref(),
+        Some("写入失败")
+    );
+    assert_eq!(
+        job.content,
+        format!("{header}\n{TOOL_OUTPUT_SENTINEL}\n写入失败")
+    );
+    job.is_error = false;
+    job.content = "tool_step|completed|read|Read".into();
+    let output = serde_json::json!({"status":"completed","content":["file text"]});
+    assert_eq!(job.background_failure_output(&output), None);
+    assert_eq!(job.content, "tool_step|completed|read|Read");
+}
+
+#[test]
 fn explicit_target_wins_over_live_slot() {
     let mgr = SessionManager::new();
     // No live session at all — an explicit id is still honoured.
@@ -336,6 +365,7 @@ fn enrich_tool_identity_recovers_from_meta_when_title_is_machine_name() {
 fn extract_tool_output_pulls_text_and_diff_headers() {
     let raw: serde_json::Value = serde_json::from_str(
         r#"{
+            "status": "completed",
             "content": [
                 {"type":"content","content":{"type":"text","text":"1→package foo\n2→bar"}},
                 {"type":"diff","path":"src/lib.rs","oldText":"","newText":"fn main(){}"}
@@ -348,6 +378,23 @@ fn extract_tool_output_pulls_text_and_diff_headers() {
     assert!(out.contains("--- src/lib.rs"));
     // Diff bodies are summarized as a header only — the diff panel renders them.
     assert!(!out.contains("fn main(){}"));
+}
+
+#[test]
+fn edit_preview_never_masks_a_shorter_failure_reason() {
+    let mut raw = serde_json::json!({
+        "content": [{"type": "diff", "path": r"C:\项目\src\very-long-name\test.txt"}]
+    });
+    assert_eq!(extract_tool_output(&raw), None);
+    for status in ["pending", "in_progress", "cancelled", "failed"] {
+        raw["status"] = serde_json::json!(status);
+        assert_eq!(extract_tool_output(&raw), None);
+    }
+    raw["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type":"content","content":{"type":"text","text":"写入失败"}}));
+    assert_eq!(extract_tool_output(&raw).as_deref(), Some("写入失败"));
 }
 
 #[test]

@@ -427,13 +427,8 @@ impl SessionManager {
                             return;
                         }
                         Self::touch_stream_progress_locked(s);
-                        let already_terminal =
-                            !tool_call_id.is_empty() && s.terminal_tool_ids.contains(&tool_call_id);
-                        let open_changed = if !tool_call_id.is_empty() {
-                            Self::note_tool_status_on_session(s, &tool_call_id, &status)
-                        } else {
-                            false
-                        };
+                        let (open_changed, already_terminal) =
+                            Self::note_tool_status_on_session(s, &tool_call_id, &status, &raw);
                         s.tools_this_turn = s.tools_this_turn.saturating_add(1);
                         let finished = Self::try_finish_deferred_prompt_complete(
                             s,
@@ -499,9 +494,11 @@ impl SessionManager {
                 };
                 Self::emit_stream_payloads(app, pending_emits);
                 Self::commit_session_persists(Some(app), pending_persists);
-                if let Some(job) = journal_job {
+                let output = journal_job.and_then(|mut job| {
+                    let output = job.background_failure_output(&raw);
                     schedule_completed_tool_journal_persist(job);
-                }
+                    output
+                });
                 // Cross-session tool audit (background turn).
                 {
                     let audit_name = if !kind.is_empty() {
@@ -530,6 +527,7 @@ impl SessionManager {
                     "status": st,
                     "path": path_out,
                     "detail": detail,
+                    "output": output,
                     // Call argument (target file / command / query) for primary labels.
                     "input": input2,
                     "before": before_snip,

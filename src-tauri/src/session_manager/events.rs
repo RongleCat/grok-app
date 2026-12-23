@@ -769,13 +769,8 @@ impl SessionManager {
                     if let Some(s) = guard.as_mut() {
                         // Tool events count as progress so long tools never false-stall (I06).
                         Self::touch_stream_progress_locked(s);
-                        let already_terminal =
-                            !tool_call_id.is_empty() && s.terminal_tool_ids.contains(&tool_call_id);
-                        let open_changed = if !tool_call_id.is_empty() {
-                            Self::note_tool_status_on_session(s, &tool_call_id, &status)
-                        } else {
-                            false
-                        };
+                        let (open_changed, already_terminal) =
+                            Self::note_tool_status_on_session(s, &tool_call_id, &status, &raw);
                         s.tools_this_turn = s.tools_this_turn.saturating_add(1);
                         // Tools settled → apply deferred prompt_complete if any (#52).
                         let finished = Self::try_finish_deferred_prompt_complete(
@@ -939,15 +934,7 @@ impl SessionManager {
                         content.push('\n');
                         content.push_str(&line);
                     }
-                    // Real tool output last, behind a sentinel line, so everything
-                    // above stays byte-identical to the legacy layout (old rows and
-                    // the positional detail/path heuristic keep parsing unchanged).
-                    if let Some(ref o) = output {
-                        content.push('\n');
-                        content.push_str(TOOL_OUTPUT_SENTINEL);
-                        content.push('\n');
-                        content.push_str(o);
-                    }
+                    append_tool_journal_output(&mut content, output.as_deref());
                     let mid = format!("tool-{tool_call_id}");
                     let is_error = matches!(st, "failed" | "error");
                     // Disk RMW must not stall the ACP pump (later stream tokens).

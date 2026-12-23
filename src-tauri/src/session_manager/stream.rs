@@ -302,20 +302,35 @@ impl SessionManager {
     }
 
     /// Apply tool_call status to open/terminal sets (live + background paths).
-    /// Returns true when open-set membership changed (insert or remove).
+    /// Returns (open-set changed, already terminal).
     pub(super) fn note_tool_status_on_session(
         s: &mut LiveSession,
         tool_call_id: &str,
         status: &str,
-    ) -> bool {
-        note_tool_open_status(
+        raw: &serde_json::Value,
+    ) -> (bool, bool) {
+        if tool_call_id.is_empty() {
+            return (false, false);
+        }
+        let already_terminal = s.terminal_tool_ids.contains(tool_call_id);
+        if !already_terminal {
+            // Build 2.0.25 marks the failed call explicitly. Neither the tool
+            // output nor a cancellation alone establishes a permission denial.
+            s.fsm.set_last_tool_rejected(
+                matches!(status, "failed" | "error" | "rejected")
+                    && raw.pointer("/_meta/toolNotRun").and_then(|v| v.as_str())
+                        == Some("rejected"),
+            );
+        }
+        let changed = note_tool_open_status(
             &mut s.open_tool_ids,
             &mut s.terminal_tool_ids,
             &mut s.open_tool_seen_at,
             tool_call_id,
             status,
             Instant::now(),
-        )
+        );
+        (changed, already_terminal)
     }
 
     /// Soft-fail audit row for a tool_call start/end (never panics).
@@ -460,6 +475,7 @@ impl SessionManager {
         if let Some(reason) = infer_hard_end_reason_from_stop(
             &stop_reason,
             &s.app_session_id,
+            s.fsm.last_tool_rejected(),
             journal_suggests_permission_reject,
         ) {
             if let Some(boundary) = Self::prepare_journal_turn_cancelled(s, &reason) {
@@ -1073,6 +1089,11 @@ impl SessionManager {
         done: bool,
         background_slot: bool,
     ) -> (bool, Vec<StreamEmitPayload>) {
+        if s.fsm.last_tool_rejected() && !text.trim().is_empty() {
+            // Generation resumed after the rejection. A later cancellation
+            // no longer necessarily has anything to do with that tool.
+            s.fsm.set_last_tool_rejected(false);
+        }
         let mut out = Vec::new();
         let kind_s = Self::stream_kind_str(kind);
         let force = done
@@ -1496,12 +1517,13 @@ pub(crate) fn normalize_hard_end_reason(raw: &str) -> &str {
 pub(crate) fn infer_hard_end_reason_from_stop(
     stop_reason: &str,
     app_session_id: &str,
+    last_tool_rejected: bool,
     permission_hint: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     let r = stop_reason.trim().to_ascii_lowercase();
     match r.as_str() {
         "cancelled" | "canceled" | "stop" => {
-            if permission_hint(app_session_id) {
+            if last_tool_rejected || permission_hint(app_session_id) {
                 Some("permission_denied".into())
             } else {
                 Some("cancelled".into())
@@ -1537,6 +1559,16 @@ pub(crate) fn journal_content_suggests_permission_reject(content: &str) -> bool 
         || c.contains("permission_rejected")
 }
 
+/// Older CLIs report permission errors in failed tool rows. A reply or a
+/// successful read may quote the same diagnostics without a failed approval.
+fn legacy_tool_permission_reject(role: &str, content: &str, is_error: bool) -> bool {
+    role == "tool"
+        && (is_error
+            || content.starts_with("tool_step|failed|")
+            || content.starts_with("tool_step|error|"))
+        && journal_content_suggests_permission_reject(content)
+}
+
 pub(crate) fn journal_suggests_permission_reject(app_session_id: &str) -> bool {
     let msgs = store::load_messages(app_session_id);
     let start = msgs
@@ -1546,7 +1578,7 @@ pub(crate) fn journal_suggests_permission_reject(app_session_id: &str) -> bool {
         .unwrap_or(0);
     msgs[start..]
         .iter()
-        .any(|m| journal_content_suggests_permission_reject(&m.content))
+        .any(|m| legacy_tool_permission_reject(&m.role, &m.content, m.is_error))
 }
 
 #[cfg(test)]
@@ -1569,21 +1601,36 @@ mod hard_end_tests {
     #[test]
     fn infer_cancelled_uses_permission_hint() {
         assert_eq!(
-            infer_hard_end_reason_from_stop("cancelled", "s", |_| true).as_deref(),
+            infer_hard_end_reason_from_stop("cancelled", "s", false, |_| true).as_deref(),
             Some("permission_denied")
         );
         assert_eq!(
-            infer_hard_end_reason_from_stop("cancelled", "s", |_| false).as_deref(),
+            infer_hard_end_reason_from_stop("cancelled", "s", false, |_| false).as_deref(),
             Some("cancelled")
         );
         assert_eq!(
-            infer_hard_end_reason_from_stop("end_turn", "s", |_| true),
+            infer_hard_end_reason_from_stop("end_turn", "s", true, |_| true),
             None
         );
     }
 
     #[test]
     fn tool_permission_denied_is_not_a_hard_end() {
+        assert!(!legacy_tool_permission_reject(
+            "assistant",
+            "permission_rejected",
+            false
+        ));
+        assert!(!legacy_tool_permission_reject(
+            "tool",
+            "tool_step|completed|read|unknown permission option",
+            false
+        ));
+        assert!(legacy_tool_permission_reject(
+            "tool",
+            "tool_step|failed|write|unknown permission option",
+            true
+        ));
         assert!(!journal_content_suggests_permission_reject(
             "bash: Permission denied"
         ));
@@ -1700,6 +1747,40 @@ mod stream_emit_lock_tests {
             stream_emit_flush_gen: 0,
             last_tool_heartbeat_emit: None,
         }
+    }
+
+    #[test]
+    fn structured_rejection_only_labels_the_immediate_cancel() {
+        let mut s = minimal_streaming_session();
+        let denied = serde_json::json!({"_meta":{"toolNotRun":"rejected"}});
+        let plain = serde_json::json!({"content":["permission_rejected"]});
+        SessionManager::note_tool_status_on_session(&mut s, "one", "failed", &plain);
+        assert!(!s.fsm.last_tool_rejected());
+        SessionManager::note_tool_status_on_session(&mut s, "two", "failed", &denied);
+        assert_eq!(
+            infer_hard_end_reason_from_stop("cancelled", "s", s.fsm.last_tool_rejected(), |_| {
+                panic!("the tool journal can still be pending")
+            })
+            .as_deref(),
+            Some("permission_denied")
+        );
+        SessionManager::note_tool_status_on_session(&mut s, "retry", "completed", &plain);
+        assert!(!s.fsm.last_tool_rejected());
+        SessionManager::note_tool_status_on_session(&mut s, "three", "failed", &denied);
+        SessionManager::queue_stream_emit(
+            &mut s,
+            StreamKind::Assistant,
+            "m".into(),
+            "resumed".into(),
+            "none",
+            false,
+            false,
+        );
+        assert!(!s.fsm.last_tool_rejected());
+        SessionManager::note_tool_status_on_session(&mut s, "four", "failed", &denied);
+        s.fsm.end_stream().unwrap();
+        s.fsm.begin_stream().unwrap();
+        assert!(!s.fsm.last_tool_rejected());
     }
 
     #[test]

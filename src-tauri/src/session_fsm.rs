@@ -23,6 +23,9 @@ pub enum SessionState {
 pub struct SessionFsm {
     state: SessionState,
     last_error: Option<AgentError>,
+    /// A rejected tool can immediately cancel the active stream before the
+    /// asynchronous tool journal reaches disk.
+    last_tool_rejected: bool,
 }
 
 impl Default for SessionFsm {
@@ -37,6 +40,7 @@ impl SessionFsm {
         Self {
             state: SessionState::Idle,
             last_error: None,
+            last_tool_rejected: false,
         }
     }
 
@@ -50,6 +54,14 @@ impl SessionFsm {
 
     pub fn clear_error(&mut self) {
         self.last_error = None;
+    }
+
+    pub(crate) fn set_last_tool_rejected(&mut self, rejected: bool) {
+        self.last_tool_rejected = rejected;
+    }
+
+    pub(crate) fn last_tool_rejected(&self) -> bool {
+        self.last_tool_rejected
     }
 
     /// start/attach → Connecting (from Idle or Disconnected).
@@ -100,6 +112,7 @@ impl SessionFsm {
     pub fn begin_stream(&mut self) -> Result<(), FsmError> {
         match self.state {
             SessionState::Ready => {
+                self.last_tool_rejected = false;
                 self.state = SessionState::Streaming;
                 Ok(())
             }
@@ -114,6 +127,7 @@ impl SessionFsm {
     pub fn end_stream(&mut self) -> Result<(), FsmError> {
         match self.state {
             SessionState::Streaming | SessionState::AwaitingPermission => {
+                self.last_tool_rejected = false;
                 self.state = SessionState::Ready;
                 Ok(())
             }

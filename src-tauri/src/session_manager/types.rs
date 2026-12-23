@@ -417,8 +417,15 @@ pub(super) const TOOL_CONTENT_SNIPPET_MAX: usize = 200_000;
 
 /// Grok Build 2 sends preview diffs *before* permission, then a separate diff
 /// on success. Only the latter describes the actual result (#1401).
+fn tool_diff_confirmed(raw: &serde_json::Value) -> bool {
+    matches!(
+        raw.get("status").and_then(|value| value.as_str()),
+        Some("completed" | "complete")
+    )
+}
+
 fn completed_tool_diff(raw: &serde_json::Value) -> Option<&serde_json::Value> {
-    if !matches!(raw.get("status")?.as_str()?, "completed" | "complete") {
+    if !tool_diff_confirmed(raw) {
         return None;
     }
     let mut diffs = raw
@@ -987,6 +994,19 @@ pub(super) struct PendingCompletedToolJournal {
     pub is_error: bool,
 }
 
+impl PendingCompletedToolJournal {
+    /// Background chats normally omit stdout. Keep the bounded failure reason
+    /// available both on the live row and after reopening the chat.
+    pub(super) fn background_failure_output(&mut self, raw: &serde_json::Value) -> Option<String> {
+        if !self.is_error {
+            return None;
+        }
+        let output = extract_tool_output(raw);
+        append_tool_journal_output(&mut self.content, output.as_deref());
+        output
+    }
+}
+
 #[cfg(test)]
 type ToolJournalPersistTestHook = Box<dyn Fn(&PendingCompletedToolJournal) + Send>;
 #[cfg(test)]
@@ -1202,6 +1222,16 @@ pub(crate) const TOOL_OUTPUT_MAX_PUB: usize = TOOL_OUTPUT_MAX;
 /// parser only has to split on this line. Chosen to never collide with stdout.
 pub(crate) const TOOL_OUTPUT_SENTINEL: &str = "\u{1}output";
 
+/// Keep the free-form output last, outside the legacy detail/path parser.
+pub(super) fn append_tool_journal_output(content: &mut String, output: Option<&str>) {
+    if let Some(output) = output {
+        content.push('\n');
+        content.push_str(TOOL_OUTPUT_SENTINEL);
+        content.push('\n');
+        content.push_str(output);
+    }
+}
+
 /// Real tool **output** from the ACP terminal `tool_call_update`.
 ///
 /// Grok CLI puts what the tool produced in `content[]`, which this crate
@@ -1213,7 +1243,7 @@ pub(crate) const TOOL_OUTPUT_SENTINEL: &str = "\u{1}output";
 /// - `{"type":"content","content":{"type":"text","text":"…"}}` — stdout / file text
 /// - `{"type":"diff","path":…,"oldText":…,"newText":…}` — edit/write preview
 ///
-/// Diff entries are summarized as a `--- path` header (the diff panel renders
+/// Confirmed diffs are summarized as a `--- path` header (the diff panel renders
 /// the real before/after via {@link extract_tool_content_snippets}).
 pub(super) fn extract_tool_output(raw: &serde_json::Value) -> Option<String> {
     let items = raw.get("content")?.as_array()?;
@@ -1230,6 +1260,11 @@ pub(super) fn extract_tool_output(raw: &serde_json::Value) -> Option<String> {
         };
         let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if ty == "diff" {
+            // A long preview path on the standalone tool row can otherwise
+            // hide the shorter rejection reason when the CLI denies the edit.
+            if !tool_diff_confirmed(raw) {
+                continue;
+            }
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
             if !path.is_empty() {
                 push_output_chunk(&mut out, &format!("--- {path}"));
