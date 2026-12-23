@@ -48,7 +48,7 @@ import {
   PINNED_LAYOUT_CLAMP_RECOVER_PX,
 } from "@/lib/stickToBottom";
 import { traceChatScroll } from "@/lib/chatScrollJumpForensics";
-
+import { useBackToLatestVisibility } from "./useBackToLatestVisibility";
 
 export type UseStickToBottomOptions = {
   /** Re-pin when the conversation identity changes (session / first message). */
@@ -136,38 +136,11 @@ export function useStickToBottom(
     bottomIntentUntilRef.current = 0;
     lastScrollTopRef.current = 0;
     lastScrollHeightRef.current = 0;
-    const now =
-      typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-    openFollowUntilRef.current = now + STICK_OPEN_FOLLOW_MS;
+    openFollowUntilRef.current = stickNowMs() + STICK_OPEN_FOLLOW_MS;
   }
-  const showBackRef = useRef(false);
-  const showBackListenersRef = useRef<Set<(val: boolean) => void>>(new Set());
   const scrollDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const subscribeShowBack = useCallback((cb: (val: boolean) => void) => {
-    showBackListenersRef.current.add(cb);
-    cb(showBackRef.current);
-    return () => {
-      showBackListenersRef.current.delete(cb);
-    };
-  }, []);
-
-  const syncShowBack = useCallback(() => {
-    const el = viewportRef.current;
-    let next = false;
-    if (el) {
-      const overflow = el.scrollHeight > el.clientHeight + 40;
-      next = !isPinnedRef.current && overflow;
-    }
-    if (next !== showBackRef.current) {
-      showBackRef.current = next;
-      for (const listener of showBackListenersRef.current) {
-        listener(next);
-      }
-    }
-  }, []);
+  const { showBackRef, subscribeShowBack, syncShowBack } =
+    useBackToLatestVisibility(viewportRef, isPinnedRef);
 
   const pauseForNavigation = useCallback(() => {
     navigatingRef.current = true;
@@ -735,11 +708,7 @@ export function useStickToBottom(
     escapedRef.current = false;
     isPinnedRef.current = true;
     userIntentDownRef.current = false;
-    const now =
-      typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-    openFollowUntilRef.current = now + STICK_OPEN_FOLLOW_MS;
+    openFollowUntilRef.current = stickNowMs() + STICK_OPEN_FOLLOW_MS;
     scrollToBottom("instant");
     let cancelled = false;
     let raf2 = 0;
@@ -869,11 +838,7 @@ export function useStickToBottom(
       // first pin. Follow immediately only while still pinned — never
       // re-engage if the user already scrolled into history.
       const opening = isConversationOpenFollowActive({
-        now:
-          typeof performance !== "undefined" &&
-          typeof performance.now === "function"
-            ? performance.now()
-            : Date.now(),
+        now: stickNowMs(),
         until: openFollowUntilRef.current,
         escaped: escapedRef.current,
       });
