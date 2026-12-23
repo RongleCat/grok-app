@@ -266,6 +266,20 @@ describe("session projection", () => {
     expect(asst[0]!.leadFragments ?? []).toEqual([]);
   });
 
+  it.each(["auto_wake", "interjection"] as const)("keeps %s replies within their own stream", (marker) => {
+    const old: ChatMessage[] = [
+      { id: "u1", role: "user", content: "same", marker },
+      { id: "a1", role: "assistant", content: "long previous reply" },
+    ];
+    const next: ChatMessage = { id: "u2", role: "user", content: "same", marker };
+    const ui: ChatMessage[] = [...old, next, { id: "a2", role: "assistant", content: "", streaming: true }];
+    expect(upgradeMessagesFromJournal(ui, old)).toBe(ui);
+    expect(upgradeMessagesFromJournal(ui, [...old, next])).toBe(ui);
+    const disk: ChatMessage[] = [...old, next, { id: "other", role: "assistant", content: "short" }];
+    expect(upgradeMessagesFromJournal(ui, disk).at(-1)?.content).toBe("short");
+    expect(upgradeMessagesFromJournal(disk, disk)).toBe(disk);
+  });
+
   it("upgradeMessagesFromJournal heals last-turn body across different ids", () => {
     const ui: ChatMessage[] = [
       { id: "u1", role: "user", content: "生成视频" },

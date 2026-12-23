@@ -4,7 +4,7 @@ import {
 } from "../attachments";
 import { localPathIdentity } from "../pathNormalize";
 import type { ChatMessage, MessageSegment, SessionState } from "./types";
-import { isInjectedPromptMarker, isTurnPromptMessage } from "./types";
+import { isInjectedPromptMarker, isTurnPromptMessage, lastUserRowIndex } from "./types";
 import {
   buildSegmentsFromLegacy,
   contentLooksLikeThought,
@@ -516,14 +516,7 @@ export function preferSessionMessages(
  * Last non-error assistant after the last user prompt (current turn body).
  */
 function lastTurnAssistantIndex(messages: ChatMessage[]): number {
-  let lastUser = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role === "user" && !isInjectedPromptMarker(m.marker)) {
-      lastUser = i;
-      break;
-    }
-  }
+  const lastUser = lastUserRowIndex(messages);
   for (let i = messages.length - 1; i > lastUser; i--) {
     const m = messages[i]!;
     if (m.role === "assistant" && !m.isError) return i;
@@ -551,7 +544,18 @@ export function canLiftJournalLastTurn(
   ui: ChatMessage[],
   journal: ChatMessage[],
 ): boolean {
-  return promptUserCount(ui) <= promptUserCount(journal);
+  const current = ui[lastUserRowIndex(ui)];
+  const stored = journal[lastUserRowIndex(journal)];
+  if (!current || !stored) return !current && !stored;
+  if (current.id === stored.id) return true;
+  // External sends and interjections have their own stream boundary even
+  // when grouped under one editable prompt. A stale read cannot supply a
+  // different wake's reply, including repeated prompts with identical text.
+  if (isInjectedPromptMarker(current.marker) || isInjectedPromptMarker(stored.marker)) {
+    return false;
+  }
+  return promptUserCount(ui) === promptUserCount(journal) &&
+    userBubbleDedupeKey(current) === userBubbleDedupeKey(stored);
 }
 
 /**
@@ -674,14 +678,7 @@ export function upgradeMessagesFromJournal(
     // last row — mid-status reconcile can trail a full stream row).
     let bestJ = jAsst;
     {
-      let lastUser = -1;
-      for (let i = journal.length - 1; i >= 0; i--) {
-        const m = journal[i];
-        if (m?.role === "user" && !isInjectedPromptMarker(m.marker)) {
-          lastUser = i;
-          break;
-        }
-      }
+      const lastUser = lastUserRowIndex(journal);
       for (let i = lastUser + 1; i < journal.length; i++) {
         const m = journal[i]!;
         if (m.role !== "assistant" || m.isError) continue;

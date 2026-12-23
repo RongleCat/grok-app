@@ -51,6 +51,12 @@ function list(
 }
 
 describe("BackgroundFleetList", () => {
+  it("shows completed work without claiming the chat has no tasks", () => {
+    list([{ id: "done", kind: "agent", running: false, title: "Finished" }]);
+    expect(screen.queryByText(tr("fleet.empty"))).toBeNull();
+    expect(screen.getByText(tr("fleet.finishedCount", { n: 1 }))).toBeTruthy();
+  });
+
   it("keeps unknown tokens and phases blank and labels an agent with no model", () => {
     list([
       { id: "agent-1", kind: "agent", running: true, title: "Audit the decoder" },

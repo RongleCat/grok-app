@@ -392,6 +392,21 @@ export function isTurnPromptMessage(message: ChatMessage | undefined): boolean {
 }
 
 /**
+ * Last painted user row, including mid-turn steer / interjection.
+ *
+ * Turn-prompt helpers skip interjections so edit/rewind still treat the
+ * original question as the turn start. Stream binding must not: after 引导
+ * the pre-steer assistant is frozen, and leftover Host chunks on that id
+ * would revive it (Worked-for rail swaps collapsed ↔ full tool list).
+ */
+export function lastUserRowIndex(messages: ChatMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") return i;
+  }
+  return -1;
+}
+
+/**
  * Markers for a user-row the user did not type: `interjection` (mid-turn steer)
  * and `auto_wake` (a turn the host started on its own — PR-monitor wake,
  * external send). Those stay inside the turn they belong to instead of opening

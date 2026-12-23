@@ -125,30 +125,30 @@ export function BackgroundFleetList({
         </div>
       ) : (
         <div>
-          <p className="chat-fleet__section">{tr("fleet.section.running")}</p>
-          {running.length === 0 ? (
-            <p className="chat-fleet__note">{tr("fleet.empty")}</p>
-          ) : (
-            <ul className="chat-fleet__rows">
-              {running.map((row) => (
-                <FleetRowView
-                  key={row.id}
-                  row={row}
-                  locale={locale}
-                  tr={tr}
-                  nowMs={nowMs}
-                  focused={focusId === row.id || focusId === row.toolCallId}
-                  showTranscript={detailId === row.id}
-                  onView={onView}
-                  onStop={onStop}
-                  onReveal={onReveal}
-                  onCopyPath={onCopyPath}
-                  copiedPath={copiedPath}
-                  run={workflowByRowId?.get(row.id)}
-                />
-              ))}
-            </ul>
-          )}
+          {running.length > 0 ? (
+            <>
+              <p className="chat-fleet__section">{tr("fleet.section.running")}</p>
+              <ul className="chat-fleet__rows">
+                {running.map((row) => (
+                  <FleetRowView
+                    key={row.id}
+                    row={row}
+                    locale={locale}
+                    tr={tr}
+                    nowMs={nowMs}
+                    focused={focusId === row.id || focusId === row.toolCallId}
+                    showTranscript={detailId === row.id}
+                    onView={onView}
+                    onStop={onStop}
+                    onReveal={onReveal}
+                    onCopyPath={onCopyPath}
+                    copiedPath={copiedPath}
+                    run={workflowByRowId?.get(row.id)}
+                  />
+                ))}
+              </ul>
+            </>
+          ) : null}
           <button
             type="button"
             className="chat-fleet__section chat-fleet__section-toggle"

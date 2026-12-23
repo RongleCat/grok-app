@@ -29,7 +29,7 @@ import * as api from "@/lib/api";
 import { registerGateAndMetaSubscriptions } from "./sessionHostGateSubscriptions";
 import { isMirrorClient } from "@/lib/mirrorTransport";
 import { planForkTrimmedFollowUp } from "@/lib/sessionFork";
-import { createSessionJournalPoll } from "@/lib/sessionJournalPoll";
+import { cancelSessionJournalPoll, createSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { projectTrimmedJournalToChat } from "@/lib/sessionJournalHydrate";
 import { pushFleetEvent } from "@/lib/backgroundTasksStore";
 import {
@@ -45,7 +45,6 @@ import {
   pickRunningTurnTool,
   upgradeMessagesFromJournal,
   weaveToolsIntoAssistantSegments,
-  ensureBusyTurnStreaming,
   settleStreamingOnHostReady,
   type AskUserPayload,
   type ChatMessage,
@@ -443,18 +442,13 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid,
             projection: (sid) => c.messagesBySessionRef.current.get(sid),
             read: api.pollSessionJournal,
+            isStreaming: (sid) => {
+              const host = c.liveHostRef.current;
+              const state = c.liveMapRef.current[sid]?.state;
+              return (state != null && isSessionLiveStreaming(state)) ||
+                (host?.sessionId === sid && isSessionLiveStreaming(host.state));
+            },
             apply: (sid, stored, clearStreaming) => {
-              const hostState =
-                c.liveMapRef.current[sid]?.state ??
-                (c.liveHostRef.current?.sessionId === sid
-                  ? c.liveHostRef.current.state
-                  : undefined);
-              const stillBusy =
-                hostState === "streaming" ||
-                hostState === "awaiting_permission";
-              // Never freeze a turn Host still marks live (switch-back
-              // journal heal used to clear streaming and stop the timer).
-              const shouldClear = clearStreaming && !stillBusy;
               const woven = weaveToolsIntoAssistantSegments(
                 mapStoredMessagesToChat(stored),
               );
@@ -462,7 +456,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // previous chat's still-painted React prev (#529 pollution).
               const cached: ChatMessage[] =
                 c.messagesBySessionRef.current.get(sid) ?? [];
-              const base = shouldClear
+              const base = clearStreaming
                 ? settleStreamingOnHostReady(cached)
                 : cached;
               // Empty cache → journal is sole source (openSession may race-write).
@@ -473,12 +467,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                   : upgradeMessagesFromJournal(base, woven);
               // Lift may have filled the queued pending from disk. Settle
               // again so a complete body is frozen and replay cannot append.
-              if (shouldClear) {
+              if (clearStreaming) {
                 next = settleStreamingOnHostReady(next);
-              }
-              if (stillBusy) {
-                next = ensureBusyTurnStreaming(next, hostState);
-                next = weaveToolsIntoAssistantSegments(next);
               }
               c.messagesBySessionRef.current.set(sid, next);
               // patchSession / setMessages both honor session ownership.
@@ -488,7 +478,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // *viewed* session too (stream `done` alone is not enough).
               void c.tryApplyAutomationFromSession(sid);
               applyResolvedRelativeMedia(sid, next);
-              return !stillBusy;
+              return true;
             },
           });
         cleanups.push(disposeJournalPoll);
@@ -1127,6 +1117,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             if (cancelled || !payload?.sessionId || !payload.message?.id) {
               return;
             }
+            flushHostCoalescers();
+            cancelSessionJournalPoll(payload.sessionId);
             // Only apply to the journal for that session; multi-session safe.
             // Seed post-steer streaming assistant + restart live thinking timer
             // so the UI does not freeze between ACK and the next token.
@@ -1151,6 +1143,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             if (cancelled || !payload?.sessionId || !payload.message?.id) {
               return;
             }
+            flushHostCoalescers();
+            cancelSessionJournalPoll(payload.sessionId);
             // Mirror / API / other-window sends: paint the Host user row when
             // this client did not run local optimistic UI (#1001). Local sends
             // reconcile optimistic `u-…` ids to the Host UUID instead of

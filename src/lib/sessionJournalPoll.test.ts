@@ -10,7 +10,7 @@ function snapshot(revision: string): JournalPollResult {
 const disposers: Array<() => void> = [];
 
 function setup() {
-  const state = { viewing: "a", disk: "first", projection: {}, busy: false };
+  const state = { viewing: "a", disk: "first", projection: {}, busy: false, streaming: false };
   const read = vi.fn(async (_id: string, known: string) =>
     state.disk === known
       ? { revision: state.disk, messages: null }
@@ -20,6 +20,7 @@ function setup() {
   const poll = createSessionJournalPoll({
     isViewing: (id) => state.viewing === id,
     projection: () => state.projection,
+    isStreaming: () => state.streaming,
     read,
     apply,
   });
@@ -90,6 +91,17 @@ describe("session journal repair", () => {
     schedule("a");
     await vi.runAllTimersAsync();
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not duplicate disk text while a token batch is still arriving", async () => {
+    const { state, schedule, apply } = setup();
+    schedule("a");
+    state.streaming = true;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(apply).not.toHaveBeenCalled();
+    state.streaming = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(apply).toHaveBeenCalledExactlyOnceWith("a", snapshot("first").messages, false);
   });
 
   it("survives transient read failure and does not stack work behind a timeout", async () => {

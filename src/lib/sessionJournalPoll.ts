@@ -22,6 +22,8 @@ export function cancelSessionJournalPoll(id: string): void {
 
 export function createSessionJournalPoll(opts: {
   isViewing: (id: string) => boolean;
+  /** Never restore text already on its way through the live token buffer. */
+  isStreaming?: (id: string) => boolean;
   projection: (id: string) => object | undefined;
   read: (id: string, knownRevision: string) => Promise<JournalPollResult>;
   /** Only a successfully settled projection may skip unchanged retries. */
@@ -50,7 +52,7 @@ export function createSessionJournalPoll(opts: {
       const revision = poll.projection === opts.projection(poll.id) ? poll.revision : "";
       const result = await withJournalLoadDeadline(opts.read(poll.id, revision));
       if (!active(poll)) return;
-      if (result.messages !== null) {
+      if (result.messages !== null && !opts.isStreaming?.(poll.id)) {
         poll.revision = opts.apply(poll.id, result.messages, poll.clearStreaming)
           ? result.revision
           : "";

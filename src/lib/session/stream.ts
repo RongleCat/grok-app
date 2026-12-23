@@ -5,7 +5,7 @@ import type {
   MessageAttachment,
   StreamPayload,
 } from "./types";
-import { isInjectedPromptMarker, isTurnPromptMessage } from "./types";
+import { isInjectedPromptMarker, isTurnPromptMessage, lastUserRowIndex } from "./types";
 import {
   EMPTY_USER_KEY,
   isClientOptimisticId,
@@ -103,21 +103,6 @@ export function applyGeneratedImage(
 export function lastUserMessageIndex(messages: ChatMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (isTurnPromptMessage(messages[i])) return i;
-  }
-  return -1;
-}
-
-/**
- * Last painted user row, including mid-turn steer / interjection.
- *
- * Turn-prompt helpers skip interjections so edit/rewind still treat the
- * original question as the turn start. Stream binding must not: after 引导
- * the pre-steer assistant is frozen, and leftover Host chunks on that id
- * would revive it (Worked-for rail swaps collapsed ↔ full tool list).
- */
-export function lastUserRowIndex(messages: ChatMessage[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") return i;
   }
   return -1;
 }
