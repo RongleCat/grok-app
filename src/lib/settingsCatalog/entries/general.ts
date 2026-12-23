@@ -406,6 +406,8 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
       "background wait",
       "no-wait-for-background",
       "background-wait-timeout",
+      "--background-wait-timeout",
+      "--no-wait-for-background",
       "headless wait",
       "background tasks",
       "wait for background",

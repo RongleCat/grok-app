@@ -176,7 +176,7 @@ pub(super) async fn verify_windows_signature(path: &Path) -> Result<(), String> 
 $ErrorActionPreference = 'Stop'
 $s = Get-AuthenticodeSignature -LiteralPath $env:GROK_INSTALL_STAGE
 if ($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate) { exit 1 }
-$rdns = $s.SignerCertificate.Subject -split ',\s*'
+$rdns = ($s.SignerCertificate.Subject -split ',\s*') -creplace '^S=', 'ST='
 if ($rdns.Count -ne 5) { exit 1 }
 foreach ($rdn in 'C=US','ST=Texas','L=Bastrop','O=X Corp.','CN=X Corp.') {
     if ($rdns -cnotcontains $rdn) { exit 1 }
