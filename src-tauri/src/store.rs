@@ -2151,6 +2151,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
         list.retain(|s| s.id != id_for_index);
         Ok(())
     })?;
+    crate::session_api::forget_external_queue(id);
     let dir = session_dir(id);
     let _ = fs::remove_dir_all(dir);
     Ok(())

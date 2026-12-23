@@ -33,6 +33,8 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 
+- Starting the app no longer risks losing your custom model settings.
+- Queued prompts wait for reconnection after a sign-in failure.
 - File cards follow the current project and SSH host when a conversation changes.
 - Windows previews keep the correct file when a long reply changes without changing length.
 - Saving several attachments at once no longer overwrites files with the same name.
@@ -50,6 +52,8 @@ See `docs/llm-wiki/release.md`.
 
 **中文 · 修复**
 
+- 修复了应用启动时偶发的自定义模型配置丢失。
+- 登录失败后，排队消息会等到该会话重新连接成功再发送。
 - 切换项目或 SSH 主机时，文件卡片会跟随当前路径更新。
 - Windows 上的长回复改写后，即使字数相同，预览文件也会更新。
 - 同时保存多个同名附件时，各自的内容都能保留。

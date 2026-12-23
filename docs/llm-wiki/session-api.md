@@ -50,8 +50,12 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 | `busy` | 409 | 保留：无法入队时的冲突（正常路径走 `queued`） |
 | `not_found` | 404 | 没有这条 App session |
 | `app_not_running` | 503 | **CLI 侧**：连不上 loopback（没有在跑的 Host）。HTTP 超时 / 5xx **不是**这个状态 |
-| `retry_later` | 503 | 连接超过 15 秒，或达到代理进程上限（`PROCESS_LIMIT`）。稍后重试时沿用原幂等键 |
+| `retry_later` | 503 | 连接超过 15 秒、达到代理进程上限（`PROCESS_LIMIT`），或队列已满、无法保存（`queue unavailable`）。稍后重试时沿用原幂等键 |
 | `error` | 400 | 空 prompt、项目未信任或连接失败等。目标会话断开时，`message` 保留 `AUTH_FAILED` 等错误码，不写入提供商原始错误。CLI 也把 HTTP 超时映射成 `error` |
+
+队列最多接受 200 条等待消息。达到上限后保留已接受的消息，新的请求返回 `retry_later`。只有队列成功写入后才返回 `queued`。
+
+已入队的消息遇到 `AUTH_FAILED` 时，Host 保留该会话的队首、顺序和回执，并停止反复启动 CLI。恢复认证后重新连接该会话，连接就绪时自动续发。其他会话仍可发送，临时连接失败和 `retry_later` 不触发认证暂停。
 
 `idempotencyKey` 命中则回放上次结果（磁盘 cap 200，续跑与新建共用同一个文件）。续跑按会话 ID 和 key 去重，兼容本会话的旧记录。同一会话并发提交相同 key 只派发一次。重复请求会返回原回执，即使原先返回 `queued` 也不会重新插入队列或通知界面。续跑的 `retry_later` 可以用原 key 重试。新建的 key 使用独立的 `session-new:` 前缀。校验失败（空 prompt、`source` 非法、项目找不到 / 未信任 / 路径缺失、`worktreePath` 不合法）**不写入**幂等记录，修好后可以用同一个 key 再试。会话行一旦写进 `sessions_index`，结果就会记住（含第一轮 `retry_later` 或连接失败），同 key 再请求不会再开第二条。
 

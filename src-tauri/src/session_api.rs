@@ -10,7 +10,15 @@
 //!   (`set_session_worktree`); it does not create a worktree or a new project.
 //! - Read one session's turn phase (#1356).
 
+mod queue;
 mod receipts;
+pub(crate) use queue::forget_external_queue;
+#[cfg(test)]
+use queue::queue_path;
+use queue::{
+    load_persisted_queue, persist_queue_item, requeue_persisted_front, take_persisted_head,
+    PersistedQueueItem,
+};
 use receipts::{claim_idempotency, continue_once, recall_create, remember_idempotency};
 use std::fs;
 use std::future::Future;
@@ -29,7 +37,7 @@ use tokio::sync::oneshot;
 
 use crate::paths::{app_data_root, ensure_app_dirs};
 use crate::session_fsm::SessionState;
-use crate::session_manager::{ExternalSessionSignals, SessionManager};
+use crate::session_manager::{ExternalSessionSignals, SessionManager, SessionSnapshot};
 use crate::store::{self, ChatMessageStored, SessionMeta};
 
 pub const SESSIONS_FLAG: &str = "--sessions";
@@ -54,9 +62,7 @@ const CREATE_IDEMPOTENCY_PREFIX: &str = "session-new:";
 
 const ENDPOINT_FILE: &str = "session-api.json";
 const IDEMPOTENCY_FILE: &str = "session-api-idempotency.json";
-const QUEUE_FILE: &str = "session-api-queue.json";
 const IDEMPOTENCY_CAP: usize = 200;
-const QUEUE_CAP: usize = 200;
 
 /// Bound `dispatch_turn` so HTTP/CLI never wait the connect 90s + send 90s
 /// worst case (~180s). Lock recovery is still knife-1's wall-clock abort.
@@ -66,7 +72,6 @@ pub const DISPATCH_TURN_TIMEOUT_SECS: u64 = 15;
 pub const CLI_HTTP_TIMEOUT_SECS: u64 = DISPATCH_TURN_TIMEOUT_SECS + 5;
 const HOST_BUSY_RETRY_MESSAGE: &str = "host busy: connect in progress, retry later";
 
-static QUEUE_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 fn drain_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -231,12 +236,18 @@ pub fn emit_external_queue(app: &AppHandle, session_id: &str, prompt: &str, item
 
 pub fn enqueue_while_busy(app: &AppHandle, session_id: &str, prompt: &str) -> TurnResult {
     let item_id = format!("q-ext-{}", uuid::Uuid::new_v4());
-    persist_queue_item(PersistedQueueItem {
+    if persist_queue_item(PersistedQueueItem {
         session_id: session_id.to_string(),
         item_id: item_id.clone(),
         prompt: prompt.to_string(),
         created_at: chrono::Utc::now().timestamp_millis(),
-    });
+        auth_paused: false,
+    })
+    .is_err()
+    {
+        crate::injected_prompts::disarm(session_id);
+        return TurnResult::fail(TurnStatus::RetryLater, session_id, "queue unavailable");
+    }
     if main_webview_can_drain(app) {
         emit_external_queue(app, session_id, prompt, &item_id);
     }
@@ -257,79 +268,33 @@ fn main_webview_can_drain(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PersistedQueue {
-    #[serde(default)]
-    items: Vec<PersistedQueueItem>,
+fn auth_failure(result: &TurnResult) -> bool {
+    result.status == TurnStatus::Error
+        && result.message.as_deref() == Some(crate::error::AgentErrorCode::AuthFailed.as_str())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedQueueItem {
-    session_id: String,
-    item_id: String,
-    prompt: String,
-    created_at: i64,
+fn queue_session_ready(signals: Option<ExternalSessionSignals>) -> bool {
+    signals.is_some_and(|s| s.state == SessionState::Ready && !s.has_last_error)
 }
 
-fn queue_path() -> PathBuf {
-    app_data_root().join(QUEUE_FILE)
-}
-
-fn load_persisted_queue_unlocked() -> PersistedQueue {
-    fs::read_to_string(queue_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedQueue>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_persisted_queue_unlocked(store: &PersistedQueue) {
-    let _ = ensure_app_dirs();
-    if let Ok(body) = serde_json::to_string_pretty(store) {
-        let _ = fs::write(queue_path(), body);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(queue_path(), fs::Permissions::from_mode(0o600));
+fn take_drainable_head(
+    item: &PersistedQueueItem,
+    focused: &SessionSnapshot,
+    signals: Option<ExternalSessionSignals>,
+) -> Option<PersistedQueueItem> {
+    if item.auth_paused {
+        if !queue_session_ready(signals) {
+            return None;
         }
+    } else if connect_failure(&item.session_id, focused)
+        .as_ref()
+        .is_some_and(auth_failure)
+    {
+        // A connection started by the UI, or detached by the 15s HTTP
+        // timeout, can fail after the original queued receipt was returned.
+        return take_persisted_head(&item.session_id, true);
     }
-}
-
-fn load_persisted_queue() -> PersistedQueue {
-    let _g = QUEUE_FILE_LOCK.lock();
-    load_persisted_queue_unlocked()
-}
-
-fn persist_queue_item(item: PersistedQueueItem) {
-    let _g = QUEUE_FILE_LOCK.lock();
-    let mut store = load_persisted_queue_unlocked();
-    store.items.retain(|e| e.item_id != item.item_id);
-    store.items.push(item);
-    if store.items.len() > QUEUE_CAP {
-        let drop_n = store.items.len() - QUEUE_CAP;
-        store.items.drain(0..drop_n);
-    }
-    save_persisted_queue_unlocked(&store);
-}
-
-fn take_persisted_head(session_id: &str) -> Option<PersistedQueueItem> {
-    let _g = QUEUE_FILE_LOCK.lock();
-    let mut store = load_persisted_queue_unlocked();
-    let idx = store
-        .items
-        .iter()
-        .position(|e| e.session_id == session_id)?;
-    let item = store.items.remove(idx);
-    save_persisted_queue_unlocked(&store);
-    Some(item)
-}
-
-fn requeue_persisted_front(item: PersistedQueueItem) {
-    let _g = QUEUE_FILE_LOCK.lock();
-    let mut store = load_persisted_queue_unlocked();
-    store.items.retain(|e| e.item_id != item.item_id);
-    store.items.insert(0, item);
-    save_persisted_queue_unlocked(&store);
+    take_persisted_head(&item.session_id, false)
 }
 
 pub fn emit_external_queue_take(app: &AppHandle, session_id: &str, item_id: &str) {
@@ -349,6 +314,10 @@ pub async fn drain_ready_external_queues(app: &AppHandle, mgr: &Arc<SessionManag
         return;
     };
     let items = load_persisted_queue().items;
+    if items.is_empty() {
+        return;
+    }
+    let focused = mgr.snapshot();
     let mut seen = std::collections::HashSet::<String>::new();
     for item in items {
         if !seen.insert(item.session_id.clone()) {
@@ -357,7 +326,11 @@ pub async fn drain_ready_external_queues(app: &AppHandle, mgr: &Arc<SessionManag
         if mgr.session_turn_busy(&item.session_id) {
             continue;
         }
-        let Some(head) = take_persisted_head(&item.session_id) else {
+        let signals = item
+            .auth_paused
+            .then(|| mgr.external_session_signals(&item.session_id))
+            .flatten();
+        let Some(head) = take_drainable_head(&item, &focused, signals) else {
             continue;
         };
         let prepared = match prepare_send(&head.session_id, &head.prompt, "external") {
@@ -375,7 +348,7 @@ pub async fn drain_ready_external_queues(app: &AppHandle, mgr: &Arc<SessionManag
                     error = ?e.message,
                     "external queue drain skipped (prepare_send); requeued"
                 );
-                requeue_persisted_front(head);
+                requeue_persisted_front(head, &e);
                 continue;
             }
         };
@@ -383,7 +356,7 @@ pub async fn drain_ready_external_queues(app: &AppHandle, mgr: &Arc<SessionManag
         if result.status == TurnStatus::TurnStarted || result.status == TurnStatus::Queued {
             emit_external_queue_take(app, &head.session_id, &head.item_id);
         } else {
-            requeue_persisted_front(head.clone());
+            requeue_persisted_front(head.clone(), &result);
             if main_webview_can_drain(app) {
                 emit_external_queue(app, &head.session_id, &head.prompt, &head.item_id);
             }
@@ -1005,10 +978,7 @@ pub async fn dispatch_turn_or_timeout(
 // The GUI projects failed connections as a disconnected snapshot. Do not
 // send against that slot: the second failure would mask the real cause.
 // Persist only the stable error code, never provider stderr or credentials.
-fn connect_failure(
-    sid: &str,
-    snapshot: &crate::session_manager::SessionSnapshot,
-) -> Option<TurnResult> {
+fn connect_failure(sid: &str, snapshot: &SessionSnapshot) -> Option<TurnResult> {
     if snapshot.session_id.as_deref() != Some(sid) || snapshot.state != SessionState::Disconnected {
         return None;
     }
@@ -1582,7 +1552,18 @@ pub fn session_detail(mgr: &SessionManager, id: &str) -> Result<SessionDetail, B
     let (last_assistant_message, last_is_error) =
         last_assistant_preview(&store::load_messages(&meta.id));
     let signals = mgr.external_session_signals(&meta.id);
-    let status = map_api_session_phase(signals.as_ref(), last_is_error);
+    // Switching focus can retire a disconnected slot. Its held prompt is
+    // still waiting for authentication, not an idle successful chat.
+    let mut status = map_api_session_phase(signals.as_ref(), last_is_error);
+    if status == ApiSessionPhase::Idle
+        && !queue_session_ready(signals)
+        && load_persisted_queue()
+            .items
+            .iter()
+            .any(|e| e.session_id == meta.id && e.auth_paused)
+    {
+        status = ApiSessionPhase::Error;
+    }
     Ok(SessionDetail {
         id: meta.id,
         title: meta.title,
@@ -2367,14 +2348,18 @@ mod tests {
             item_id: "q-1".into(),
             prompt: "hello".into(),
             created_at: 1,
-        });
+            auth_paused: false,
+        })
+        .unwrap();
         persist_queue_item(PersistedQueueItem {
             session_id: "s1".into(),
             item_id: "q-2".into(),
             prompt: "world".into(),
             created_at: 2,
-        });
-        let head = take_persisted_head("s1").expect("head");
+            auth_paused: false,
+        })
+        .unwrap();
+        let head = take_persisted_head("s1", false).expect("head");
         assert_eq!(head.item_id, "q-1");
         assert_eq!(head.prompt, "hello");
         let rest = load_persisted_queue();
@@ -2597,13 +2582,13 @@ mod tests {
         assert_eq!(truncate_chars("你好世界", 3), "你好…");
     }
 
-    struct Home {
+    pub(super) struct Home {
         dir: std::path::PathBuf,
         prev: Option<String>,
     }
 
     impl Home {
-        fn enter() -> Self {
+        pub(super) fn enter() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "grok-f5-{}-{}",
                 std::process::id(),
@@ -2701,6 +2686,126 @@ mod tests {
             result.message.unwrap().contains("does not exist"),
             "missing worktreePath must fail before the project index"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn queued_auth_failure_pauses_only_its_chat_and_keeps_the_receipt_until_reconnected() {
+        use crate::error::{AgentError, AgentErrorCode};
+        let _lock = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = Home::enter();
+        let sid = store::create_session(None, None, false).unwrap().id;
+        let mgr = SessionManager::new();
+        let first: PersistedQueueItem = serde_json::from_value(serde_json::json!({
+            "sessionId": sid, "itemId": "q-first", "prompt": "original", "createdAt": 1
+        }))
+        .unwrap();
+        // An older queue file has no authentication marker.
+        assert!(!first.auth_paused);
+        let receipt = continue_once(&sid, Some("same"), || async {
+            persist_queue_item(first.clone()).unwrap();
+            TurnResult {
+                status: TurnStatus::Queued,
+                queue_item_id: Some(first.item_id.clone()),
+                queued_prompt: Some(first.prompt.clone()),
+                ..TurnResult::started(&sid)
+            }
+        })
+        .await;
+        persist_queue_item(PersistedQueueItem {
+            item_id: "q-second".into(),
+            ..first.clone()
+        })
+        .unwrap();
+        let other = PersistedQueueItem {
+            session_id: "other".into(),
+            item_id: "q-other".into(),
+            ..first.clone()
+        };
+        persist_queue_item(other.clone()).unwrap();
+        let mut failed = mgr.snapshot();
+        failed.session_id = Some(sid.clone());
+        failed.state = SessionState::Disconnected;
+        failed.last_error = Some(AgentError::new(
+            AgentErrorCode::AuthFailed,
+            "private details",
+        ));
+        // An outstanding connection can fail *after* queued / retry_later.
+        crate::injected_prompts::arm(&sid, "external");
+        assert!(take_drainable_head(&first, &failed, None).is_none());
+        assert_eq!(crate::injected_prompts::take_armed_marker(&sid), None);
+        assert_eq!(
+            take_drainable_head(&other, &failed, None).unwrap().item_id,
+            "q-other"
+        );
+        assert!(!fs::read_to_string(queue_path())
+            .unwrap()
+            .contains("private details"));
+
+        let unfocused = mgr.snapshot();
+        for _ in 0..20 {
+            let paused = &load_persisted_queue().items[0];
+            assert!(paused.auth_paused);
+            assert!(take_drainable_head(paused, &unfocused, None).is_none());
+        }
+        assert_eq!(
+            session_detail(&mgr, &sid).unwrap().status,
+            ApiSessionPhase::Error
+        );
+        let replay =
+            continue_once(&sid, Some("same"), || async { unreachable!("duplicate") }).await;
+        assert_eq!(replay.queue_item_id, receipt.queue_item_id);
+        let paused = &load_persisted_queue().items[0];
+        let mut signals = ExternalSessionSignals::parked_idle();
+        signals.state = SessionState::Connecting;
+        assert!(take_drainable_head(paused, &unfocused, Some(signals)).is_none());
+        signals.state = SessionState::Ready;
+        let resumed = take_drainable_head(paused, &unfocused, Some(signals)).unwrap();
+        assert!(!resumed.auth_paused);
+        assert_eq!(resumed.item_id, "q-first");
+        assert_eq!(resumed.prompt, "original");
+        assert_eq!(resumed.created_at, 1);
+        assert_eq!(load_persisted_queue().items[0].item_id, "q-second");
+    }
+
+    #[test]
+    fn queued_auth_failure_during_dispatch_holds_the_original_head_but_transient_errors_retry() {
+        let _lock = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = Home::enter();
+        let idle = SessionManager::new().snapshot();
+        let original = PersistedQueueItem {
+            session_id: "chat".into(),
+            item_id: "request".into(),
+            prompt: "test".into(),
+            created_at: 1,
+            auth_paused: false,
+        };
+        requeue_persisted_front(
+            original,
+            &TurnResult::fail(TurnStatus::Error, "chat", "AUTH_FAILED"),
+        );
+        let paused = &load_persisted_queue().items[0];
+        assert!(take_drainable_head(paused, &idle, None).is_none());
+        let mut head =
+            take_drainable_head(paused, &idle, Some(ExternalSessionSignals::parked_idle()))
+                .unwrap();
+        for failure in [
+            TurnResult::fail(TurnStatus::RetryLater, "chat", HOST_BUSY_RETRY_MESSAGE),
+            TurnResult::fail(TurnStatus::RetryLater, "chat", "PROCESS_LIMIT"),
+            TurnResult::fail(TurnStatus::Error, "chat", "NETWORK_PROVIDER"),
+            TurnResult::fail(TurnStatus::Error, "chat", "auth endpoint timeout"),
+            TurnResult::fail(TurnStatus::RetryLater, "chat", "AUTH_FAILED"),
+        ] {
+            requeue_persisted_front(head, &failure);
+            let retry = &load_persisted_queue().items[0];
+            assert!(!retry.auth_paused);
+            head = take_drainable_head(retry, &idle, None).unwrap();
+            assert_eq!(head.item_id, "request");
+        }
     }
 
     #[tokio::test]
