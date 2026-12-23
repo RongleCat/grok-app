@@ -13,6 +13,12 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+## [0.2.52] - 2026-12-24
+
+> **Highlight:** Grok Build 2 brings a live model catalog, while long chats and Windows hooks stay reliable.
+>
+> **中文 · 亮点：** Grok Build 2 带来实时模型目录，长对话和 Windows hook 更稳定。
+
 ### Added
 
 - Grok Build 2.0 now shows your signed-in models, context sizes and remaining quota.
