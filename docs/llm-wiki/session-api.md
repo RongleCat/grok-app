@@ -50,8 +50,8 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 | `busy` | 409 | 保留：无法入队时的冲突（正常路径走 `queued`） |
 | `not_found` | 404 | 没有这条 App session |
 | `app_not_running` | 503 | **CLI 侧**：连不上 loopback（没有在跑的 Host）。HTTP 超时 / 5xx **不是**这个状态 |
-| `retry_later` | 503 | Host 忙于 connect（15s 内没派出去）。请稍后重试；App 仍在跑 |
-| `error` | 400 | 空 prompt / 项目未信任 / 连接失败等；CLI 把 HTTP 超时也映射成 `error` |
+| `retry_later` | 503 | 连接超过 15 秒，或达到代理进程上限（`PROCESS_LIMIT`）。稍后重试时沿用原幂等键 |
+| `error` | 400 | 空 prompt、项目未信任或连接失败等。目标会话断开时，`message` 保留 `AUTH_FAILED` 等错误码，不写入提供商原始错误。CLI 也把 HTTP 超时映射成 `error` |
 
 `idempotencyKey` 命中则回放上次结果（磁盘 cap 200，续跑与新建共用同一个文件）。新建的 key 在文件里带 `session-new:` 前缀，避免和某次续跑的 key 互相回放。校验失败（空 prompt、`source` 非法、项目找不到 / 未信任 / 路径缺失、`worktreePath` 不合法）**不写入**幂等记录，修好后可以用同一个 key 再试。会话行一旦写进 `sessions_index`，结果就会记住（含第一轮 `retry_later` 或连接失败），同 key 再请求不会再开第二条。
 

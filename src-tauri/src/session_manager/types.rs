@@ -55,23 +55,17 @@ pub(super) fn sanitize_error_detail(raw: &str) -> String {
     } else if let Some(idx) = s.find("stderr:") {
         s.truncate(idx);
     }
-    // Strip ANSI SGR if any leaked through.
+    // Strip ANSI CSI sequences without splitting UTF-8 paths. A truncated
+    // control sequence must not swallow the non-ASCII text that follows.
     let mut cleaned = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            i += 2;
-            while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        } else {
+            cleaned.push(ch);
         }
-        cleaned.push(bytes[i] as char);
-        i += 1;
     }
     let s = cleaned.trim().to_string();
     // Compact known host timeouts to a short stable tag (UI maps via code + this).
@@ -601,6 +595,11 @@ fn find_https_url_near(text: &str, must_contain: &str) -> Option<String> {
 /// Normalize ACP kind tokens so journal reload classifies correctly.
 pub(super) fn normalize_tool_kind_for_journal(kind: &str, title: &str) -> String {
     let k = kind.trim().to_ascii_lowercase();
+    // Build includes the target path in edit titles. A filename such as
+    // __init__.py must not override the structured kind on a sparse completion.
+    if matches!(k.as_str(), "edit" | "write") {
+        return k;
+    }
     let t = title.trim().to_ascii_lowercase();
     if k == "fetch" || t.starts_with("fetch:") || t == "web_fetch" || t.contains("web_fetch") {
         return "web_fetch".into();
@@ -2118,14 +2117,53 @@ pub(super) fn should_apply_provider_retry_abort_flags(
     )
 }
 
+#[test]
+fn sanitize_error_detail_keeps_unicode_paths_and_strips_ansi() {
+    let path = r"C:\项目 甲\文档📁\说明.md";
+    let raw = format!("\x1b[1;31m写入失败\x1b[0m {path}; stderr: ignored");
+    assert_eq!(sanitize_error_detail(&raw), format!("写入失败 {path}"));
+    assert_eq!(sanitize_error_detail("\x1b[31权限不足"), "权限不足");
+    assert_eq!(
+        sanitize_error_detail(&"文".repeat(54)),
+        format!("{}…", "文".repeat(53))
+    );
+}
+
 #[cfg(test)]
 mod completed_edit_tests {
     use super::{
-        extract_tool_content_snippets, extract_tool_ui_fields, remember_tool_identity,
-        resolve_tool_identity,
+        enrich_tool_identity_from_raw, extract_tool_content_snippets, extract_tool_ui_fields,
+        normalize_tool_kind_for_journal, remember_tool_identity, resolve_tool_identity,
     };
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn file_names_cannot_reclassify_a_confirmed_edit_as_mcp_or_web() {
+        for path in [
+            r"C:\项目 甲\__init__.py",
+            "src/web_fetch.rs",
+            "web_search/test.ts",
+        ] {
+            let cache = Mutex::default();
+            let start =
+                json!({"sessionUpdate":"tool_call", "_meta":{"x.ai/tool":{"name":"write"}}});
+            remember_tool_identity(&cache, "s", "w", "write", "", &start);
+            let title = format!("Write `{path}`");
+            remember_tool_identity(&cache, "s", "w", &title, "edit", &json!({}));
+            // Build 2.0.25 omits both title and kind on the final diff.
+            let done = json!({"status":"completed","content":[{"type":"diff","path":path}]});
+            remember_tool_identity(&cache, "s", "w", "", "", &done);
+            let (title, kind, _, _) = resolve_tool_identity(&cache, "s", "w", "", "");
+            let (kind, title) = enrich_tool_identity_from_raw(&done, &title, &kind);
+            assert_eq!(normalize_tool_kind_for_journal(&kind, &title), "edit");
+            assert_eq!(normalize_tool_kind_for_journal("write", &title), "write");
+        }
+        assert_eq!(
+            normalize_tool_kind_for_journal("other", "server__write"),
+            "use_tool"
+        );
+    }
 
     #[test]
     fn sparse_write_updates_keep_the_target_until_the_id_is_reused() {

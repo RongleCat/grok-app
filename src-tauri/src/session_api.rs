@@ -1050,6 +1050,24 @@ pub async fn dispatch_turn_or_timeout(
     .await
 }
 
+// The GUI projects failed connections as a disconnected snapshot. Do not
+// send against that slot: the second failure would mask the real cause.
+// Persist only the stable error code, never provider stderr or credentials.
+fn connect_failure(
+    sid: &str,
+    snapshot: &crate::session_manager::SessionSnapshot,
+) -> Option<TurnResult> {
+    if snapshot.session_id.as_deref() != Some(sid) || snapshot.state != SessionState::Disconnected {
+        return None;
+    }
+    let code = snapshot.last_error.as_ref()?.code;
+    let status = match code {
+        crate::error::AgentErrorCode::ProcessLimit => TurnStatus::RetryLater,
+        _ => TurnStatus::Error,
+    };
+    Some(TurnResult::fail(status, sid, code.as_str()))
+}
+
 pub async fn dispatch_turn(
     app: &AppHandle,
     mgr: &Arc<SessionManager>,
@@ -1068,16 +1086,20 @@ pub async fn dispatch_turn(
         armed.keep();
         return enqueue_while_busy(app, &sid, &req.prompt);
     }
-    if let Err(e) = mgr
+    let snapshot = match mgr
         .connect(app.clone(), req.project_path, Some(sid.clone()), None, None)
         .await
     {
-        return TurnResult::fail(TurnStatus::Error, sid, format!("connect failed: {e}"));
-    }
+        Ok(snapshot) => snapshot,
+        Err(e) => return TurnResult::fail(TurnStatus::Error, sid, format!("connect failed: {e}")),
+    };
     // Connect can race a new turn; treat that as queue, never interrupt.
     if mgr.session_turn_busy(&sid) {
         armed.keep();
         return enqueue_while_busy(app, &sid, &req.prompt);
+    }
+    if let Some(failure) = connect_failure(&sid, &snapshot) {
+        return failure;
     }
     match mgr
         .send_message(
@@ -2256,6 +2278,36 @@ mod tests {
         assert_eq!(status_for(&TurnStatus::Queued), StatusCode::ACCEPTED);
         let raw = serde_json::to_value(TurnStatus::Queued).unwrap();
         assert_eq!(raw, serde_json::json!("queued"));
+    }
+
+    #[test]
+    fn failed_connection_preserves_only_the_requested_sessions_error_code() {
+        use crate::error::{AgentError, AgentErrorCode};
+        let mut snap = crate::session_manager::SessionSnapshot {
+            session_id: Some("a".into()),
+            agent_session_id: None,
+            state: SessionState::Disconnected,
+            last_error: Some(AgentError::new(
+                AgentErrorCode::AuthFailed,
+                "private details",
+            )),
+            streaming_message_id: None,
+            backend: "acp".into(),
+            model_id: None,
+            project_path: None,
+            title: String::new(),
+        };
+        let result = connect_failure("a", &snap).unwrap();
+        assert_eq!(result.status, TurnStatus::Error);
+        assert_eq!(result.message.as_deref(), Some("AUTH_FAILED"));
+        assert!(connect_failure("b", &snap).is_none());
+        snap.last_error = Some(AgentError::new(AgentErrorCode::ProcessLimit, "limit"));
+        assert_eq!(
+            connect_failure("a", &snap).unwrap().status,
+            TurnStatus::RetryLater
+        );
+        snap.state = SessionState::Ready;
+        assert!(connect_failure("a", &snap).is_none());
     }
 
     #[test]
