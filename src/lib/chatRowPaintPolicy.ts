@@ -86,9 +86,11 @@ export function chatRichBandNeedsFollowUp(
   committed: ChatRichBand,
   target: ChatRichBand,
 ): boolean {
-  return (
-    committed.richStart !== target.richStart ||
-    committed.richEnd !== target.richEnd
+  // Hysteresis intentionally retains a few extra rows. They do not need
+  // hydration and will not shrink on another frame with the same target.
+  return !chatRichBandIsEmpty(target) && (
+    committed.richStart > target.richStart ||
+    committed.richEnd < target.richEnd
   );
 }
 

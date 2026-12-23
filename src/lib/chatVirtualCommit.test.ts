@@ -16,6 +16,26 @@ function win(
 }
 
 describe("planChatVirtualWindowCommit", () => {
+  it("stops scheduling idle frames once the retained rows cover the target", () => {
+    const count = 80;
+    const offsets = cumulativeOffsets(count, () => 100);
+    const next = win({ start: 5, end: 60, richStart: 22, richEnd: 34, totalHeight: 8000 });
+    const plan = (committed: ChatVirtualWindow) => planChatVirtualWindowCommit({
+      next, committed, offsets, count, viewTop: 2600, viewBottom: 3000,
+      pinToBottom: false, freezeRich: false, scrollTopWasWritten: false,
+    });
+    // Keep a couple of extra rows at the start; hydrate the missing end
+    // in batches, then let the animation frame queue drain.
+    const first = plan({ ...next, richStart: 20, richEnd: 30 });
+    expect(first.needsFollowUp).toBe(true);
+    const last = plan(first.window);
+    expect(last.window.richStart).toBe(20);
+    expect(last.window.richEnd).toBe(34);
+    expect(last.needsFollowUp).toBe(false);
+    expect(plan(last.window).needsFollowUp).toBe(false);
+    expect(plan({ ...next, richEnd: 36 }).needsFollowUp).toBe(false);
+  });
+
   it("keeps a viewport hole on the urgent lane", () => {
     const count = 80;
     const offsets = cumulativeOffsets(count, () => 100);
