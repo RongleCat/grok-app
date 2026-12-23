@@ -8,6 +8,8 @@ import type { ChatFindMatch } from "@/lib/chatFind";
 export type ChatFindLiveActive = {
   messageId: string;
   occurrence: number;
+  /** Repeated explicit navigation to the same hit, independent of stream ticks. */
+  reveal?: number;
 };
 
 export type ChatFindLiveSnapshot = {
@@ -51,6 +53,16 @@ export function subscribeChatFindLive(listener: Listener): () => void {
 export function resetChatFindLive(): void {
   if (snapshot === EMPTY_CHAT_FIND_LIVE) return;
   snapshot = EMPTY_CHAT_FIND_LIVE;
+  emit();
+}
+
+export function revealCurrentChatFindHit(): void {
+  const active = snapshot.active;
+  if (!active) return;
+  snapshot = {
+    ...snapshot,
+    active: { ...active, reveal: (active.reveal ?? 0) + 1 },
+  };
   emit();
 }
 

@@ -6,6 +6,7 @@ type JumpOptions = Pick<UseChatMessageVirtualizerResult, "getRowOffsets" | "onVi
   rows: readonly { id: string }[];
   scrollRef: RefObject<HTMLElement | null>;
   isPinnedRef: RefObject<boolean>;
+  pauseForNavigation: () => void;
   navLockUntilRef: RefObject<number>;
   setLocateTargetId: (id: string | null) => void;
 };
@@ -16,7 +17,7 @@ type JumpOptions = Pick<UseChatMessageVirtualizerResult, "getRowOffsets" | "onVi
  * leave the target hundreds of rows outside the mount window.
  */
 export function useTranscriptJump({
-  sessionKey, rows, scrollRef, isPinnedRef, navLockUntilRef,
+  sessionKey, rows, scrollRef, isPinnedRef, pauseForNavigation, navLockUntilRef,
   getRowOffsets, onViewportScroll, setLocateTargetId,
 }: JumpOptions) {
   const frame = useRef<number | null>(null);
@@ -39,7 +40,7 @@ export function useTranscriptJump({
     const index = rows.findIndex((row) => row.id === id);
     if (!viewport || index < 0) return false;
     cancel();
-    isPinnedRef.current = false;
+    pauseForNavigation();
     navLockUntilRef.current = performance.now() + 1200;
     setLocateTargetId(id);
 
@@ -87,6 +88,11 @@ export function useTranscriptJump({
     let aligned = false;
     const align = () => {
       frame.current = null;
+      // A manual send or the back-to-bottom button supersedes this jump.
+      if (isPinnedRef.current) {
+        interrupt();
+        return;
+      }
       if (alignRow()) {
         if (aligned) return;
         aligned = true;
@@ -117,5 +123,5 @@ export function useTranscriptJump({
       navLockUntilRef.current = performance.now() + 120;
     }, 700);
     return true;
-  }, [cancel, rows, scrollRef, isPinnedRef, setLocateTargetId, getRowOffsets, onViewportScroll, navLockUntilRef]);
+  }, [cancel, rows, scrollRef, isPinnedRef, pauseForNavigation, setLocateTargetId, getRowOffsets, onViewportScroll, navLockUntilRef]);
 }

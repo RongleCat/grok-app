@@ -173,7 +173,9 @@ export function useChatMessageVirtualizer(
     offsetsCacheRef.current = null;
     pendingAnchorOffsetRef.current = 0;
     pinnedPreCommitBottomDistRef.current = 0;
-    forceOpenSnapRef.current = true;
+    // A short chat opens in full. It may cross the windowing threshold
+    // much later, after a search or scroll has already released follow.
+    forceOpenSnapRef.current = virtualized;
     fingerDownRef.current = false;
     scrollingRef.current = false;
     if (sharedRowObserverRef.current) {

@@ -89,6 +89,34 @@ describe("useChatMessageVirtualizer", () => {
     expect(result.current.paddingBottom).toBe(0);
   });
 
+  it("does not replay an old open snap when a short chat grows during a search", () => {
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", { value: 600 });
+    Object.defineProperty(viewport, "scrollHeight", { value: 8000 });
+    const isPinnedRef = { current: true };
+    const viewportRef = { current: viewport };
+    const { result, rerender } = renderHook(
+      ({ key, count }) => useChatMessageVirtualizer({
+        itemCount: count,
+        getKey: (i) => "item-" + i,
+        getEstimateHeight: () => 100,
+        viewportRef,
+        isPinnedRef,
+        conversationKey: key,
+        threshold: 10,
+      }),
+      { initialProps: { key: "pending", count: 0 } },
+    );
+    rerender({ key: "ready", count: 8 });
+    expect(result.current.virtualized).toBe(false);
+    isPinnedRef.current = false;
+    viewport.scrollTop = 100;
+    rerender({ key: "ready", count: 80 });
+    expect(result.current.virtualized).toBe(true);
+    expect(result.current.start).toBe(0);
+    expect(result.current.richEnd).toBeLessThan(80);
+  });
+
   it("activates virtualization when itemCount exceeds threshold", () => {
     const viewport = document.createElement("div");
     Object.defineProperty(viewport, "clientHeight", { value: 600, configurable: true });

@@ -66,6 +66,8 @@ export type UseStickToBottomResult = {
   contentRef: RefObject<HTMLDivElement | null>;
   onScroll: (e: UIEvent<HTMLDivElement>) => void;
   scrollToBottom: (behavior?: ScrollBehavior) => void;
+  /** Suspend follow across virtualizer reflows until real input resumes. */
+  pauseForNavigation: () => void;
   /** True while auto-follow is active (ref, not reactive). */
   isPinnedRef: RefObject<boolean>;
   /** Reactive: show "back to bottom" control when user has scrolled up. */
@@ -100,6 +102,7 @@ export function useStickToBottom(
    * (or force-stick). Prevents re-pin while still inside the near threshold.
    */
   const escapedRef = useRef(false);
+  const navigatingRef = useRef(false);
   /**
    * Last intentional user gesture toward latest content. Cleared on scroll-up.
    * Used with hardBottom so landing at max scrollTop re-pins even when the
@@ -126,6 +129,7 @@ export function useStickToBottom(
   const conversationKeyRef = useRef(conversationKey);
   if (conversationKeyRef.current !== conversationKey) {
     conversationKeyRef.current = conversationKey;
+    navigatingRef.current = false;
     escapedRef.current = false;
     isPinnedRef.current = true;
     userIntentDownRef.current = false;
@@ -165,6 +169,21 @@ export function useStickToBottom(
     }
   }, []);
 
+  const pauseForNavigation = useCallback(() => {
+    navigatingRef.current = true;
+    escapedRef.current = true;
+    isPinnedRef.current = false;
+    userIntentDownRef.current = false;
+    bottomIntentUntilRef.current = 0;
+    openFollowUntilRef.current = 0;
+    ignoreScrollTopRef.current = undefined;
+    if (scrollDebounceTimerRef.current != null) {
+      clearTimeout(scrollDebounceTimerRef.current);
+      scrollDebounceTimerRef.current = null;
+    }
+    syncShowBack();
+  }, [syncShowBack]);
+
   const applyScrollTop = useCallback((top: number) => {
     const el = viewportRef.current;
     if (!el) return;
@@ -194,6 +213,7 @@ export function useStickToBottom(
     (behavior: ScrollBehavior = "instant") => {
       const el = viewportRef.current;
       if (!el) return;
+      navigatingRef.current = false;
       escapedRef.current = false;
       isPinnedRef.current = true;
       userIntentDownRef.current = false;
@@ -206,7 +226,7 @@ export function useStickToBottom(
         // Snap pin state; showBack clears once we land near bottom via scroll.
         const start = performance.now();
         const tick = () => {
-          if (!viewportRef.current) return;
+          if (!viewportRef.current || !isPinnedRef.current) return;
           const near = isNearBottom(
             viewportRef.current.scrollTop,
             viewportRef.current.scrollHeight,
@@ -323,6 +343,13 @@ export function useStickToBottom(
       lastScrollTopRef.current = scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
       ignoreScrollTopRef.current = undefined;
+
+      // Spacer replacement can land at a temporary hard bottom during a
+      // search/rail jump. That positive delta is not an intent to follow.
+      if (navigatingRef.current) {
+        syncShowBack();
+        return;
+      }
 
       // Follow / virtual pin-snap wrote scrollTop. That is not a user leave.
       // Using ignore as previousScrollTop used to invent a 10px+ "scroll-up"
@@ -506,6 +533,7 @@ export function useStickToBottom(
     };
 
     const handleWheel = (e: WheelEvent) => {
+      navigatingRef.current = false;
       lastUserInputAt = stickNowMs();
       if (
         shouldPreventPinnedBottomWheel({
@@ -560,7 +588,7 @@ export function useStickToBottom(
         userIntentDownRef.current = true;
         if (escapedRef.current) {
           requestAnimationFrame(() => {
-            if (!viewportRef.current) return;
+            if (!viewportRef.current || !userIntentDownRef.current) return;
             const v = viewportRef.current;
             // Hard bottom only — the 100px near band yanks back after a
             // trackpad escape and is the bottom-of-chat jitter.
@@ -585,6 +613,7 @@ export function useStickToBottom(
       touchY = e.touches[0]?.clientY ?? null;
     };
     const onTouchMove = (e: TouchEvent) => {
+      navigatingRef.current = false;
       lastUserInputAt = stickNowMs();
       const y = e.touches[0]?.clientY;
       if (touchY == null || y == null) return;
@@ -612,7 +641,7 @@ export function useStickToBottom(
       // After a fling toward latest, re-pin only if we settled on the end.
       if (userIntentDownRef.current && escapedRef.current) {
         requestAnimationFrame(() => {
-          if (!viewportRef.current) return;
+          if (!viewportRef.current || !userIntentDownRef.current) return;
           const v = viewportRef.current;
           if (isHardBottom(v.scrollTop, v.scrollHeight, v.clientHeight)) {
             escapedRef.current = false;
@@ -658,6 +687,7 @@ export function useStickToBottom(
     clampGuardRaf = requestAnimationFrame(clampGuardTick);
 
     const markUserInput = () => {
+      navigatingRef.current = false;
       lastUserInputAt = stickNowMs();
     };
     el.addEventListener("scroll", handleScroll, { passive: true });
@@ -714,7 +744,7 @@ export function useStickToBottom(
     let cancelled = false;
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
-      if (cancelled) return;
+      if (cancelled || !isPinnedRef.current) return;
       scrollToBottom("instant");
       raf2 = requestAnimationFrame(() => {
         if (!cancelled && !escapedRef.current) scrollToBottom("instant");
@@ -727,7 +757,7 @@ export function useStickToBottom(
     };
   }, [conversationKey, enabled, scrollToBottom]);
 
-  // User sent / turn became busy → force follow even if they had scrolled up.
+  // User sent → force follow even if they had scrolled up.
   // Layout first so the virtual list's itemCount effect sees pin=true in the
   // same frame (avoids a browse-window flash, then a snap). One rAF covers
   // the new bubble height that is not measured until after paint.
@@ -737,7 +767,9 @@ export function useStickToBottom(
     isPinnedRef.current = true;
     userIntentDownRef.current = false;
     scrollToBottom("instant");
-    const raf = requestAnimationFrame(() => scrollToBottom("instant"));
+    const raf = requestAnimationFrame(() => {
+      if (isPinnedRef.current) scrollToBottom("instant");
+    });
     return () => cancelAnimationFrame(raf);
   }, [forceStickKey, enabled, scrollToBottom]);
 
@@ -989,6 +1021,7 @@ export function useStickToBottom(
     contentRef,
     onScroll,
     scrollToBottom,
+    pauseForNavigation,
     isPinnedRef,
     showBack: showBackRef.current,
     subscribeShowBack,

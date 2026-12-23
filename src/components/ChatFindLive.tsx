@@ -11,6 +11,7 @@ import {
 } from "@/lib/chatFind";
 import {
   publishChatFindLive,
+  revealCurrentChatFindHit,
   resetChatFindLive,
 } from "@/lib/chatFindLiveStore";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
@@ -77,6 +78,14 @@ export function ChatFindLive({
     };
   }, []);
 
+  function navigate(direction: 1 | -1) {
+    if (matches.length === 1) {
+      revealCurrentChatFindHit();
+      return;
+    }
+    setIndex((i) => stepChatFindIndex(i, matches.length, direction));
+  }
+
   return (
     <ChatFindBar
       focusNonce={focusNonce}
@@ -88,12 +97,8 @@ export function ChatFindLive({
         setQuery(q);
         setIndex(0);
       }}
-      onPrev={() =>
-        setIndex((i) => stepChatFindIndex(i, matches.length, -1))
-      }
-      onNext={() =>
-        setIndex((i) => stepChatFindIndex(i, matches.length, 1))
-      }
+      onPrev={() => navigate(-1)}
+      onNext={() => navigate(1)}
       onClose={onClose}
     />
   );

@@ -22,6 +22,39 @@ describe("useStickToBottom bottom rebound", () => {
     vi.unstubAllGlobals();
   });
 
+  it("ignores spacer clamps and queued pin frames during navigation until a real downward gesture", () => {
+    const viewport = document.createElement("div");
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 1000 },
+      clientHeight: { value: 400 },
+      clientWidth: { value: 800 },
+    });
+    const { result, rerender } = renderHook(
+      ({ key }) => useStickToBottom({ conversationKey: key, forceStickKey: key }),
+      { initialProps: { key: "before-attach" } },
+    );
+    result.current.viewportRef.current = viewport;
+    rerender({ key: "attached" });
+    act(() => {
+      result.current.pauseForNavigation();
+      viewport.scrollTop = 80;
+      viewport.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(60);
+    });
+    expect(viewport.scrollTop).toBe(80);
+    act(() => {
+      viewport.scrollTop = 600;
+      viewport.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(60);
+    });
+    expect(result.current.isPinnedRef.current).toBe(false);
+    act(() => {
+      viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: 20 }));
+      vi.advanceTimersByTime(60);
+    });
+    expect(result.current.isPinnedRef.current).toBe(true);
+  });
+
   it("snaps to the latest max after a downward overscroll rebounds upward", () => {
     const viewport = document.createElement("div");
     const content = document.createElement("div");

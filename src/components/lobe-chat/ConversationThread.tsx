@@ -86,6 +86,7 @@ import {
   thinkingUnitStartedAt,
 } from "@/lib/thinkingStartAnchor";
 import { formatMessageTime, formatRelativeTime } from "@/lib/accountUi";
+import type { ChatFindLiveActive } from "@/lib/chatFindLiveStore";
 import type { MessageTimeFormat } from "@/lib/messageTimeFormatPref";
 import { computeMessageLength } from "@/lib/messageLength";
 import {
@@ -508,7 +509,7 @@ export interface ConversationThreadProps {
   /** Message ids that contain at least one match. */
   findHitMessageIds?: ReadonlySet<string>;
   /** Active match target for scroll / current mark. */
-  findActive?: { messageId: string; occurrence: number } | null;
+  findActive?: ChatFindLiveActive | null;
   /**
    * Stored session id for copy-link deep hashes (`#/session/<id>/m/<mid>`).
    * Draft / new-chat leaves this null — copy link is hidden.
@@ -1769,31 +1770,24 @@ export function ConversationThread({
   // Keep tick in the render graph so interval updates recompute labels.
   void relativeTick;
 
-  /**
-   * Force stick-to-bottom when a new user turn starts **and** when the turn
-   * becomes busy (streaming / permission). Key must not change when the turn
-   * ends, or a user who scrolled up mid-stream would be yanked back.
-   */
-  const prevTurnBusyRef = useRef(false);
-  const prevLastUserIdForStickRef = useRef<string | null>(null);
+  // Only an actual new prompt may take the reader back to the tail.
+  // API / monitor wakes and steers also have role=user.
   const stickUserRef = useRef<{
     id: string | null;
     count: number;
     conversationKey: string;
   }>({ id: null, count: 0, conversationKey: "" });
-  const [stickBump, setStickBump] = useState(0);
   const turnBusyForStick =
     sessionState === "streaming" || sessionState === "awaiting_permission";
-  const lastUserIdRaw = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.role === "user") return messages[i]!.id;
+  const { lastUserIdRaw, lastUserCount } = useMemo(() => {
+    let id: string | null = null;
+    let count = 0;
+    for (const m of messages) {
+      if (!isTurnPromptMessage(m)) continue;
+      id = m.id;
+      count++;
     }
-    return null;
-  }, [messages]);
-  const lastUserCount = useMemo(() => {
-    let n = 0;
-    for (const m of messages) if (m.role === "user") n += 1;
-    return n;
+    return { lastUserIdRaw: id, lastUserCount: count };
   }, [messages]);
   const conversationKeyForStick = transcriptStickIdentity({
     sessionKey: sessionKey ?? "chat",
@@ -1817,29 +1811,6 @@ export function ConversationThread({
     };
     return next;
   }, [lastUserIdRaw, lastUserCount, conversationKeyForStick]);
-  useEffect(() => {
-    if (turnBusyForStick && !prevTurnBusyRef.current) {
-      // Same user turn became busy (regenerate / permission) — bump.
-      // A new lastUserId already changes forceStickKey; bumping again
-      // would snap twice (#703 send flicker).
-      if (
-        shouldBumpStickOnBusyEdge(
-          lastUserIdForStick,
-          prevLastUserIdForStickRef.current,
-        )
-      ) {
-        setStickBump((n) => n + 1);
-      }
-    }
-    prevTurnBusyRef.current = turnBusyForStick;
-    prevLastUserIdForStickRef.current = lastUserIdForStick;
-  }, [turnBusyForStick, lastUserIdForStick]);
-
-  const forceStickKey = useMemo(() => {
-    if (!lastUserIdForStick && stickBump === 0) return null;
-    // stickBump only increments on busy edge — end-of-turn leaves it stable.
-    return `${lastUserIdForStick ?? "turn"}:${stickBump}`;
-  }, [lastUserIdForStick, stickBump]);
 
   /** Last non-streaming assistant in the current user turn — regenerate target. */
   const regenerableAssistantId = useMemo(
@@ -1865,12 +1836,28 @@ export function ConversationThread({
     viewportRef: scrollRef,
     contentRef,
     scrollToBottom,
+    pauseForNavigation,
     isPinnedRef,
     subscribeShowBack,
   } = useStickToBottom({
     conversationKey: conversationKeyForStick,
-    forceStickKey,
+    forceStickKey: lastUserIdForStick,
   });
+
+  // A busy edge can precede the auto_wake row. Refresh an existing pin
+  // without forcing one, or scheduling another render after a search.
+  const prevTurnBusyRef = useRef(false);
+  const prevLastUserIdForStickRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (
+      turnBusyForStick && !prevTurnBusyRef.current && isPinnedRef.current &&
+      shouldBumpStickOnBusyEdge(lastUserIdForStick, prevLastUserIdForStickRef.current)
+    ) {
+      scrollToBottom("instant");
+    }
+    prevTurnBusyRef.current = turnBusyForStick;
+    prevLastUserIdForStickRef.current = lastUserIdForStick;
+  }, [turnBusyForStick, lastUserIdForStick, isPinnedRef, scrollToBottom]);
 
   /**
    * Following through a live turn: thinking / work collapse on settle can
@@ -1887,7 +1874,7 @@ export function ConversationThread({
       !shouldSnapToTailOnTurnSettle({
         wasBusy,
         nowBusy: turnBusyForStick,
-        wasPinned: pinnedThroughTurnRef.current,
+        wasPinned: pinnedThroughTurnRef.current && isPinnedRef.current,
       })
     ) {
       return;
@@ -2534,7 +2521,7 @@ export function ConversationThread({
   });
 
   const jump = useTranscriptJump({
-    rows: transcriptMessages, sessionKey, scrollRef, isPinnedRef, navLockUntilRef,
+    rows: transcriptMessages, sessionKey, scrollRef, isPinnedRef, pauseForNavigation, navLockUntilRef,
     getRowOffsets, onViewportScroll, setLocateTargetId,
   });
   const scrollToMessageNode = useCallback((node: SessionMessageNode) => {
@@ -2555,18 +2542,20 @@ export function ConversationThread({
   }, [sessionKey]);
 
   // Keep the selected match stable while streaming. Only a new query, hit
-  // or session initiates a jump. Retry when a missing row first appears.
+  // or session, or explicit prev/next, initiates a jump. Retry missing rows.
   const lastFindRef = useRef<string | null>(null);
   useEffect(() => {
     if (!findActive?.messageId || !findQuery.trim()) {
       lastFindRef.current = null;
       return;
     }
-    const key = JSON.stringify([sessionKey, findQuery, findActive.messageId, findActive.occurrence]);
+    const key = JSON.stringify([
+      sessionKey, findQuery, findActive.messageId, findActive.occurrence, findActive.reveal,
+    ]);
     if (lastFindRef.current !== key && jump(findActive.messageId, true)) {
       lastFindRef.current = key;
     }
-  }, [sessionKey, findActive?.messageId, findActive?.occurrence, findQuery, jump]);
+  }, [sessionKey, findActive?.messageId, findActive?.occurrence, findActive?.reveal, findQuery, jump]);
 
   /**
    * Deep-link locate: when parent sets `locateMessageId`, scroll once the
@@ -2741,10 +2730,9 @@ export function ConversationThread({
       if (cancelled) return;
       cancelled = true;
       if (settleTimer != null) clearTimeout(settleTimer);
-      isPinnedRef.current = true;
-      scrollToBottom("instant");
+      if (isPinnedRef.current) scrollToBottom("instant");
       requestAnimationFrame(() => {
-        scrollToBottom("instant");
+        if (isPinnedRef.current) scrollToBottom("instant");
         revealedOpenKeyRef.current = conversationKeyForStick;
         setOpenRevealTick((n) => n + 1);
       });

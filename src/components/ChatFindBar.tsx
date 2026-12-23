@@ -87,6 +87,7 @@ export function ChatFindBar({
         aria-label={labels.placeholder}
         onChange={(e) => onQueryChange(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -95,6 +96,7 @@ export function ChatFindBar({
           }
           if (e.key === "Enter") {
             e.preventDefault();
+            e.stopPropagation();
             if (e.shiftKey) onPrev();
             else onNext();
           }

@@ -39,6 +39,7 @@ function setup(enabled = true) {
     });
     const jump = useTranscriptJump({
       ...window, sessionKey, rows, scrollRef, isPinnedRef, navLockUntilRef, setLocateTargetId,
+      pauseForNavigation: () => { isPinnedRef.current = false; },
     });
     return { window, jump };
   }, { initialProps: { sessionKey: "a" } });
