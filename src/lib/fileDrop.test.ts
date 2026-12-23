@@ -110,3 +110,16 @@ describe("shouldSkipHtml5AfterNative", () => {
     expect(shouldSkipHtml5AfterNative(0, 50)).toBe(false);
   });
 });
+
+it("keeps the share host in a Windows URI-only drop", () => {
+  const data = dt({
+    types: ["text/uri-list"],
+    getData: () => "file://fileserver/Projects/Team%20plan.txt",
+  });
+  expect(pathsFromDataTransfer(data, "win")).toEqual([
+    String.raw`\\fileserver\Projects\Team plan.txt`,
+  ]);
+  expect(pathsFromDataTransfer(data, "mac")).toEqual([]);
+  expect(fileUrlToFsPath("file://localhost/C:/Projects", "win")).toBe("C:/Projects");
+  expect(fileUrlToFsPath("file://fileserver/", "win")).toBeNull();
+});

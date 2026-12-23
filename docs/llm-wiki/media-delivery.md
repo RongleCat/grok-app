@@ -31,6 +31,10 @@ GET http://127.0.0.1:{port}/v1/media?t={token}&p={urlencode(absPath)}
 Frontend entry: `src/lib/imageSrc.ts` (`localPathToMediaHttpUrl`, `resolveImageSrc*`).  
 Preview/office: `src/lib/filePreviewSrc.ts` (reassembles multi-Range for full-file readers).
 
+## Windows network share drops
+
+The HTML5 file-drop fallback accepts network-share file URLs such as `file://server/share/document.pdf`. It keeps the server and share in the Windows path passed to the composer or project sidebar.
+
 ## Chat image thumbs (performance)
 
 Chat **card** layout does **not** re-stream full multi-MB originals on every virtual-list remount.
