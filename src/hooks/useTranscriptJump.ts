@@ -21,7 +21,10 @@ export function useTranscriptJump({
 }: JumpOptions) {
   const frame = useRef<number | null>(null);
   const release = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopTracking = useRef<(() => void) | null>(null);
   const cancel = useCallback(() => {
+    stopTracking.current?.();
+    stopTracking.current = null;
     if (frame.current != null) cancelAnimationFrame(frame.current);
     if (release.current != null) clearTimeout(release.current);
     frame.current = null;
@@ -40,9 +43,11 @@ export function useTranscriptJump({
     navLockUntilRef.current = performance.now() + 1200;
     setLocateTargetId(id);
 
-    const inset = Math.min(48, viewport.clientHeight * 0.1);
+    // Match the reading line used by the rail during free scroll.
+    const inset = viewport.clientHeight * 0.28;
+    const selector = `[data-message-id="${CSS.escape(id)}"]`;
     const top = getRowOffsets?.()[index];
-    if (top != null) {
+    if (top != null && !viewport.querySelector(selector)) {
       const prev = viewport.style.scrollBehavior;
       viewport.style.scrollBehavior = "auto";
       viewport.scrollTop = Math.max(0, top - inset);
@@ -51,26 +56,47 @@ export function useTranscriptJump({
       onViewportScroll();
     }
 
-    // One owner for both the initial mount and the first height correction.
-    // No recursive scrollIntoView through ancestor panels.
+    // A long jump can mount a shell first, then the measured row. The
+    // virtualizer also flushes deferred height corrections on scroll idle.
+    // Check actual bounds after that flush, unless the user took over.
+    const alignRow = () => {
+      if (scrollRef.current !== viewport) return false;
+      const root = viewport.querySelector<HTMLElement>(selector);
+      if (!root) return false;
+      const mark = find ? root.querySelector('[data-find-mark="current"]') : null;
+      const rect = (mark ?? root).getBoundingClientRect();
+      const target = find
+        ? Math.max(0, (viewport.clientHeight - rect.height) / 2)
+        : Math.min(inset, Math.max(0, viewport.clientHeight - rect.height - 16));
+      const delta = rect.top - viewport.getBoundingClientRect().top - target;
+      if (Math.abs(delta) > 2) viewport.scrollTop += delta;
+      return true;
+    };
     let attempts = 0;
     let aligned = false;
     const align = () => {
       frame.current = null;
-      if (scrollRef.current !== viewport) return;
-      const root = viewport.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(id)}"]`,
-      );
-      if (root) {
-        const mark = find ? root.querySelector('[data-find-mark="current"]') : null;
-        const rect = (mark ?? root).getBoundingClientRect();
-        const target = find ? (viewport.clientHeight - rect.height) / 2 : inset;
-        const delta = rect.top - viewport.getBoundingClientRect().top - target;
-        if (Math.abs(delta) > 2) viewport.scrollTop += delta;
+      if (alignRow()) {
         if (aligned) return;
         aligned = true;
       }
       if (++attempts < 8) frame.current = requestAnimationFrame(align);
+    };
+    const interrupt = () => {
+      cancel();
+      setLocateTargetId(null);
+    };
+    const observer = new MutationObserver(() => {
+      if (viewport.dataset.scrolling === "1") return;
+      observer.disconnect();
+      if (frame.current == null) frame.current = requestAnimationFrame(align);
+    });
+    observer.observe(viewport, { attributeFilter: ["data-scrolling"] });
+    const inputs = ["wheel", "pointerdown", "touchstart", "keydown"];
+    for (const type of inputs) viewport.addEventListener(type, interrupt, { passive: true });
+    stopTracking.current = () => {
+      observer.disconnect();
+      for (const type of inputs) viewport.removeEventListener(type, interrupt);
     };
     frame.current = requestAnimationFrame(align);
     // A hidden or missing row must never leave force-mount stuck.

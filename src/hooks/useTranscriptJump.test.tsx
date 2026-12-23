@@ -57,7 +57,7 @@ describe("transcript navigation", () => {
       expect(win.richEnd).toBeGreaterThan(i);
       expect(win.end - win.start).toBeLessThan(100);
       const offsets = win.getRowOffsets!();
-      expect(viewport.scrollTop).toBe(Math.max(0, offsets[i]! - 48));
+      expect(viewport.scrollTop).toBeCloseTo(Math.max(0, offsets[i]! - 600 * 0.28));
       expect(viewport.style.scrollBehavior).toBe("smooth");
       expect(paintIndexAtY(offsets, offsets[i]! + 1, 2000)).toBe(i);
     }
@@ -77,6 +77,25 @@ describe("transcript navigation", () => {
     act(() => { vi.advanceTimersByTime(800); });
     expect(viewport.scrollTop).toBe(210);
     expect(navLockUntilRef.current).toBe(0);
+  });
+
+  it.each([false, true])("accounts for a late height flush unless the user scrolled (%s)", async (manual) => {
+    const { result, viewport, setLocateTargetId } = setup(false);
+    viewport.innerHTML = '<div data-message-id="r3"></div>';
+    const root = viewport.firstElementChild!;
+    let rowTop = 1200;
+    root.getBoundingClientRect = () => new DOMRect(0, rowTop - viewport.scrollTop, 40, 72);
+    act(() => { result.current.jump("r3"); vi.advanceTimersByTime(64); });
+    expect(root.getBoundingClientRect().top).toBeCloseTo(168);
+    viewport.dataset.scrolling = "1";
+    await Promise.resolve();
+    if (manual) viewport.dispatchEvent(new WheelEvent("wheel"));
+    rowTop -= 321;
+    delete viewport.dataset.scrolling;
+    await Promise.resolve();
+    act(() => { vi.advanceTimersByTime(50); });
+    expect(root.getBoundingClientRect().top).toBeCloseTo(manual ? -153 : 168);
+    if (manual) expect(setLocateTargetId).toHaveBeenLastCalledWith(null);
   });
 
   it("does not move on a hidden or filtered target and handles a live tail", () => {
