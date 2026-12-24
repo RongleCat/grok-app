@@ -13,6 +13,36 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+## [0.2.54] - 2026-12-24
+
+> **Highlight:** New chats show connection progress as soon as you send your first message.
+>
+> **中文 · 亮点：** 新会话发出第一条消息后立即显示连接进度，连上后原位切换到思考状态。
+
+### Changed
+
+- The model picker now sits beside the workspace picker, even in narrow panes.
+- New chats show Connecting and then Thinking in the same spot. The timer starts when you send.
+
+**中文 · 优化**
+
+- 模型选择移到工作区选择右侧，窄分栏里也能并排操作。
+- 新会话从「连接中」原位切换到「思考中」。计时从发送消息开始。
+
+### Fixed
+
+- The regenerate button no longer flashes before the first reply.
+- If the connection fails, you can edit and resend your first message.
+- Stopping a pending send prevents it from going out when the connection opens.
+- On macOS, the app opens even if you leave the notification prompt unanswered.
+
+**中文 · 修复**
+
+- 首次回复前不再闪现「重新生成」按钮。
+- 首次连接失败后，消息会回到输入框，方便修改后重发。
+- 连接期间停止发送后，即使稍后连上也不会发出原消息。
+- 在 macOS 上，即使暂未处理通知授权提示，也能正常打开应用。
+
 ## [0.2.53] - 2026-12-24
 
 > **Highlight:** Chats, files, and model controls stay reliable through long-running work.
