@@ -407,28 +407,30 @@ describe("composer chip portal pops", () => {
     expect(pop.textContent).not.toContain("Last compact");
   });
 
+  const modelLabels = {
+    model: "Model",
+    effort: "Effort",
+    effortHigh: "High",
+    effortMedium: "Medium",
+    effortLow: "Low",
+    modelSearchPlaceholder: "Search models",
+    modelSearchEmpty: "No models",
+    modelGroupOfficial: "Official",
+    contextWindow: "Context window",
+    contextWindowOfficial: "official",
+    contextWindowCustom: "custom",
+    contextWindowPlaceholder: "tokens",
+    contextWindowSave: "Save",
+    contextWindowOfficialHint: "unknown",
+  };
+
   it("model chip keeps dialog semantics and aria-controls wiring", async () => {
     const user = userEvent.setup();
     render(
       <ComposerModelMenu
         modelId="test-model"
         effort="high"
-        labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
-        }}
+        labels={modelLabels}
         onEffort={vi.fn()}
       />,
     );
@@ -458,14 +460,7 @@ describe("composer chip portal pops", () => {
         modelId="default"
         models={[{id:"default",label:"Auto",supportsEffort:false},{id:"other",label:"Other"}]}
         effort="high"
-        labels={{
-          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
-          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official", contextWindow: "Context window",
-          contextWindowOfficial: "official", contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown", advanced: "Advanced",
-        }}
+        labels={{ ...modelLabels, advanced: "Advanced" }}
         onModel={onModel}
         onEffort={vi.fn()}
       />,
@@ -485,14 +480,7 @@ describe("composer chip portal pops", () => {
       <ComposerModelMenu
         modelId="grok-4.7"
         effort="high"
-        labels={{
-          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
-          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official", contextWindow: "Context window",
-          contextWindowOfficial: "official", contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown", advanced: "Advanced",
-        }}
+        labels={{ ...modelLabels, advanced: "Advanced" }}
         onModel={onModel}
         onEffort={vi.fn()}
       />,
@@ -502,6 +490,18 @@ describe("composer chip portal pops", () => {
     const search = screen.getByRole("searchbox");
     return { user, onModel, trigger, search };
   }
+
+  it("reserves effort label space without extra buttons or resizing its host", async () => {
+    const { trigger, user } = await openModelSearch();
+    const chip = trigger.closest(".cmm--model")!;
+    const host = chip.parentElement!;
+    expect(chip.querySelectorAll("button")).toHaveLength(1);
+    const labels = trigger.querySelectorAll("[data-label][aria-hidden=true]");
+    expect(labels.length).toBeGreaterThan(1);
+    expect(host.style.width).toBe("");
+    await user.keyboard("{Escape}");
+    expect(host.style.width).toBe("");
+  });
 
   it("returns focus on Escape and supports immediately reopening with Enter", async () => {
     const { user, onModel, trigger, search } = await openModelSearch();
@@ -560,14 +560,7 @@ describe("composer chip portal pops", () => {
           ],
         }))}
         effort="high"
-        labels={{
-          model: "Model", effort: "Effort", effortHigh: "High", effortMedium: "Medium",
-          effortLow: "Low", modelSearchPlaceholder: "Search models", modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official", contextWindow: "Context window",
-          contextWindowOfficial: "official", contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens", contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown", advanced: "Advanced",
-        }}
+        labels={{ ...modelLabels, advanced: "Advanced" }}
         onModelPick={onModelPick}
         onEffort={vi.fn()}
       />

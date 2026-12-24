@@ -6,13 +6,14 @@
   max-width: none;
 }
 
-/* Desktop composer chrome: workspace cluster left, model/effort right.
- * Each cluster is a content-sized chip-shell — not a full-width bar. */
+/* Keep workspace and model adjacent. Optional repository controls can wrap
+ * as a group without splitting the two selectors or moving them on open. */
 .composer__chrome {
   pointer-events: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
+  flex-wrap: wrap;
   gap: 8px;
   width: 100%;
   min-width: 0;
@@ -21,8 +22,11 @@
   container-name: composer;
 }
 
-.composer__chrome > * {
-  pointer-events: auto;
+.composer__selectors {
+  display: flex;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Rounded rect, not a stadium: shell radius stays below half the bar
@@ -68,22 +72,20 @@
   z-index: 1;
 }
 
-.composer__context-bar {
-  flex: 0 1 auto;
+.composer__context-bar:empty {
+  display: none;
 }
 
 .composer__model-bar {
-  flex: 0 0 auto;
-  width: max-content;
-  max-width: 100%;
-  margin-left: auto;
+  max-width: min(360px, 55cqi);
   box-sizing: border-box;
   justify-content: center;
 }
 
-.composer__model-bar:has(.is-open) {
-  width: 280px;
-  max-width: 280px;
+.composer__model-bar .cmm--model {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .composer__chip-shell .cmm__trigger {
@@ -92,7 +94,8 @@
   );
 }
 
-.composer__model-bar .cmm__trigger {
+.composer__model-bar .cmm--model > .cmm__trigger {
+  max-width: 100%;
   justify-content: center;
 }
 
@@ -126,7 +129,7 @@
   align-items: center;
   gap: 6px;
   height: 28px;
-  max-width: min(200px, 42vw);
+  max-width: 100%;
   padding: 0 10px;
   position: relative;
   border: none;
@@ -184,19 +187,18 @@ button.composer__context-item {
   line-height: var(--leading-tight);
 }
 
-.cpm--context {
-  min-width: 0;
+/* Bound the flex item itself so a long name cannot leave an empty
+ * clickable-looking gap between the visible label and the next selector. */
+.composer__chip-shell .cpm--context,
+.composer__chip-shell .cwm--context {
   flex-shrink: 1;
+  min-width: 0;
+  max-width: min(200px, 42vw);
 }
 
-/* Branch / worktree menu (context bar) */
 .cwm {
   position: relative;
   flex-shrink: 1;
-  min-width: 0;
-}
-
-.cwm--context {
   min-width: 0;
 }
 
@@ -206,7 +208,7 @@ button.composer__context-item {
 
 /* Watch count on the branch chip: how many PRs this chat follows. A pull
    request belongs to the repository, so the chip names none of them. */
-.composer__context-item--branch.has-pr {
+.composer__chip-shell .cwm--context:has(.has-pr) {
   max-width: min(320px, 52vw);
 }
 

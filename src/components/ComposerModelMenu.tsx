@@ -9,7 +9,6 @@
 import {
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -194,9 +193,6 @@ function MenuShell({
 }) {
   const { open, setOpen, requestClose, exiting, rootRef, triggerRef, positionRef, popId } =
     menu;
-  const measureRef = useRef<HTMLDivElement>(null);
-  const compactW = useRef(0);
-  const [maxW, setMaxW] = useState(0);
   const tipLabel = title ?? ariaLabel;
   const expanded = open && !exiting;
 
@@ -205,46 +201,6 @@ function MenuShell({
       ? (rootRef.current?.parentElement ?? rootRef.current)
       : null;
   });
-
-  useLayoutEffect(() => {
-    if (!pinParent) return;
-    const shell = rootRef.current?.parentElement;
-    if (!shell) return;
-    const ease = "width var(--motion-pane) var(--motion-pane-ease)";
-    if (expanded) {
-      const id = requestAnimationFrame(() => {
-        shell.style.transition = ease;
-        shell.style.width = "280px";
-      });
-      return () => cancelAnimationFrame(id);
-    }
-    const to = compactW.current;
-    if (!to) {
-      shell.style.width = "";
-      shell.style.transition = "";
-      return;
-    }
-    shell.style.transition = ease;
-    shell.style.width = `${to}px`;
-    const onEnd = (e: TransitionEvent) => {
-      if (e.propertyName !== "width") return;
-      shell.style.width = "";
-      shell.style.transition = "";
-      shell.removeEventListener("transitionend", onEnd);
-    };
-    shell.addEventListener("transitionend", onEnd);
-    return () => shell.removeEventListener("transitionend", onEnd);
-  }, [expanded, pinParent]);
-
-  useLayoutEffect(() => {
-    const root = measureRef.current;
-    if (!root || !widthCandidates?.length) return;
-    let max = 0;
-    for (const btn of root.querySelectorAll("button")) {
-      max = Math.max(max, Math.ceil(btn.getBoundingClientRect().width));
-    }
-    if (max) setMaxW(max);
-  }, [widthCandidates, triggerText]);
 
   const trigger = (
     <button
@@ -255,21 +211,11 @@ function MenuShell({
       aria-expanded={open && !exiting}
       aria-controls={popId}
       aria-label={ariaLabel}
-      style={maxW ? { minWidth: maxW } : undefined}
       onClick={() => {
         if (open && !exiting) {
           requestClose();
           onOpenChange?.(false);
           return;
-        }
-        if (pinParent) {
-          const shell = rootRef.current?.parentElement;
-          if (shell) {
-            const from = Math.round(shell.getBoundingClientRect().width);
-            compactW.current = from;
-            shell.style.transition = "none";
-            shell.style.width = `${from}px`;
-          }
         }
         setOpen(true);
         onOpenChange?.(true);
@@ -280,13 +226,24 @@ function MenuShell({
           {triggerIcon}
         </span>
       ) : null}
-      <span className="cmm__trigger-text cmm__trigger-text--full">
-        {triggerText}
-      </span>
-      {triggerShort != null && (
-        <span className="cmm__trigger-text cmm__trigger-text--short">
-          {triggerShort}
+      {widthCandidates?.length ? (
+        <span className="cmm__label-grid">
+          <span className="cmm__trigger-text">{triggerText}</span>
+          {widthCandidates.map((text) => (
+            <span key={text} aria-hidden="true" data-label={text} />
+          ))}
         </span>
+      ) : (
+        <>
+          <span className="cmm__trigger-text cmm__trigger-text--full">
+            {triggerText}
+          </span>
+          {triggerShort != null && (
+            <span className="cmm__trigger-text cmm__trigger-text--short">
+              {triggerShort}
+            </span>
+          )}
+        </>
       )}
       <span className="cmm__chev" aria-hidden>
         <IconChevronDown size={12} />
@@ -306,31 +263,6 @@ function MenuShell({
       ) : (
         trigger
       )}
-      {widthCandidates && widthCandidates.length > 0 ? (
-        <div ref={measureRef} className="cmm__measure" aria-hidden>
-          {widthCandidates.map((text) => (
-            <button
-              key={text}
-              type="button"
-              tabIndex={-1}
-              className="cmm__trigger"
-              data-current={text === triggerText ? "1" : undefined}
-            >
-              {triggerIcon ? (
-                <span className="cmm__icon" aria-hidden>
-                  {triggerIcon}
-                </span>
-              ) : null}
-              <span className="cmm__trigger-text cmm__trigger-text--full">
-                {text}
-              </span>
-              <span className="cmm__chev" aria-hidden>
-                <IconChevronDown size={12} />
-              </span>
-            </button>
-          ))}
-        </div>
-      ) : null}
       <ComposerPortalPop
         menu={menu}
         className={panelClassName}
@@ -604,7 +536,7 @@ export function ComposerModelMenu({
     width: 280,
     minWidth: 240,
     fitContent: false,
-    align: "end",
+    align: "start",
     placement: "up",
     anchor: "bottom",
     // Titlebar is 40px; keep the panel below it when the pop opens upward.
@@ -836,10 +768,9 @@ export function ComposerModelMenu({
   const tickLabels = pickerStops.map((s) => stopLabelFor(s));
   const fasterLabel = labels.effortFaster ?? labels.effortLow;
   const smarterLabel = labels.effortSmarter ?? labels.effortHigh;
-  const widthCandidates = useMemo(() => {
-    const efforts = tickLabels.length > 0 ? tickLabels : [eLabel];
-    return [...new Set(efforts.map((label) => `${modelLabel} ${label}`))];
-  }, [modelLabel, tickLabels, eLabel]);
+  const widthCandidates = showEffort && tickLabels.length
+    ? [...new Set(tickLabels.map((label) => `${modelLabel} ${label}`.trim()))]
+    : [triggerText];
 
   return (
     <MenuShell
@@ -861,7 +792,6 @@ export function ComposerModelMenu({
       pinParent
       triggerIcon={<IconBolt size={14} />}
       triggerText={triggerText}
-      triggerShort={eLabel || modelLabel}
       widthCandidates={widthCandidates}
       ariaLabel={labels.model}
       title={!showEffort ? modelLabel : `${labels.model}: ${modelLabel} · ${labels.effort}: ${eLabel}`}

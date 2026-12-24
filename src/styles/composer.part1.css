@@ -360,8 +360,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .cmm__stops-rail,
-  .cmm__stops-thumb,
-  .composer__model-bar {
+  .cmm__stops-thumb {
     transition: none;
   }
   .cmm__pop.cmm__pop--model,

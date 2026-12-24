@@ -737,18 +737,24 @@
   flex-shrink: 0;
 }
 
-.cmm__measure {
-  position: absolute;
-  left: -9999px;
-  top: 0;
-  visibility: hidden;
-  pointer-events: none;
+/* Stack the effort labels in one grid cell to reserve the widest label.
+ * Intrinsic sizing follows the font and pane width without measuring the DOM. */
+.cmm__label-grid {
+  display: grid;
+  min-width: 0;
   white-space: nowrap;
+  text-align: center;
 }
 
-.cmm__measure .cmm__trigger {
-  position: static;
-  max-width: none;
+.cmm__label-grid > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cmm__label-grid > [data-label]::before {
+  content: attr(data-label);
+  visibility: hidden;
 }
 
 /* Flat control (no capsule border) — hover wash matches .chrome-btn. */
@@ -873,15 +879,6 @@
   }
 }
 
-/* Chrome chips keep labels: they are no longer in the crowded input row. */
-.composer__model-bar .cmm--model .cmm__trigger-text--full {
-  display: inline;
-}
-
-.composer__model-bar .cmm--model .cmm__trigger-text--short {
-  display: none;
-}
-
 @container composer (max-width: 380px) {
   .composer__model-bar .cmm--model .cmm__trigger {
     width: auto;
@@ -889,9 +886,6 @@
     padding: 0 7px;
     gap: 4px;
     justify-content: center;
-  }
-  .composer__model-bar .cmm--model .cmm__trigger-text--full {
-    display: inline;
   }
   .composer__model-bar .cmm--model .cmm__chev {
     display: none;

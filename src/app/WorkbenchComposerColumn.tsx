@@ -397,6 +397,8 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
     const hash = buildPrHubDeepLink({ prNumber });
     if (window.location.hash !== hash) window.location.hash = hash;
   };
+  // In chat the environment menu already reports both change counts.
+  const showChangesChips = mainPane !== "chat" && (!!sessionChangesSummary || !!gitDirtySummary);
   const previewText = displayPermissionPreview(perm?.preview);
   useEffect(() => {
     setPermBusy(false);
@@ -631,101 +633,126 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                 </div>
               </div>
             ) : null}
-            {(() => {
-              // Desktop composer always shows the workspace chip (including
-              // unbound / default workspace). Phone uses PhoneComposerToolsSheet.
-              const showComposerProjectRow = !phoneLayout;
-              // Env menu (chat chrome) already shows change stats — hide
-              // the duplicate composer context chips to avoid two "N 变更".
-              const envOwnsChangeSummary =
-                mainPane === "chat" && !phoneLayout;
-              const showChangesChips =
-                !phoneLayout &&
-                !envOwnsChangeSummary &&
-                (!!sessionChangesSummary || !!gitDirtySummary);
-              const showContextBar =
-                showComposerProjectRow || showChangesChips;
-              // Desktop: workspace cluster left, model/effort right.
-              // Phone keeps model/access in PhoneComposerToolsSheet.
-              const showComposerChrome = !phoneLayout;
-              return (
-            <div
-              className={
-                "composer-stack" +
-                (showContextBar || showComposerChrome
-                  ? " composer-stack--with-context"
-                  : "")
-              }
-            >
-            {showComposerChrome ? (
+            <div className={"composer-stack" + (phoneLayout ? "" : " composer-stack--with-context")}>
+            {!phoneLayout ? (
             <div className="composer__chrome">
-            {/* Workspace / branch + session/workspace change chips.
-                Hidden entirely when the bar would be empty. */}
-            {showContextBar ? (
-              <div
-                className="composer__context-bar composer__chip-shell"
-                aria-label={
-                  showComposerProjectRow
-                    ? tr("composer.pickProject")
-                    : tr("changes.chipAria")
-                }
-              >
-                {showComposerProjectRow ? (
-                  <>
-                <ComposerProjectMenu
-                  variant="context"
-                  activeProject={
-                    activeProject
-                      ? {
-                          ...activeProject,
-                          name: projectDisplayName(activeProject, tr),
-                        }
-                      : null
-                  }
-                  projects={projects.map((p: any) => ({
-                    ...p,
-                    name: projectDisplayName(p, tr),
-                  }))}
-                  labels={{
-                    noProject: tr("project.general"),
-                    pickProject: tr("composer.pickProject"),
-                    addProject: tr("composer.addProject"),
-                    pathMissing: tr("project.pathMissingShort"),
-                    workspaceRoots: tr("workspace.multiRoot.menu"),
-                  }}
-                  disabled={
-                    session.state === "streaming" ||
-                    session.state === "awaiting_permission"
-                  }
+              <div className="composer__selectors">
+                <div
+                  className="composer__workspace-bar composer__chip-shell"
+                  aria-label={tr("composer.pickProject")}
+                >
+                  <ComposerProjectMenu
+                    variant="context"
+                    activeProject={
+                      activeProject
+                        ? {
+                            ...activeProject,
+                            name: projectDisplayName(activeProject, tr),
+                          }
+                        : null
+                    }
+                    projects={projects.map((p: any) => ({
+                      ...p,
+                      name: projectDisplayName(p, tr),
+                    }))}
+                    labels={{
+                      noProject: tr("project.general"),
+                      pickProject: tr("composer.pickProject"),
+                      addProject: tr("composer.addProject"),
+                      pathMissing: tr("project.pathMissingShort"),
+                      workspaceRoots: tr("workspace.multiRoot.menu"),
+                    }}
+                    disabled={
+                      session.state === "streaming" ||
+                      session.state === "awaiting_permission"
+                    }
                     onSelect={(proj: any) => {
-                    // Menu default-workspace row still passes null; bind resolves it.
-                    const full = proj
-                      ? projects.find((p: any) => p.id === proj.id) ?? null
-                      : null;
-                    void bindSessionProject(full);
-                  }}
-                  onAdd={() => {
-                    void addProjectFromPicker({ bindSession: true });
-                  }}
-                  onManageWorkspace={
-                    activeProject && !activeProject.sshAlias
-                      ? () => {
-                          const rawWid = (
-                            session as { workspaceId?: string | null }
-                          ).workspaceId;
-                          void multiRoot.openFor({
-                            projectId: activeProject.id,
-                            projectName: projectDisplayName(activeProject, tr),
-                            projectPath: activeProject.path,
-                            sessionId: session.sessionId,
-                            workspaceId: isBoundWorkspaceId(rawWid)
-                              ? (rawWid ?? null)
-                              : null,
-                          });
-                        }
-                      : undefined
-                  }
-                />
+                      // Menu default-workspace row still passes null; bind resolves it.
+                      const full = proj
+                        ? projects.find((p: any) => p.id === proj.id) ?? null
+                        : null;
+                      void bindSessionProject(full);
+                    }}
+                    onAdd={() => {
+                      void addProjectFromPicker({ bindSession: true });
+                    }}
+                    onManageWorkspace={
+                      activeProject && !activeProject.sshAlias
+                        ? () => {
+                            const rawWid = (
+                              session as { workspaceId?: string | null }
+                            ).workspaceId;
+                            void multiRoot.openFor({
+                              projectId: activeProject.id,
+                              projectName: projectDisplayName(activeProject, tr),
+                              projectPath: activeProject.path,
+                              sessionId: session.sessionId,
+                              workspaceId: isBoundWorkspaceId(rawWid)
+                                ? (rawWid ?? null)
+                                : null,
+                            });
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
+                <div
+                  className="composer__model-bar composer__chip-shell"
+                  aria-label={tr("composer.model")}
+                >
+                  <ComposerModelMenu
+                    locale={locale}
+                    modelId={modelId}
+                    effort={effort}
+                    models={availableModels}
+                    providers={composerProviderInputs}
+                    activeSource={providerActiveSource}
+                    activeProviderId={providerActiveId}
+                    channelEfforts={channelEffortOptions}
+                    contextWindow={currentModelWindow}
+                    contextWindowEditable={customRouteActive}
+                    onContextWindow={handleContextWindow}
+                    labels={{
+                      model: tr("composer.model"),
+                      modelGroupOfficial: tr("composer.modelGroupOfficial"),
+                      modelViaProvider: tr("composer.modelViaProvider"),
+                      effort: tr("composer.effort"),
+                      effortHigh: tr("effort.high"),
+                      effortMedium: tr("effort.medium"),
+                      effortLow: tr("effort.low"),
+                      effortXhigh: tr("effort.xhigh"),
+                      effortMax: tr("effort.max"),
+                      effortMinimal: tr("effort.minimal"),
+                      effortNone: tr("effort.none"),
+                      modelSearchPlaceholder: tr(
+                        "composer.modelSearchPlaceholder",
+                      ),
+                      modelSearchEmpty: tr("composer.modelSearchEmpty"),
+                      contextWindow: tr("composer.contextWindow"),
+                      contextWindowOfficial: tr(
+                        "composer.contextWindowOfficial",
+                      ),
+                      contextWindowCustom: tr("composer.contextWindowCustom"),
+                      contextWindowPlaceholder: tr(
+                        "composer.contextWindowPlaceholder",
+                      ),
+                      contextWindowSave: tr("composer.contextWindowSave"),
+                      contextWindowOfficialHint: tr(
+                        "composer.contextWindowOfficialHint",
+                      ),
+                      advanced: tr("composer.advanced"),
+                      effortHint: tr("composer.effortPanelHint"),
+                      effortFaster: tr("composer.effortFaster"),
+                      effortSmarter: tr("composer.effortSmarter"),
+                    }}
+                    onModelPick={(pick) => {
+                      void handleModelPick(pick);
+                    }}
+                    onEffort={handleEffortPick}
+                  />
+                </div>
+              </div>
+              <div className="composer__context-bar composer__chip-shell">
                 <ComposerRemoteMenu
                   t={(k, vars) => tr(k as Parameters<TFn>[0], vars)}
                   disabled={
@@ -898,8 +925,6 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                     }}
                   />
                 ) : null}
-                  </>
-                ) : null}
                 {showChangesChips ? (
                   <div className="composer__context-changes">
                     {sessionChangesSummary ? (
@@ -992,62 +1017,6 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                   </div>
                 ) : null}
               </div>
-            ) : null}
-              <div
-                className="composer__model-bar composer__chip-shell"
-                aria-label={tr("composer.model")}
-              >
-                <ComposerModelMenu
-                  locale={locale}
-                  modelId={modelId}
-                  effort={effort}
-                  models={availableModels}
-                  providers={composerProviderInputs}
-                  activeSource={providerActiveSource}
-                  activeProviderId={providerActiveId}
-                  channelEfforts={channelEffortOptions}
-                  contextWindow={currentModelWindow}
-                  contextWindowEditable={customRouteActive}
-                  onContextWindow={handleContextWindow}
-                  labels={{
-                    model: tr("composer.model"),
-                    modelGroupOfficial: tr("composer.modelGroupOfficial"),
-                    modelViaProvider: tr("composer.modelViaProvider"),
-                    effort: tr("composer.effort"),
-                    effortHigh: tr("effort.high"),
-                    effortMedium: tr("effort.medium"),
-                    effortLow: tr("effort.low"),
-                    effortXhigh: tr("effort.xhigh"),
-                    effortMax: tr("effort.max"),
-                    effortMinimal: tr("effort.minimal"),
-                    effortNone: tr("effort.none"),
-                    modelSearchPlaceholder: tr(
-                      "composer.modelSearchPlaceholder",
-                    ),
-                    modelSearchEmpty: tr("composer.modelSearchEmpty"),
-                    contextWindow: tr("composer.contextWindow"),
-                    contextWindowOfficial: tr(
-                      "composer.contextWindowOfficial",
-                    ),
-                    contextWindowCustom: tr("composer.contextWindowCustom"),
-                    contextWindowPlaceholder: tr(
-                      "composer.contextWindowPlaceholder",
-                    ),
-                    contextWindowSave: tr("composer.contextWindowSave"),
-                    contextWindowOfficialHint: tr(
-                      "composer.contextWindowOfficialHint",
-                    ),
-                    advanced: tr("composer.advanced"),
-                    effortHint: tr("composer.effortPanelHint"),
-                    effortFaster: tr("composer.effortFaster"),
-                    effortSmarter: tr("composer.effortSmarter"),
-                  }}
-                  onModelPick={(pick) => {
-                    void handleModelPick(pick);
-                  }}
-                  onEffort={handleEffortPick}
-                />
-              </div>
             </div>
             ) : null}
             <WorkbenchComposerShell {...p} />
@@ -1088,8 +1057,6 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
               }
             />
             </div>
-              );
-            })()}
           </div>
             );
             return sideDockActive && typeof document !== "undefined"

@@ -66,10 +66,13 @@ describe("composer column matches chat width", () => {
     );
   });
 
-  it("splits workspace and model chips into content-sized chrome shells", () => {
+  it("keeps workspace and model adjacent ahead of optional remote and branch controls", () => {
     expect(chat2).toMatch(
-      /\.composer__chrome\s*\{[^}]*justify-content:\s*space-between/s,
+      /\.composer__chrome\s*\{[^}]*justify-content:\s*flex-start[^}]*flex-wrap:\s*wrap/s,
     );
+    expect(chat2).toMatch(/\.composer__selectors\s*\{[^}]*display:\s*flex[^}]*max-width:\s*100%/s);
+    expect(chat2).toMatch(/\.composer__context-bar:empty\s*\{[^}]*display:\s*none/s);
+    expect(chat2).not.toMatch(/\.composer__model-bar\s*\{[^}]*margin(-left|-inline-start)?:\s*auto/);
     expect(chat2).toMatch(
       /\.composer__chip-shell\s*\{[^}]*width:\s*max-content/s,
     );
@@ -94,6 +97,11 @@ describe("composer column matches chat width", () => {
     expect(modelMenu).toContain('showFlyout("window")');
     expect(modelMenu).not.toContain('goPane("models")');
     const modelIdx = app.indexOf("<ComposerModelMenu");
+    const workspaceIdx = app.indexOf("<ComposerProjectMenu");
+    expect(workspaceIdx).toBeGreaterThan(-1);
+    expect(modelIdx).toBeGreaterThan(workspaceIdx);
+    expect(modelIdx).toBeLessThan(app.indexOf("<ComposerRemoteMenu"));
+    expect(modelIdx).toBeLessThan(app.indexOf("<ComposerWorktreeMenu"));
     const accessIdx = app.indexOf("<ComposerAccessMenu");
     const shellIdx = app.indexOf("ref={composerShellRef}");
     expect(modelIdx).toBeGreaterThan(-1);
@@ -107,12 +115,11 @@ describe("composer column matches chat width", () => {
     );
     expect(modelMenu).toContain("pinParent");
     expect(modelMenu).not.toContain('className="cmm--effort"');
-    expect(chat2).toMatch(
-      /\.composer__model-bar:has\(\.is-open\)\s*\{[^}]*width:\s*280px/s,
-    );
-    expect(chat2).toMatch(
-      /\.composer__model-bar \.cmm__trigger\s*\{[^}]*justify-content:\s*center/s,
-    );
+    // Opening the panel used to force the trigger shell to 280px, moving
+    // adjacent controls and truncating the workspace in split panes.
+    expect(chat2).not.toMatch(/\.composer__model-bar:has\(\.is-open\)/);
+    expect(modelMenu).not.toContain("shell.style.width");
+    expect(chat2).toMatch(/\.composer__model-bar \.cmm--model > \.cmm__trigger\s*\{[^}]*max-width:\s*100%/s);
   });
 
   it("keeps composer chip pops as compact dropdowns", () => {
@@ -120,7 +127,7 @@ describe("composer column matches chat width", () => {
     expect(composer1).toMatch(
       /\.cmm__pop(?:\.cmm__pop--model|--model)\s*\{[^}]*max-width:\s*min\(280px/s,
     );
-    expect(modelMenu).toMatch(/align:\s*"end"/);
+    expect(modelMenu).toMatch(/align:\s*"start"/);
     expect(modelMenu).toMatch(/anchor:\s*"bottom"/);
     expect(composer1).toMatch(
       /\.cmm__pop\.cmm__pop--access\s*\{[^}]*width:\s*300px/s,
