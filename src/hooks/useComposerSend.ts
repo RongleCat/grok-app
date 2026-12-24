@@ -68,7 +68,7 @@ import {
 import { canLiveParticipate } from "@/lib/multiWindow";
 import { recordRecentPrompt } from "@/lib/recentPromptHistory";
 import { isBackgroundQueuedSend } from "@/lib/backgroundQueueDrain";
-import { queueSessionKey, shouldEnqueueSend } from "@/lib/sendQueue";
+import { migrateDraftSendClaim, queueSessionKey, shouldEnqueueSend } from "@/lib/sendQueue";
 import {
   clearPriorTurnStreaming,
   isSessionNotLiveError,
@@ -82,6 +82,7 @@ import {
 } from "@/lib/sessionLiveStore";
 import { migrateDraftTurnClock, resolveTurnClockKey } from "@/lib/turnClock";
 import {
+  isSameView,
   isViewingSendTarget,
   resolveComposerSendSessionId,
   type ViewFocus,
@@ -89,6 +90,7 @@ import {
 import { classifyContextSlashLine } from "@/lib/contextInfoSnapshot";
 import { classifyContextWindowSlashLine } from "@/lib/contextWindowCommand";
 import { classifyWorkflowSlashLine } from "@/lib/workflowSlash";
+import type { SessionConnectOptions } from "@/hooks/useSessionConnect";
 import type { ExecuteSendFromQueue } from "@/hooks/useSendQueue";
 
 type TFn = ReturnType<typeof createT>;
@@ -159,7 +161,7 @@ export type ComposerSendHost = {
     reduce: (prev: ChatMessage[]) => ChatMessage[],
   ) => void;
   ensureConnected: (
-    forceOrOpts?: boolean | { force?: boolean; sessionId?: string | null },
+    forceOrOpts?: boolean | SessionConnectOptions,
   ) => Promise<string | null>;
   getDraft: () => string;
   requestComposerFocus: () => void;
@@ -315,18 +317,22 @@ const executeSend = async (opts: {
           viewingSessionId: viewingSessionIdRef.current,
           shellSessionId: session.sessionId,
         });
-  const sendKey = queueSessionKey(sendTargetId);
+  let activeSendId = sendTargetId;
+  let sendKey = queueSessionKey(activeSendId);
   if (!claimSendForSession(sendTargetId)) return false;
   // A prior Stop may still be holding force_idle (Host lag). New turn owns Stop/Send.
   clearStopLatch();
-  const heldSendKeys = new Set<string>([sendKey]);
   const sendEpoch = (sendEpochBySessionRef.current.get(sendKey) ?? 0) + 1;
   sendEpochBySessionRef.current.set(sendKey, sendEpoch);
   sendEpochRef.current += 1;
   const sendEpochCurrent = () =>
-    [...heldSendKeys].every(
-      (key) => sendEpochBySessionRef.current.get(key) === sendEpoch,
-    );
+    sendEpochBySessionRef.current.get(sendKey) === sendEpoch;
+  // The draft claim moves before sessionConnect resolves. Follow it now so
+  // an error or Stop during connection also cleans up the right chat.
+  const onDraftMaterialized = (id: string) => {
+    activeSendId = id;
+    sendKey = queueSessionKey(id);
+  };
   // Prefer viewing id over shell sessionId — openSession points viewing at
   // the new chat before journal load finishes setSession; using only shell
   // mis-routed sends into the previous (often stuck) chat.
@@ -336,7 +342,7 @@ const executeSend = async (opts: {
   // draft the user opened in the meantime.
   const originView = currentViewFocus();
   const viewingTarget = () =>
-    isViewingSendTarget(originView, currentViewFocus(), sendTargetId);
+    isViewingSendTarget(originView, currentViewFocus(), activeSendId);
 
   const pluginSkills = pluginSkillsMap(skillInfos);
   const agentBody = serializeQuotesForAgent(
@@ -457,39 +463,39 @@ const executeSend = async (opts: {
     return next;
   });
 
-  const failStrip = () => {
-    if (sendTargetId) {
-      patchSessionMessages(sendTargetId, stripOptimistic);
+  const failStrip = (beforeSend = false) => {
+    // A prompt rejected at connect never reached the journal. Its text is
+    // restored in the composer. Keeping its bubble would duplicate a retry.
+    if (beforeSend) dropIds.add(userMessageId);
+    const id = activeSendId;
+    const stateAfterFailure = beforeSend ? "disconnected" : "ready";
+    turnStartedAtBySessionRef.current.delete(sendKey);
+    syncViewedTurnClock(sendKey);
+    if (id) {
+      patchSessionMessages(id, stripOptimistic);
+      setLiveMap((prev) => {
+        const state = prev[id]?.state;
+        if (state !== "connecting" && state !== "streaming") return prev;
+        return projectHostIntoLiveMap(prev, {
+          sessionId: id,
+          state: stateAfterFailure,
+        });
+      });
     } else {
-      const draftMsgs = messagesBySessionRef.current.get("__draft__");
-      if (draftMsgs) {
-        messagesBySessionRef.current.set(
-          "__draft__",
-          stripOptimistic(draftMsgs),
-        );
-      }
-      if (viewingTarget()) setMessages((m) => stripOptimistic(m));
+      const draftMsgs = messagesBySessionRef.current.get(sendKey);
+      if (draftMsgs) messagesBySessionRef.current.set(sendKey, stripOptimistic(draftMsgs));
+      if (viewingTarget()) setMessages(stripOptimistic);
     }
-    if (viewingTarget()) {
-      setSession((prev) =>
-        prev.state === "streaming"
-          ? { ...prev, state: prev.sessionId ? "ready" : prev.state }
-          : prev,
-      );
-    }
-    // Symmetric rollback of optimistic liveHost streaming — otherwise
-    // useSendQueue.flush sees streaming forever and auto-flush starves.
-    // Mirror the optimistic guard: never rewind a foreign mid-turn we did not claim.
+    const rollback = (prev: SessionSnapshot): SessionSnapshot => {
+      if (prev.state !== "streaming" && prev.state !== "connecting") return prev;
+      const state = prev.sessionId ? stateAfterFailure : "idle";
+      return { ...prev, state, streamingMessageId: null };
+    };
+    if (viewingTarget()) setSession(rollback);
+    // Never rewind a foreign mid-turn we did not claim.
     setLiveHost((prev) => {
-      if (prev.sessionId) {
-        if (sendTargetId && prev.sessionId !== sendTargetId) return prev;
-        if (!sendTargetId && prev.sessionId) return prev;
-      }
-      if (prev.state !== "streaming") return prev;
-      const next = {
-        ...prev,
-        state: (prev.sessionId ? "ready" : "idle") as SessionSnapshot["state"],
-      };
+      if (prev.sessionId && prev.sessionId !== id) return prev;
+      const next = rollback(prev);
       liveHostRef.current = next;
       return next;
     });
@@ -516,10 +522,13 @@ const executeSend = async (opts: {
     } else if (backgroundQueueSend) {
       sessionId = sendTargetId;
     } else {
-      sessionId = await ensureConnected({ sessionId: sendTargetId });
+      sessionId = await ensureConnected({ sessionId: sendTargetId, onDraftMaterialized });
     }
-    if (!sessionId) {
-      failStrip();
+    // A Stop while connecting releases this claim. A late successful connect
+    // must not submit the prompt or reclaim the session from a newer send.
+    if (!sendEpochCurrent()) return false;
+    if (!sessionId || (activeSendId && sessionId !== activeSendId)) {
+      failStrip(true);
       return false;
     }
     // ensureConnected can paint Host Ready between connect and sessionSend.
@@ -562,39 +571,16 @@ const executeSend = async (opts: {
         }),
       );
     }
-    // Draft sends materialize a real id during ensureConnected. Atomically
-    // migrate the claim so a second call targeting the new id cannot slip
-    // through, while a newly opened draft remains independent.
-    const materializedSendKey = queueSessionKey(sessionId);
-    if (!heldSendKeys.has(materializedSendKey)) {
-      const claims = sendInFlightBySessionRef.current;
-      const alreadyOurs =
-        claims.has(materializedSendKey) &&
-        sendEpochBySessionRef.current.get(materializedSendKey) ===
-          sendEpoch;
-      if (claims.has(materializedSendKey) && !alreadyOurs) {
+    // Browser preview can get its first id straight from connect, without a
+    // sessionCreate. Never consume a second draft after an earlier migration.
+    if (!activeSendId) {
+      if (!migrateDraftSendClaim(
+        sendInFlightBySessionRef.current, sendEpochBySessionRef.current, sessionId,
+      )) {
         failStrip();
         return false;
       }
-      claims.delete(sendKey);
-      heldSendKeys.delete(sendKey);
-      if (sendEpochBySessionRef.current.get(sendKey) === sendEpoch) {
-        sendEpochBySessionRef.current.delete(sendKey);
-      }
-      if (!alreadyOurs) {
-        claims.add(materializedSendKey);
-        sendEpochBySessionRef.current.set(materializedSendKey, sendEpoch);
-      }
-      heldSendKeys.add(materializedSendKey);
-    }
-    if (fromQueue && sendTargetId && sessionId !== sendTargetId) {
-      failStrip();
-      return false;
-    }
-    // Bind draft message cache to the real id early (Host already materialized).
-    // Queue migrate waits until sessionSend succeeds so a failed flush can
-    // requeue under the original claim key (`__draft__`) without splitting.
-    if (!sendTargetId) {
+      onDraftMaterialized(sessionId);
       const draftMsgs = messagesBySessionRef.current.get("__draft__");
       if (draftMsgs?.length) {
         messagesBySessionRef.current.set(sessionId, draftMsgs);
@@ -631,13 +617,10 @@ const executeSend = async (opts: {
       // Do not retry and do not treat as CONNECT_FAILED (P0-2).
       if (isTurnCancelledError(sendErr)) {
         // Journal already has the user row; drop only the empty assistant shell.
-        if (sendTargetId) {
-          patchSessionMessages(sendTargetId, (m) =>
-            m.filter((x) => x.id !== pendingAssistantId),
-          );
-        } else if (viewingTarget()) {
-          setMessages((m) => m.filter((x) => x.id !== pendingAssistantId));
-        }
+        if (!sendEpochCurrent()) return false;
+        patchSessionMessages(sessionId, (m) =>
+          m.filter((x) => x.id !== pendingAssistantId),
+        );
         if (viewingTarget()) {
           setSession((prev) =>
             prev.state === "streaming"
@@ -715,12 +698,9 @@ const executeSend = async (opts: {
     if (viewingTarget()) setLocalError(String(e));
     return false;
   } finally {
-    for (const key of heldSendKeys) {
-      // A ghost-heal or newer send may already own this session key. An old
-      // await must not release that newer claim when it finally settles.
-      if (sendEpochBySessionRef.current.get(key) !== sendEpoch) continue;
-      sendInFlightBySessionRef.current.delete(key);
-      sendEpochBySessionRef.current.delete(key);
+    if (sendEpochCurrent()) {
+      sendInFlightBySessionRef.current.delete(sendKey);
+      sendEpochBySessionRef.current.delete(sendKey);
     }
     sendInFlightRef.current = sendInFlightBySessionRef.current.size > 0;
   }
@@ -984,7 +964,9 @@ const send = async () => {
     currentViewFocus(),
     sendTargetId,
   );
-  if (stillHere) {
+  // A failed first connect can already have adopted the newly allocated id.
+  // Restore its prompt only if navigation and follow-up typing have not intervened.
+  if (stillHere || (!sent && fromNewChatPage && isSameView(originView, currentViewFocus()))) {
     if (action === "persist-clear") persistComposerSubmitClear(clearDraftOpts);
     else if (action === "restore") {
       setDraft(storedDisplay);

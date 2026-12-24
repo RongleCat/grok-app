@@ -432,6 +432,8 @@ export interface ConversationThreadProps {
   locale: Locale;
   messages: ChatMessage[];
   sessionState: SessionState;
+  /** Viewed connection can start before the first host event. */
+  connecting?: boolean;
   sessionKey?: string;
   projectPath?: string | null;
   sshAlias?: string | null;
@@ -662,6 +664,7 @@ type TranscriptMessageRowProps = {
   onOpenSessionChanges?: ConversationThreadProps["onOpenSessionChanges"];
   onOpenModifiedPath?: ConversationThreadProps["onOpenModifiedPath"];
   sessionChanges?: ConversationThreadProps["sessionChanges"];
+  connecting: boolean;
   /**
    * Epoch ms for live thinking on the active streaming assistant
    * (turn / post-steer clock). Null for finished rows.
@@ -728,6 +731,7 @@ function transcriptRowPropsEqual(
   if (a.structuredOutputUsage !== b.structuredOutputUsage) return false;
   if (a.structuredOutputLabels !== b.structuredOutputLabels) return false;
   if (a.attachLabels !== b.attachLabels) return false;
+  if (a.connecting !== b.connecting) return false;
   if (a.thinkingStartedAt !== b.thinkingStartedAt) return false;
   return true;
 }
@@ -770,6 +774,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
   findHitMessageIds,
   findActive,
   focusMessageId,
+  connecting,
   thinkingStartedAt = null,
   structuredUsageMessageId,
   structuredOutputActive,
@@ -1344,6 +1349,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
               <Thinking
                 locale={locale}
                 thinking
+                connecting={connecting}
                 startedAt={thinkingStartedAt}
               />
             </div>
@@ -1707,6 +1713,7 @@ export function ConversationThread({
   locale,
   messages,
   sessionState,
+  connecting = false,
   sessionKey,
   projectPath,
   sshAlias = null,
@@ -1776,8 +1783,19 @@ export function ConversationThread({
     count: number;
     conversationKey: string;
   }>({ id: null, count: 0, conversationKey: "" });
-  const turnBusyForStick =
-    sessionState === "streaming" || sessionState === "awaiting_permission";
+  // Scanned the whole journal on every render. The virtualizer re-renders this
+  // thread on each window shift, so during a fling that was one O(n) pass per
+  // frame on top of the mount and measure work.
+  const hasStreamingAssistant = useMemo(
+    () => messages.some((m) => m.role === "assistant" && m.streaming),
+    [messages],
+  );
+
+  const connectingTurn = connecting || sessionState === "connecting";
+  const turnBusy =
+    sessionState === "streaming" ||
+    sessionState === "awaiting_permission" ||
+    (connectingTurn && hasStreamingAssistant);
   const { lastUserIdRaw, lastUserCount } = useMemo(() => {
     let id: string | null = null;
     let count = 0;
@@ -1849,14 +1867,14 @@ export function ConversationThread({
   const prevLastUserIdForStickRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (
-      turnBusyForStick && !prevTurnBusyRef.current && isPinnedRef.current &&
+      turnBusy && !prevTurnBusyRef.current && isPinnedRef.current &&
       shouldBumpStickOnBusyEdge(lastUserIdForStick, prevLastUserIdForStickRef.current)
     ) {
       scrollToBottom("instant");
     }
-    prevTurnBusyRef.current = turnBusyForStick;
+    prevTurnBusyRef.current = turnBusy;
     prevLastUserIdForStickRef.current = lastUserIdForStick;
-  }, [turnBusyForStick, lastUserIdForStick, isPinnedRef, scrollToBottom]);
+  }, [turnBusy, lastUserIdForStick, isPinnedRef, scrollToBottom]);
 
   /**
    * Following through a live turn: thinking / work collapse on settle can
@@ -1864,15 +1882,15 @@ export function ConversationThread({
    * tail. A user who left the bottom mid-stream is not yanked.
    */
   const pinnedThroughTurnRef = useRef(true);
-  if (turnBusyForStick) pinnedThroughTurnRef.current = isPinnedRef.current;
-  const prevBusyForSettleRef = useRef(turnBusyForStick);
+  if (turnBusy) pinnedThroughTurnRef.current = isPinnedRef.current;
+  const prevBusyForSettleRef = useRef(turnBusy);
   useLayoutEffect(() => {
     const wasBusy = prevBusyForSettleRef.current;
-    prevBusyForSettleRef.current = turnBusyForStick;
+    prevBusyForSettleRef.current = turnBusy;
     if (
       !shouldSnapToTailOnTurnSettle({
         wasBusy,
-        nowBusy: turnBusyForStick,
+        nowBusy: turnBusy,
         wasPinned: pinnedThroughTurnRef.current && isPinnedRef.current,
       })
     ) {
@@ -1883,7 +1901,7 @@ export function ConversationThread({
       if (isPinnedRef.current) scrollToBottom("instant");
     });
     return () => cancelAnimationFrame(raf);
-  }, [turnBusyForStick, scrollToBottom, isPinnedRef]);
+  }, [turnBusy, scrollToBottom, isPinnedRef]);
 
   const [backBottomAlways, setBackBottomAlways] = useState(() =>
     loadBackBottomAlwaysPref(),
@@ -2158,9 +2176,6 @@ export function ConversationThread({
     [tr],
   );
 
-  const turnBusy =
-    sessionState === "streaming" || sessionState === "awaiting_permission";
-
   /**
    * Live tool: only while a tool is running in this turn.
    * Completing a tool (or content resuming) clears it; next tool replaces.
@@ -2189,14 +2204,6 @@ export function ConversationThread({
     }
     return turnBusy ? lastAssistantId : null;
   }, [messages, turnBusy]);
-
-  // Scanned the whole journal on every render. The virtualizer re-renders this
-  // thread on each window shift, so during a fling that was one O(n) pass per
-  // frame on top of the mount and measure work.
-  const hasStreamingAssistant = useMemo(
-    () => messages.some((m) => m.role === "assistant" && m.streaming),
-    [messages],
-  );
 
   /**
    * True when the live tool already owns a row in the transcript, so the
@@ -2700,17 +2707,17 @@ export function ConversationThread({
   const holdingOpenReveal = shouldHoldTranscriptOpenReveal({
     hasExistingSession: !!hasExistingSession,
     hasMessages: messages.length > 0,
-    streaming: turnBusyForStick,
+    streaming: turnBusy,
     alreadyRevealed:
       revealedOpenKeyRef.current === conversationKeyForStick,
   });
   void openRevealTick;
 
   useEffect(() => {
-    if (turnBusyForStick && messages.length > 0) {
+    if (turnBusy && messages.length > 0) {
       revealedOpenKeyRef.current = conversationKeyForStick;
     }
-  }, [turnBusyForStick, conversationKeyForStick, messages.length]);
+  }, [turnBusy, conversationKeyForStick, messages.length]);
 
   useEffect(() => {
     if (!holdingOpenReveal) return;
@@ -2862,16 +2869,11 @@ export function ConversationThread({
               editAttachments={editAttachments}
               canEditLastUser={canEditLastUser}
               canRegenerate={canRegenerate}
-              turnLive={
-                sessionState === "streaming" ||
-                sessionState === "awaiting_permission"
-              }
+              turnLive={turnBusy}
               canRewindSession={canRewindSession}
               canForkFromAssistant={shouldOfferAssistantFork({
                 streaming: m.streaming,
-                turnLive:
-                  sessionState === "streaming" ||
-                  sessionState === "awaiting_permission",
+                turnLive: turnBusy,
                 canRewindSession,
                 parentPromptIndex: parentPromptIndexMap.get(m.id) ?? -1,
               })}
@@ -2881,6 +2883,7 @@ export function ConversationThread({
               activeAssistantId={activeAssistantId}
               liveTool={liveTool}
               wovenMessages={wovenMessages}
+              connecting={connectingTurn && m.id === activeAssistantId}
               thinkingStartedAt={
                 m.streaming && m.id === activeAssistantId
                   ? clampThinkingStartToMessage({
@@ -2962,16 +2965,11 @@ export function ConversationThread({
                 editAttachments={editAttachments}
                 canEditLastUser={canEditLastUser}
                 canRegenerate={canRegenerate}
-                turnLive={
-                  sessionState === "streaming" ||
-                  sessionState === "awaiting_permission"
-                }
+                turnLive={turnBusy}
                 canRewindSession={canRewindSession}
                 canForkFromAssistant={shouldOfferAssistantFork({
                   streaming: liveTail.streaming,
-                  turnLive:
-                    sessionState === "streaming" ||
-                    sessionState === "awaiting_permission",
+                  turnLive: turnBusy,
                   canRewindSession,
                   parentPromptIndex: parentPromptIndexMap.get(liveTail.id) ?? -1,
                 })}
@@ -2981,6 +2979,7 @@ export function ConversationThread({
                 activeAssistantId={activeAssistantId}
                 liveTool={liveTool}
                 wovenMessages={wovenMessages}
+                connecting={connectingTurn && liveTail.id === activeAssistantId}
                 thinkingStartedAt={
                   liveTail.streaming && liveTail.id === activeAssistantId
                     ? clampThinkingStartToMessage({
@@ -3029,6 +3028,7 @@ export function ConversationThread({
               <Thinking
                 locale={locale}
                 thinking
+                connecting={connectingTurn}
                 startedAt={clampThinkingStartToMessage({
                   turnStartedAt,
                   messageCreatedAtMs: parseCreatedAtMs(

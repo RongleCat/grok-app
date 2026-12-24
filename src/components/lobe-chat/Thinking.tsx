@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from "react";
 import { IconBulb, IconChevronDown, IconChevronRight } from "@/components/icons";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { useThoughtBodyFollow } from "@/hooks/useThoughtBodyFollow";
 import { MarkdownChat } from "./MarkdownChat";
@@ -42,6 +43,7 @@ import { resolveThinkingWaitHint } from "@/lib/thinkingWaitHint";
 export const Thinking = memo(function Thinking({
   content,
   thinking,
+  connecting = false,
   durationMs,
   startedAt,
   locale = "en",
@@ -50,6 +52,8 @@ export const Thinking = memo(function Thinking({
 }: {
   content?: string | ReactNode;
   thinking?: boolean;
+  /** Keep the same live row and clock while the host connects. */
+  connecting?: boolean;
   /**
    * Cumulative UTF-16 end offsets of the model's streamed thinking chunks.
    * Only used while `thinking` is true; history / journal replay has no such
@@ -182,8 +186,9 @@ export const Thinking = memo(function Thinking({
     getProviderRetryStatus,
     getProviderRetryStatus,
   );
+  const loading = connecting && thinking && !hasBody;
   const waitHint = resolveThinkingWaitHint({
-    live: !!thinking,
+    live: !!thinking && !loading,
     hasBody,
     durationMs: localDuration,
     retry: retryStatus,
@@ -224,41 +229,44 @@ export const Thinking = memo(function Thinking({
     setOpen(!expanded);
   };
 
+  // Before there is anything to expand this is a status, not a disabled
+  // control. Keep the timer visual so screen readers do not read every tick.
+  const headerClass = cn("grok-thought__header", thinking && "chat-block-enter");
+  const label = (
+    <>
+      <span className="grok-thought__icon" aria-hidden>
+        {loading ? (
+          <Spinner size={14} className="motion-reduce:animate-none text-current" />
+        ) : (
+          <IconBulb size={15} stroke={1.5} />
+        )}
+      </span>
+      <span className="grok-thought__label" aria-hidden={thinking && !hasBody}>
+        {loading ? tr("main.connecting") : chromeLabel}
+      </span>
+    </>
+  );
+
   return (
     <div
       className={
         "grok-thought" +
         (thinking ? " is-live" : "") +
+        (loading ? " is-connecting" : "") +
         (expanded && hasBody ? " is-open" : " is-collapsed")
       }
       data-testid="thinking-block"
       data-expanded={expanded && hasBody ? "1" : "0"}
       data-wait-hint={waitHint ?? undefined}
     >
-      <button
-        type="button"
-        className={cn(
-          "grok-thought__header",
-          // Block entrance plays only on the first mount of the live thinking
-          // header; expanding / collapsing does not remount it.
-          thinking && "chat-block-enter",
-        )}
-        aria-expanded={hasBody ? expanded : undefined}
-        onClick={toggle}
-        disabled={!hasBody}
-      >
-        <span className="grok-thought__icon" aria-hidden>
-          <IconBulb size={15} stroke={1.5} />
-        </span>
-        <span
-          className={cn(
-            "grok-thought__label",
-            thinking && "grok-thought__label--live",
-          )}
+      {hasBody ? (
+        <button
+          type="button"
+          className={headerClass}
+          aria-expanded={expanded}
+          onClick={toggle}
         >
-          {chromeLabel}
-        </span>
-        {hasBody ? (
+          {label}
           <span className="grok-thought__caret" aria-hidden>
             {expanded ? (
               <IconChevronDown size={12} stroke={2} />
@@ -266,8 +274,17 @@ export const Thinking = memo(function Thinking({
               <IconChevronRight size={12} stroke={2} />
             )}
           </span>
-        ) : null}
-      </button>
+        </button>
+      ) : (
+        <div className={headerClass}>
+          {thinking ? (
+            <span className="sr-only" role="status">
+              {loading ? tr("main.connecting") : tr("chat.thinkingLabel")}
+            </span>
+          ) : null}
+          {label}
+        </div>
+      )}
 
       {waitHintText ? (
         <div className="grok-thought__hint" data-testid="thinking-wait-hint">

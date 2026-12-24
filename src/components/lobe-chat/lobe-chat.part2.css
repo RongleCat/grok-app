@@ -640,10 +640,11 @@
   cursor: pointer;
   text-align: left;
 }
-.grok-thought__header:disabled {
+div.grok-thought__header {
   cursor: default;
+  color: var(--chat-text-2);
 }
-.grok-thought__header:not(:disabled):hover {
+button.grok-thought__header:hover {
   color: var(--chat-text-2, #d1d5db);
 }
 .grok-thought__icon {
@@ -656,9 +657,10 @@
   flex-shrink: 0;
   opacity: 0.85;
 }
-.grok-thought.is-live .grok-thought__icon,
-.grok-thought__label--live {
-  animation: chat-live-pulse 1.2s ease-in-out infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .grok-thought.is-live:not(.is-connecting) .grok-thought__icon {
+    animation: chat-live-pulse 1.2s ease-in-out infinite;
+  }
 }
 .grok-thought__label {
   min-width: 0;

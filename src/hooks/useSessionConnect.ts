@@ -36,6 +36,7 @@ import {
   projectHostIntoLiveMap,
   type SessionLiveMap,
 } from "@/lib/sessionLiveStore";
+import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import { reconcileSessionState } from "@/lib/sessionPhase";
 import { migrateDraftTurnClock } from "@/lib/turnClock";
 import { isSameView, shouldAdoptView, type ViewFocus } from "@/lib/viewFocus";
@@ -43,6 +44,13 @@ import { useLiveMapWhen } from "@/hooks/useSessionLiveMap";
 import { SESSION_CONNECT_CLAIM_WAIT_MS } from "@/lib/sessionConnectTimeout";
 
 type TFn = ReturnType<typeof createT>;
+
+export type SessionConnectOptions = {
+  force?: boolean;
+  sessionId?: string | null;
+  /** Follow the draft's send claim even if the subsequent CLI connect fails. */
+  onDraftMaterialized?: (sessionId: string) => void;
+};
 
 export type SessionConnectHost = {
   tr: TFn;
@@ -166,21 +174,14 @@ export function useSessionConnect(opts: {
 
   const ensureConnected = useCallback(
     async (
-      forceOrOpts:
-        | boolean
-        | { force?: boolean; sessionId?: string | null } = false,
+      forceOrOpts: boolean | SessionConnectOptions = false,
     ): Promise<string | null> => {
       const h = opts.hostRef.current;
       if (!canLiveParticipate(h.isSecondaryWindowRef.current)) {
         return null;
       }
-      const connectOpts =
-        typeof forceOrOpts === "boolean"
-          ? {
-              force: forceOrOpts,
-              sessionId: undefined as string | null | undefined,
-            }
-          : forceOrOpts;
+      const connectOpts: SessionConnectOptions =
+        typeof forceOrOpts === "boolean" ? { force: forceOrOpts } : forceOrOpts;
       const force = !!connectOpts.force;
       const preferredId =
         connectOpts.sessionId !== undefined
@@ -276,6 +277,7 @@ export function useSessionConnect(opts: {
       try {
         let sessionId = preferredId ?? null;
         if (!sessionId && api.hasHost()) {
+          const draftEpoch = h.sendEpochBySessionRef.current.get(connectKey);
           const meta = (await api.sessionCreate(
             connectProject?.id,
             h.tr("session.new"),
@@ -288,6 +290,8 @@ export function useSessionConnect(opts: {
             // session this attempt just created opens an empty second chat.
             if (
               !myClaim ||
+              (connectOpts.onDraftMaterialized &&
+                h.sendEpochBySessionRef.current.get(connectKey) !== draftEpoch) ||
               !rebindConnectClaim(
                 connectingBySessionRef.current,
                 claimOwnerRef.current,
@@ -306,6 +310,31 @@ export function useSessionConnect(opts: {
             heldConnectKeys.delete(connectKey);
             heldConnectKeys.add(materializedKey);
           }
+          // Creation confirms an empty journal. A failed first connect must
+          // not fall back to a permanent "loading history" placeholder.
+          sessionTranscriptStore.finishJournalLoad(meta.id);
+          // Move claim, messages and clock together before any more awaits.
+          if (
+            migrateDraftSendClaim(
+              h.sendInFlightBySessionRef.current,
+              h.sendEpochBySessionRef.current,
+              sessionId,
+            )
+          ) {
+            h.sendInFlightRef.current =
+              h.sendInFlightBySessionRef.current.size > 0;
+            connectOpts.onDraftMaterialized?.(sessionId);
+          }
+          const draftMsgs = h.messagesBySessionRef.current.get("__draft__");
+          if (draftMsgs?.length) {
+            h.messagesBySessionRef.current.set(meta.id, draftMsgs);
+            h.messagesBySessionRef.current.delete("__draft__");
+          }
+          if (
+            migrateDraftTurnClock(h.turnStartedAtBySessionRef.current, meta.id)
+          ) {
+            h.syncViewedTurnClock(meta.id);
+          }
           const pendingRoute = h.draftComposerRouteRef.current;
           if (pendingRoute && api.isTauri()) {
             h.draftComposerRouteRef.current = null;
@@ -320,16 +349,6 @@ export function useSessionConnect(opts: {
             } catch {
               /* connect still follows the global route if the stamp fails */
             }
-          }
-          if (
-            migrateDraftSendClaim(
-              h.sendInFlightBySessionRef.current,
-              h.sendEpochBySessionRef.current,
-              sessionId,
-            )
-          ) {
-            h.sendInFlightRef.current =
-              h.sendInFlightBySessionRef.current.size > 0;
           }
           const pendingSchema = h.sessionJsonSchemaRef.current?.trim() || "";
           if (
@@ -350,16 +369,6 @@ export function useSessionConnect(opts: {
             } catch {
               /* best-effort */
             }
-          }
-          const draftMsgs = h.messagesBySessionRef.current.get("__draft__");
-          if (draftMsgs?.length) {
-            h.messagesBySessionRef.current.set(meta.id, draftMsgs);
-            h.messagesBySessionRef.current.delete("__draft__");
-          }
-          if (
-            migrateDraftTurnClock(h.turnStartedAtBySessionRef.current, meta.id)
-          ) {
-            h.syncViewedTurnClock(meta.id);
           }
           if (api.isTauri() && connectProject?.path) {
             const linked = resolveSessionWorktreeBadge(
@@ -412,10 +421,8 @@ export function useSessionConnect(opts: {
           // Mid-send connect paints Host Ready before sessionSend. Keep the
           // optimistic streaming busy so Stop stays up with no Send flash.
           const sendKey = queueSessionKey(snap.sessionId);
-          const draftKey = queueSessionKey(null);
           const preserveStreaming =
-            h.sendInFlightBySessionRef.current.has(sendKey) ||
-            h.sendInFlightBySessionRef.current.has(draftKey);
+            !snap.lastError && h.sendInFlightBySessionRef.current.has(sendKey);
           h.setSession((prev) => {
             const state = reconcileSessionState(snap.state, prev.state, {
               preserveStreaming,

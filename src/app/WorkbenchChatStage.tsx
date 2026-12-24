@@ -570,6 +570,7 @@ export function WorkbenchChatStage(p: WorkbenchChatStageProps) {
             }}
           >
           <ConversationThreadLive
+            connecting={connecting}
             onContinueInterrupted={onThreadContinueInterrupted}
             onAddQuote={onThreadAddQuote}
             locale={resolveLocale(locale)}

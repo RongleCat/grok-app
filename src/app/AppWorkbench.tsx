@@ -3064,7 +3064,14 @@ export function AppWorkbench() {
     };
   }, []);
 
+  const navigateWorkbench = useCallback(() => {
+    closeSettings();
+    setMainPane("chat");
+  }, [closeSettings]);
+
   useSessionHostEvents({
+    sendInFlightBySessionRef,
+    connectingBySessionRef,
     patchSessionMessages,
     tryApplyAutomationFromSession,
     onSkillCatalogMaybeStale: () => {
@@ -3109,10 +3116,7 @@ export function AppWorkbench() {
     openAsidePane,
     openAsidePaneRef,
     setResourceOpenTarget,
-    navigateWorkbench: () => {
-      closeSettings();
-      setMainPane("chat");
-    },
+    navigateWorkbench,
     pendingAskUserBySessionRef,
     pendingPermBySessionRef,
     pendingCompactBeforeRef: compact.pendingBeforeRef,
@@ -3124,11 +3128,6 @@ export function AppWorkbench() {
     modeRef,
     streamStallSeconds,
   });
-
-  const navigateWorkbench = useCallback(() => {
-    closeSettings();
-    setMainPane("chat");
-  }, [closeSettings]);
 
   const navigateAutomations = useCallback(() => {
     closeSettings();

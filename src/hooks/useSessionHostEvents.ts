@@ -75,6 +75,7 @@ import {
 import {
   createStopLatchState,
   projectStateAfterUserStop,
+  shouldHoldReadyAfterUserStop,
 } from "@/lib/stopLatch";
 import {
   isTurnDoneReadyTransition,
@@ -133,6 +134,8 @@ import { toolEventSuggestsSkillCatalogChange } from "@/lib/skillCatalogRefresh";
 
 /** Mutable bag of AppWorkbench bindings used by Host event handlers. */
 export type SessionHostEventsCtx = {
+  sendInFlightBySessionRef: RefObject<Set<string>>;
+  connectingBySessionRef: RefObject<Set<string>>;
   patchSessionMessages: (targetSessionId: string | null | undefined, reduce: (prev: ChatMessage[]) => ChatMessage[]) => void;
   tryApplyAutomationFromSession: (sessionId: string) => Promise<void>;
   setLiveHost: (next: SessionSnapshot | ((prev: SessionSnapshot) => SessionSnapshot)) => void;
@@ -437,12 +440,18 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             });
         };
 
+        const connectingSend = (id: string) =>
+          c.sendInFlightBySessionRef.current.has(id) &&
+          c.connectingBySessionRef.current.has(id) &&
+          !shouldHoldReadyAfterUserStop(c.stopLatchRef.current, id);
+
         const { schedule: scheduleJournalRehydrate, dispose: disposeJournalPoll } =
           createSessionJournalPoll({
             isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid,
             projection: (sid) => c.messagesBySessionRef.current.get(sid),
             read: api.pollSessionJournal,
             isStreaming: (sid) => {
+              if (connectingSend(sid)) return true;
               const host = c.liveHostRef.current;
               const state = c.liveMapRef.current[sid]?.state;
               return (state != null && isSessionLiveStreaming(state)) ||
@@ -599,7 +608,15 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             },
           ),
         );
-       track(
+        // A send can have a visible assistant before the CLI connects. Keep
+        // its clock and placeholder through the handshake, but still publish
+        // the actual host state (a passive warm connect is not a live turn).
+        const isSendHandshake = ({ sessionId, state, lastError }: SessionSnapshot) =>
+          !!sessionId && !lastError &&
+          (state === "connecting" || state === "ready") &&
+          connectingSend(sessionId);
+
+        track(
           listenWithRetry<SessionSnapshot>("session://state", (s) => {
             if (cancelled) return;
             if (s.sessionId && s.state === "disconnected") subagentStore.settle(s.sessionId);
@@ -610,12 +627,10 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               : undefined;
             // Stamp unread before liveMap drops `working`, so the pet done-bubble
             // never has a gap. Unfocused viewing still counts as unread.
+            const handshaking = isSendHandshake(s);
+            const turnDone = !handshaking && isTurnDoneReadyTransition(prevLiveState, s.state);
             let background = false;
-            if (
-              s.sessionId &&
-              s.state === "ready" &&
-              isTurnDoneReadyTransition(prevLiveState, s.state)
-            ) {
+            if (s.sessionId && turnDone) {
               background = shouldMarkUnreadOnTurnDone({
                 sessionId: s.sessionId,
                 viewingSessionId: c.viewingSessionIdRef.current,
@@ -649,11 +664,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 streamingMessageId: heldStreamingMessageId,
               }),
             );
-            if (
-              s.sessionId &&
-              s.state === "ready" &&
-              isTurnDoneReadyTransition(prevLiveState, s.state)
-            ) {
+            if (s.sessionId && turnDone) {
               // Desktop notify for turn_done:
               // - background chat: force (app may be focused on another chat)
               // - current chat: only when window unfocused (hasFocus gate inside)
@@ -696,6 +707,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                   sessionId: s.sessionId,
                 }),
               }));
+              if (handshaking) return;
               // Clear retry chip / turn timer / stall banner when turn ends or errors out.
               // Use heldState so a Stop latch does not restart the clock on late
               // Host "streaming" while the composer is already unlocked.
@@ -741,10 +753,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // when the ready event lands (early prompt_complete race).
               if (s.state === "ready") {
                 const sid = s.sessionId;
-                if (
-                  isTurnDoneReadyTransition(prevLiveState, s.state) &&
-                  sid
-                ) {
+                if (turnDone) {
                   scheduleJournalRehydrate(sid);
                 }
                 applyResolvedRelativeMedia(
@@ -752,7 +761,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                   c.messagesBySessionRef.current.get(sid) ?? [],
                 );
               }
-            } else if (!isSessionBusy(s.state)) {
+            } else if (!handshaking && !isSessionBusy(s.state)) {
               if (c.viewingSessionIdRef.current === s.sessionId) {
                 c.setRetryStatus(null);
               }
@@ -764,16 +773,15 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           }),
         );
         // Background / parked multi-session runtime (does not steal liveHost focus).
-       track(
+        track(
           listenWithRetry<SessionSnapshot>("session://runtime", (s) => {
             if (cancelled || !s.sessionId) return;
             if (s.state === "disconnected") subagentStore.settle(s.sessionId);
             const prevLiveState = c.liveMapRef.current[s.sessionId]?.state;
+            const handshaking = isSendHandshake(s);
+            const turnDone = !handshaking && isTurnDoneReadyTransition(prevLiveState, s.state);
             let background = false;
-            if (
-              s.state === "ready" &&
-              isTurnDoneReadyTransition(prevLiveState, s.state)
-            ) {
+            if (turnDone) {
               background = shouldMarkUnreadOnTurnDone({
                 sessionId: s.sessionId,
                 viewingSessionId: c.viewingSessionIdRef.current,
@@ -799,10 +807,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               );
             }
             // Background / demoted turn finished → unread + desktop notify.
-            if (
-              s.state === "ready" &&
-              isTurnDoneReadyTransition(prevLiveState, s.state)
-            ) {
+            if (turnDone) {
               if (
                 shouldShowDesktopNotify(
                   "turn_done",
@@ -838,11 +843,9 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 lastError: s.lastError ?? prev.lastError,
                 title: s.title || prev.title,
               }));
+              if (handshaking) return;
               // Background turn finished while still viewing → heal missed stream tail.
-              if (
-                s.state === "ready" &&
-                isTurnDoneReadyTransition(prevLiveState, s.state)
-              ) {
+              if (turnDone) {
                 scheduleJournalRehydrate(s.sessionId, {
                   clearStreaming: true,
                 });
