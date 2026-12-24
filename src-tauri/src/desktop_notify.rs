@@ -40,7 +40,7 @@ pub const NOTIFY_CLICKED_EVENT: &str = "notify://clicked";
 /// - `notify-rust` — Linux XDG with default-action click
 /// - `plugin` — tauri-plugin-notification (no desktop click)
 #[tauri::command]
-pub fn desktop_notify_show(
+pub async fn desktop_notify_show(
     app: AppHandle,
     title: String,
     body: Option<String>,
@@ -64,7 +64,7 @@ pub fn desktop_notify_show(
 
     #[cfg(target_os = "macos")]
     {
-        match show_macos(&app, &title, &body, session_id.as_deref(), sound) {
+        match show_macos(&app, &title, &body, session_id.as_deref(), sound).await {
             Ok(path) => {
                 tracing::info!(
                     target: "desktop_notify",
@@ -153,30 +153,26 @@ pub fn request_permission_on_startup() {
     #[cfg(target_os = "macos")]
     {
         if is_real_app_bundle() {
-            match request_macos_auth() {
-                Ok(granted) => {
-                    tracing::info!(
-                        target: "desktop_notify",
-                        granted,
-                        "macos notification authorization"
-                    );
+            // The first prompt can remain unanswered indefinitely. Setup must
+            // return so the window can open and the main loop can run.
+            tauri::async_runtime::spawn(async {
+                match mac_usernotifications::request_auth().await {
+                    Ok(granted) => {
+                        tracing::info!(
+                            target: "desktop_notify",
+                            granted,
+                            "macos notification authorization"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "desktop_notify",
+                            error = %e,
+                            "macos notification auth failed"
+                        );
+                    }
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        target: "desktop_notify",
-                        error = %e,
-                        "macos notification auth failed"
-                    );
-                }
-            }
-            // Pin legacy NS path for packaged-app fallback only.
-            if let Err(e) = pin_ns_application() {
-                tracing::debug!(
-                    target: "desktop_notify",
-                    error = %e,
-                    "set_application(com.grokapp.desktop) failed"
-                );
-            }
+            });
         } else {
             tracing::debug!(
                 target: "desktop_notify",
@@ -331,7 +327,7 @@ fn is_real_app_bundle() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn show_macos(
+async fn show_macos(
     app: &AppHandle,
     title: &str,
     body: &str,
@@ -347,7 +343,7 @@ fn show_macos(
 
     if is_real_app_bundle() {
         // Packaged app: modern UN first (real Grok identity + System Settings entry).
-        match show_via_usernotifications(title, body, payload_sound) {
+        match show_via_usernotifications(title, body, payload_sound).await {
             Ok(handle) => {
                 watch_macos_click(app.clone(), handle, session_id.map(|s| s.to_string()));
                 return Ok("unusernotification");
@@ -412,16 +408,7 @@ fn watch_macos_click(
 }
 
 #[cfg(target_os = "macos")]
-fn request_macos_auth() -> Result<bool, String> {
-    if !is_real_app_bundle() {
-        return Err("not a real .app bundle".into());
-    }
-    mac_usernotifications::check_bundle().map_err(|e| e.to_string())?;
-    mac_usernotifications::blocking::request_auth().map_err(|e| e.to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn show_via_usernotifications(
+async fn show_via_usernotifications(
     title: &str,
     body: &str,
     sound: bool,
@@ -429,8 +416,9 @@ fn show_via_usernotifications(
     if !is_real_app_bundle() {
         return Err("not a real .app bundle".into());
     }
-    mac_usernotifications::check_bundle().map_err(|e| e.to_string())?;
-    let granted = mac_usernotifications::blocking::request_auth().map_err(|e| e.to_string())?;
+    let granted = mac_usernotifications::request_auth()
+        .await
+        .map_err(|e| e.to_string())?;
     if !granted {
         return Err("user denied notification authorization".into());
     }
@@ -443,7 +431,7 @@ fn show_via_usernotifications(
     if sound {
         n = n.default_sound();
     }
-    n.send_blocking().map_err(|e| e.to_string())
+    n.send().await.map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]

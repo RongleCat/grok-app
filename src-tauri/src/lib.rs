@@ -957,8 +957,8 @@ pub fn run() {
                 });
             }
 
-            // macOS: pin notification delivery to com.grokapp.desktop and request
-            // UNUserNotificationCenter auth so Grok appears in System Settings.
+            // Request macOS authorization in the background. Only the legacy
+            // fallback needs to pin its notification identity, on demand.
             desktop_notify::request_permission_on_startup();
 
             // I03: recycle idle agent processes; session metadata stays on disk.
