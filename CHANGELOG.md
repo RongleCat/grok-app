@@ -13,6 +13,12 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+## [0.2.53] - 2026-12-24
+
+> **Highlight:** Chats, files, and model controls stay reliable through long-running work.
+>
+> **中文 · 亮点：** 长时间使用时，对话、文件和模型控制更稳定。
+
 ### Improved
 
 - Long chats retain fewer file paths and image previews in memory.

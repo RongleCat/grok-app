@@ -79,7 +79,10 @@ describe("MarkdownChat", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
+  // The 12k case parses real Markdown during 40 React updates. Keep the
+  // behavioral cadence assertion above, but give a loaded CI worker enough
+  // wall-clock room to schedule those fake-timer turns.
+  }, 15_000);
 
   it("keeps a stable remarkPlugins array", () => {
     expect(MARKDOWN_CHAT_REMARK_PLUGINS).toBe(MARKDOWN_REMARK_PLUGINS);

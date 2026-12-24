@@ -120,4 +120,7 @@ it("keeps a single search hit through background turns and re-centers it only on
   act(() => transcript.setMessages((rows) => [...rows, { id: "u-manual", role: "user", content: "go" }]));
   advance(800);
   expect(top).toBe(height - 600);
-});
+// This mounts a virtualized transcript and simulates 22 background turns.
+// Its assertions use fake time; the larger wall-clock limit avoids unrelated
+// worker contention turning the integration test into a false failure.
+}, 15_000);

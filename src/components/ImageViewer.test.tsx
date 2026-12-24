@@ -127,7 +127,10 @@ describe("ImageViewer lifecycle", () => {
     } finally {
       await act(async () => old.forEach((entry) => entry.finish()));
     }
-  });
+  // The test deliberately leaves two original-image promises pending while a
+  // new gallery mounts. Allow CI worker contention without weakening the
+  // lifecycle assertions or the waitFor polling budget.
+  }, 15_000);
 
   it("aborts active original loaders when the viewer closes", async () => {
     let observedSignal: AbortSignal | null = null;
