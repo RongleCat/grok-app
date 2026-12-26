@@ -51,8 +51,6 @@ export interface GitWorktreesResult {
   available: boolean;
   worktrees: GitWorktreeEntry[];
   reason?: string | null;
-  /** Absolute `~/.grok` for CLI-aligned worktree placement / badge detection. */
-  cliGrokHome?: string | null;
 }
 
 /** List worktrees for a project folder. Soft-fails when git/repo missing. */

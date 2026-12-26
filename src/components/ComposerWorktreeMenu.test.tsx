@@ -64,6 +64,29 @@ branch refs/heads/fix-ci-error
     expect(html).not.toContain("main");
   });
 
+  it("uses the worktree fork icon on linked worktrees and the branch icon on main", () => {
+    // Tabler git-fork draws 4 paths; git-branch draws 6 paths.
+    const worktrees = parseWorktreePorcelain(`worktree /Users/me/app
+HEAD aaaaaaaaaaaaaaaa
+branch refs/heads/main
+
+worktree /Users/me/app-fix-ci
+HEAD bbbbbbbbbbbbbbbb
+branch refs/heads/fix-ci-error
+`);
+    const linkedHtml = renderChip(worktrees, {
+      activePath: "/Users/me/app-fix-ci",
+    });
+    expect(linkedHtml).toContain('d="M12 12l0 4"');
+    expect(linkedHtml).not.toContain('d="M7 8l0 8"');
+
+    const mainHtml = renderChip(worktrees, {
+      activePath: "/Users/me/app",
+    });
+    expect(mainHtml).toContain('d="M7 8l0 8"');
+    expect(mainHtml).not.toContain('d="M12 12l0 4"');
+  });
+
   it("updates the trigger after an in-place checkout without opening the menu", () => {
     const cached = parseWorktreePorcelain(PORCELAIN);
     expect(renderChip(cached)).toContain("master");

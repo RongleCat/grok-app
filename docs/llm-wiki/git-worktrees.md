@@ -18,17 +18,15 @@ git worktree list --porcelain
 - **Remove / GC** live in the branch menu (not the project menu). **Creation is opt-in**: the new-session context bar carries a **Worktree** chip (`ComposerWorktreeOptionChip`); only when the user turns it on does a chat get its own worktree on its first message (see below) — there is no create dialog.
 - A provisioned worktree is collected when its last chat is archived or deleted (see below).
 - **Remove:** per-row trash on **non-main** linked worktrees → in-app confirm → host `git_worktree_remove` (force retry if dirty). Never removes main. Removing the active cwd switches to main. Use **GC** for stale admin records of folders already gone.
-- **Session badge:** worktree-bound chats show a compact chip in the sidebar:
-  - **`CLI`** — path under `~/.grok/worktrees/` (Grok Build CLI home layout)
-  - **`WT`** — sibling / other linked worktree
-  Meta is written when the host provisions the session worktree (`worktreePath` / `worktreeBranch` / `isWorktreeSession` on `SessionMeta`). Fallback: if the session’s project path matches a **non-main** entry from `git worktree list`, badge without meta.
-- **Session menu (WT/CLI only):** Reveal worktree · Copy path · Remove worktree (same in-app confirm / force path as the branch menu). Apply/merge onto main is out of scope.
+- **Session badge:** worktree-bound chats show a single compact **worktree icon** (`IconWorktree`, Tabler `IconGitFork`) in the sidebar — one icon for every attached worktree, with no CLI vs App or shared vs agent-home distinction. Hover/focus text is localized `Worktree` + branch + path (`session.worktreeBadgeAria`).
+  Meta is written when the host provisions the session worktree (`worktreePath` / `worktreeBranch` / `isWorktreeSession` on `SessionMeta`). Fallback: if the session’s project path matches a **non-main** entry from `git worktree list`, show the icon without meta.
+- **Session menu (worktree-bound sessions only):** Reveal worktree · Copy path · Remove worktree (same in-app confirm / force path as the branch menu). Apply/merge onto main is out of scope.
 
 ### Background-managed worktrees
 
 Worktrees are managed in the background. The user works in one **workspace** (the project); the workspace aggregates its sessions and its worktrees.
 
-- A worktree path is **never** added as a project: no `project_add` for a worktree, so nothing new appears in the left sidebar. Sessions bound to a worktree stay under their workspace's `projectId` and only carry the `CLI` / `WT` badge.
+- A worktree path is **never** added as a project: no `project_add` for a worktree, so nothing new appears in the left sidebar. Sessions bound to a worktree stay under their workspace's `projectId` and show a uniform worktree icon (fork glyph; regardless of CLI vs App worktree origin or shared vs agent-home mode).
 - Picking a worktree row in the branch menu (or a CLI worktree row, or a branch checked out elsewhere) binds the **open session** through `session_set_worktree`, or the **unsent draft** through the draft binding; picking the workspace root again clears the binding.
 - Fork-with-restore and resume-with-restore create their worktree with `worktree_create_named` and bind it to the session; the session keeps its original project.
 - The workspace's worktrees stay visible in the branch chip (git worktrees + CLI worktrees), and Settings → Runtime → CLI → App worktree registry.
@@ -109,7 +107,7 @@ Archiving or deleting a worktree-bound chat collects its worktree when no other 
    - A window that mounts or reloads mid-collection calls `worktree_collect_active_list` to reconcile in-flight items (including batch `total`) from the host's active registry. A frontend safety timeout (30 s) clears stuck items and surfaces a localized timeout notice.
    - On completion: once every candidate of a batch settles, success shows a brief "Worktree collected" pill (or "{count} worktrees collected") that auto-dismisses in ~2.5 s. Refusals (`reason: "remove-failed"`, dirty / locked / in use) and timeouts show a dismissible warning status pill with localized copy and redacted detail (target parent directories stripped, Windows / CJK / space-containing absolute paths reduced to basenames; machine tokens such as `cancelled` are never interpolated). Mixed batches summarize honestly — a later success never overwrites an earlier failure in the same batch. The safety rules above are unchanged — never forced, never main, branch deleted only when merged or tree-identical.
 
-Entry points: `session_set_archived(true)`, `project_archive_sessions`, `session_delete` (single, bulk and age-based archive / delete all funnel through these). Archived sessions do not keep a worktree alive; a restored archived chat whose worktree was collected no longer carries a `CLI` / `WT` badge.
+Entry points: `session_set_archived(true)`, `project_archive_sessions`, `session_delete` (single, bulk and age-based archive / delete all funnel through these). Archived sessions do not keep a worktree alive; a restored archived chat whose worktree was collected no longer shows the worktree icon.
 
 ### Remove live worktree
 
@@ -189,15 +187,15 @@ grok worktree db rebuild   # filesystem scan → rebuild index
 - Host: App 登记库 — `src-tauri/src/commands/worktree_app_db.rs` (`app_worktrees_list`, `app_worktrees_rebuild`, `record_app_worktree`, `app_worktree_row_for_path`)
 - Store: optional `SessionMeta.worktree_path` / `worktree_branch` / `is_worktree_session` (serde defaults; skip empty)
 - Pure path / name helpers: `sanitize_worktree_name`, `build_worktree_sibling_path` (+ unit tests)
-- Frontend pure helpers: `src/lib/gitWorktree.ts` — list/parse + path builders + `resolveEffectiveChatPath` + `resolveSessionWorktreeBadge` / tooltip / layout detect (+ unit tests)
+- Frontend pure helpers: `src/lib/gitWorktree.ts` — list/parse + path builders + `resolveEffectiveChatPath` + `resolveSessionWorktreeBadge` / tooltip (+ unit tests)
 - Frontend pure helpers: `src/lib/gitBranches.ts` — `for-each-ref` parse, sanitize, remote merge, switch-error classify (+ unit tests)
 - Frontend pure helpers: `src/lib/cliWorktrees.ts` — CLI JSON/text parse, project filter, open-as-cwd gate (+ unit tests)
 - Frontend pure helpers: `src/lib/wtShipFlow.ts` — push/PR argv builders, remote/fork head resolve, outcome combine (no fake success) (+ unit tests)
 - Frontend pure helpers: `src/lib/prHubDeepLink.ts` — ship → PR hub hash `#/settings/runtime/tools?pr=N` parse/build + PR number from URL (+ unit tests)
 - UI:
   - Project: `ComposerProjectMenu` (folder only)
-  - Branch / worktree: `ComposerWorktreeMenu` (context bar chip; in-place branch list + search; per-row remove; **Ship…**; **CLI worktrees** section)
-  - New-session worktree option: `ComposerWorktreeOptionChip` (draft only, git project only) + `useNewSessionWorktree` (`src/lib/newSessionWorktree.ts` for the per-workspace choice and the draft binding)
-  - Sidebar **CLI** / **WT** badge + session context menu manage actions (**Ship…**)
+  - Branch / worktree: `ComposerWorktreeMenu` (context bar chip: `IconGitBranch` on the main checkout, `IconWorktree` fork icon when attached to a linked worktree; in-place branch list + search; per-row remove; **Ship…**; **CLI worktrees** section)
+  - New-session worktree option: `ComposerWorktreeOptionChip` (draft only, git project only, `IconWorktree` fork icon) + `useNewSessionWorktree` (`src/lib/newSessionWorktree.ts` for the per-workspace choice and the draft binding)
+  - Sidebar worktree icon + session context menu manage actions (**Ship…**)
   - Changes → Workspace: **Ship…** when git branch known
   - Remove confirm + GC + Ship dialogs (no create dialog — provisioning is automatic)
