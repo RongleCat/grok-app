@@ -8,12 +8,9 @@ import {
   canRemoveWorktree,
   cliWorktreesHome,
   countWorktreePruneLines,
-  detectWorktreeLayoutKind,
   findWorktreeAt,
   grokHomeFromUserHome,
   isLinkedWorktreeEntry,
-  isSiblingWorktreePath,
-  isUnderCliWorktreesHome,
   mainWorktreePath,
   normalizeWorktreeLayout,
   normalizeWorktreePath,
@@ -24,7 +21,6 @@ import {
   sanitizeWorktreeGcMaxAge,
   sanitizeWorktreeName,
   sanitizeWorktreeRef,
-  sessionWorktreeBadgeLabel,
   sessionWorktreeTooltip,
   siblingWorktrees,
   worktreeLabel,
@@ -227,39 +223,6 @@ describe("worktree path builder", () => {
     );
   });
 
-  it("detects CLI home vs sibling paths", () => {
-    expect(
-      isUnderCliWorktreesHome(
-        "/Users/me/.grok/worktrees/oss-grok-app/feat",
-        "/Users/me/.grok",
-      ),
-    ).toBe(true);
-    expect(
-      isUnderCliWorktreesHome("/Users/me/.grok/worktrees/oss-grok-app/feat"),
-    ).toBe(true);
-    expect(isUnderCliWorktreesHome("/Users/me/repo-feat")).toBe(false);
-    expect(isSiblingWorktreePath("/Users/me/repo-feat", "/Users/me/repo")).toBe(
-      true,
-    );
-    expect(
-      isSiblingWorktreePath(
-        "/Users/me/.grok/worktrees/repo/feat",
-        "/Users/me/repo",
-      ),
-    ).toBe(false);
-    expect(
-      detectWorktreeLayoutKind(
-        "/Users/me/.grok/worktrees/repo/feat",
-        "/Users/me/repo",
-      ),
-    ).toBe("cli");
-    expect(
-      detectWorktreeLayoutKind("/Users/me/repo-feat", "/Users/me/repo"),
-    ).toBe("sibling");
-    expect(detectWorktreeLayoutKind("/tmp/other-wt", "/Users/me/repo")).toBe(
-      "other",
-    );
-  });
 });
 
 describe("canRemoveWorktree", () => {
@@ -274,13 +237,6 @@ describe("canRemoveWorktree", () => {
 });
 
 describe("session worktree badge helpers", () => {
-  it("labels CLI home as CLI and sibling as WT", () => {
-    expect(sessionWorktreeBadgeLabel()).toBe("WT");
-    expect(sessionWorktreeBadgeLabel("sibling")).toBe("WT");
-    expect(sessionWorktreeBadgeLabel("other")).toBe("WT");
-    expect(sessionWorktreeBadgeLabel("cli")).toBe("CLI");
-  });
-
   it("detects linked (non-main) worktree entries", () => {
     const list = parseWorktreePorcelain(SAMPLE);
     expect(isLinkedWorktreeEntry(list[0])).toBe(false);
@@ -299,16 +255,14 @@ describe("session worktree badge helpers", () => {
       [],
     );
     expect(badge).not.toBeNull();
-    expect(badge!.label).toBe("WT");
-    expect(badge!.layoutKind).toBe("other");
     expect(badge!.path).toBe("/Users/me/repo-feat");
     expect(badge!.branch).toBe("feat/x");
     expect(badge!.fromMeta).toBe(true);
     expect(badge!.fromGitList).toBe(false);
   });
 
-  it("badges CLI-home meta with CLI label", () => {
-    const badge = resolveSessionWorktreeBadge(
+  it("treats CLI-home and agent-home paths identically as worktrees", () => {
+    const cliHome = resolveSessionWorktreeBadge(
       {
         isWorktreeSession: true,
         worktreePath: "/Users/me/.grok/worktrees/repo/feat",
@@ -316,11 +270,19 @@ describe("session worktree badge helpers", () => {
       },
       "/Users/me/.grok/worktrees/repo/feat",
       [],
-      { grokHome: "/Users/me/.grok" },
     );
-    expect(badge).not.toBeNull();
-    expect(badge!.label).toBe("CLI");
-    expect(badge!.layoutKind).toBe("cli");
+    const agentHome = resolveSessionWorktreeBadge(
+      {
+        isWorktreeSession: true,
+        worktreePath: "/Users/me/.grok/agent-home/worktrees/repo/feat",
+        worktreeBranch: "feat",
+      },
+      "/Users/me/.grok/agent-home/worktrees/repo/feat",
+      [],
+    );
+    expect(cliHome).not.toBeNull();
+    expect(agentHome).not.toBeNull();
+    expect(Object.keys(cliHome!).sort()).toEqual(Object.keys(agentHome!).sort());
   });
 
   it("falls back to git list when project path is a linked worktree", () => {
@@ -331,8 +293,6 @@ describe("session worktree badge helpers", () => {
       list,
     );
     expect(badge).not.toBeNull();
-    expect(badge!.label).toBe("WT");
-    expect(badge!.layoutKind).toBe("sibling");
     expect(pathsEqual(badge!.path, "/Users/me/repo-feat")).toBe(true);
     expect(badge!.branch).toBe("feat/x");
     expect(badge!.fromMeta).toBe(false);
@@ -348,27 +308,25 @@ describe("session worktree badge helpers", () => {
     expect(resolveSessionWorktreeBadge(null, null, list)).toBeNull();
   });
 
-  it("builds tooltip with layout, branch and path", () => {
+  it("builds tooltip with worktree label, branch and path without layout origin", () => {
     expect(
       sessionWorktreeTooltip({
-        path: "/Users/me/repo-feat",
+        path: "/Users/me/.grok/worktrees/repo/feat",
         branch: "feat/x",
-        layoutKind: "sibling",
       }),
-    ).toBe("Sibling worktree\nfeat/x\n/Users/me/repo-feat");
+    ).toBe("Worktree\nfeat/x\n/Users/me/.grok/worktrees/repo/feat");
     expect(
       sessionWorktreeTooltip(
         {
-          path: "/Users/me/.grok/worktrees/repo/feat",
+          path: "/Users/me/repo-feat",
           branch: null,
-          layoutKind: "cli",
         },
         {
+          worktreeLabel: "Worktree",
           detachedLabel: "detached",
-          cliLayoutLabel: "CLI home",
         },
       ),
-    ).toBe("CLI home\ndetached\n/Users/me/.grok/worktrees/repo/feat");
+    ).toBe("Worktree\ndetached\n/Users/me/repo-feat");
   });
 });
 

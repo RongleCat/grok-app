@@ -97,6 +97,43 @@ describe("SidebarSessionRow", () => {
     expect(html).toContain(">T-12</span>");
   });
 
+  it("renders a uniform worktree icon for any attached worktree path", () => {
+    const html = renderToString(
+      React.createElement(SidebarSessionRow, {
+        session: { id: "wt1", title: "Worktree chat" },
+        variant: "project",
+        active: false,
+        working: false,
+        unread: false,
+        checked: false,
+        selectMode: false,
+        muted: false,
+        noteTitle: null,
+        worktreeBadge: {
+          title: "Worktree\nfeat\n/Users/me/.grok/worktrees/app/feat",
+          ariaLabel: "Worktree session · feat",
+        },
+        labels,
+        locale: "en",
+        showRelativeTime: false,
+        onOpen: vi.fn(),
+        onContextMenu: vi.fn(),
+        onToggleSelect: vi.fn(),
+        onPin: vi.fn(),
+        onArchive: vi.fn(),
+        onMenu: vi.fn(),
+        onRename: vi.fn(),
+      }),
+    );
+    expect(html).toContain('title="Worktree\nfeat\n/Users/me/.grok/worktrees/app/feat"');
+    expect(html).toContain('aria-label="Worktree session · feat"');
+    expect(html).toContain('class="tree-l3__wt"');
+    expect(html).toContain("<svg");
+    expect(html).not.toContain(">WT</span>");
+    expect(html).not.toContain("tree-l3__wt--cli");
+    expect(html).not.toContain(">CLI</span>");
+  });
+
   it("renders orphan variant class", () => {
     const html = renderToString(
       React.createElement(SidebarSessionRow, {

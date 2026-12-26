@@ -24,8 +24,6 @@ export type GitWorktreesResult = {
   available: boolean;
   worktrees: GitWorktreeEntry[];
   reason?: string | null;
-  /** Absolute `~/.grok` for CLI-aligned worktree placement / badge detection. */
-  cliGrokHome?: string | null;
 };
 
 /** Normalize path for comparison (slash direction, no trailing slash). */
@@ -446,77 +444,6 @@ export function buildWorktreePath(
   return buildWorktreeCliPath(mainWorktreePath, name, grokHome);
 }
 
-/**
- * True when `path` sits under a CLI worktrees home.
- *
- * With `grokHome`: strict prefix under `{grokHome}/worktrees/`.
- * Without: heuristic match on `/.grok/worktrees/` (or Windows `\`).
- */
-export function isUnderCliWorktreesHome(
-  path: string | null | undefined,
-  grokHome?: string | null,
-): boolean {
-  const p = normalizeWorktreePath(path);
-  if (!p) return false;
-  const home = normalizeWorktreePath(grokHome);
-  if (home) {
-    const root = cliWorktreesHome(home);
-    if (pathsEqual(p, root)) return true;
-    const prefix = root.endsWith("/") ? root : `${root}/`;
-    // Case-fold for Windows drive paths.
-    const pCmp = /^[a-zA-Z]:\//.test(p) ? p.toLowerCase() : p;
-    const prefixCmp = /^[a-zA-Z]:\//.test(prefix) ? prefix.toLowerCase() : prefix;
-    return pCmp.startsWith(prefixCmp);
-  }
-  // Heuristic: …/.grok/worktrees/… (POSIX or Windows separators already normalized).
-  return /(?:^|\/)\.grok\/worktrees(?:\/|$)/i.test(p);
-}
-
-/**
- * True when `path` looks like a sibling of `main` built as
- * `<parent>/<main_basename>-<name>` (not under CLI home).
- */
-export function isSiblingWorktreePath(
-  path: string | null | undefined,
-  mainWorktreePath: string | null | undefined,
-): boolean {
-  const p = normalizeWorktreePath(path);
-  const main = normalizeWorktreePath(mainWorktreePath);
-  if (!p || !main || pathsEqual(p, main)) return false;
-  if (isUnderCliWorktreesHome(p)) return false;
-  let slug: string;
-  try {
-    slug = worktreeRepoSlug(main);
-  } catch {
-    return false;
-  }
-  const base = p.split("/").filter(Boolean).pop() || "";
-  if (!base.startsWith(`${slug}-`)) return false;
-  const parentMain = main.includes("/")
-    ? main.slice(0, main.lastIndexOf("/")) || "/"
-    : "";
-  const parentPath = p.includes("/")
-    ? p.slice(0, p.lastIndexOf("/")) || "/"
-    : "";
-  return pathsEqual(parentMain, parentPath);
-}
-
-/**
- * Classify a worktree path for sidebar / tooltips.
- * Prefer CLI home detection; then sibling-of-main; else `other`.
- */
-export function detectWorktreeLayoutKind(
-  path: string | null | undefined,
-  mainWorktreePath?: string | null,
-  grokHome?: string | null,
-): "cli" | "sibling" | "other" {
-  if (isUnderCliWorktreesHome(path, grokHome)) return "cli";
-  if (mainWorktreePath && isSiblingWorktreePath(path, mainWorktreePath)) {
-    return "sibling";
-  }
-  return "other";
-}
-
 /** Main worktree path from a porcelain list (first entry), if any. */
 export function mainWorktreePath(
   worktrees: GitWorktreeEntry[],
@@ -609,11 +536,6 @@ export type WorktreeProvisionedEvent = {
 
 /** Compact sidebar badge + path/branch for tooltip and manage actions. */
 export type SessionWorktreeBadge = {
-  /**
-   * Compact chip text: `"CLI"` under `~/.grok/worktrees`, else `"WT"`
-   * (sibling / other linked worktrees).
-   */
-  label: string;
   /** Absolute worktree path when known. */
   path: string;
   /** Branch name without refs/heads/, or null if detached / unknown. */
@@ -622,8 +544,6 @@ export type SessionWorktreeBadge = {
   fromMeta: boolean;
   /** True when path matched a non-main entry in the porcelain list. */
   fromGitList: boolean;
-  /** Path placement: CLI home vs sibling-of-main vs other. */
-  layoutKind: "cli" | "sibling" | "other";
 };
 
 /**
@@ -667,7 +587,6 @@ export function resolveSessionWorktreeBadge(
   meta: SessionWorktreeMeta | null | undefined,
   projectPath: string | null | undefined,
   worktrees: GitWorktreeEntry[] | null | undefined,
-  opts?: { grokHome?: string | null },
 ): SessionWorktreeBadge | null {
   const metaPath = normalizeWorktreePath(meta?.worktreePath);
   const fromMeta = !!(meta?.isWorktreeSession || metaPath);
@@ -693,55 +612,31 @@ export function resolveSessionWorktreeBadge(
     atProject?.branch?.trim() ||
     null;
 
-  const mainPath = mainWorktreePath(list);
-  const layoutKind = detectWorktreeLayoutKind(
-    path,
-    mainPath,
-    opts?.grokHome,
-  );
-
   return {
-    label: sessionWorktreeBadgeLabel(layoutKind),
     path,
     branch: branch || null,
     fromMeta,
     fromGitList,
-    layoutKind,
   };
 }
 
 /**
- * Compact badge text for the session list.
- * CLI home worktrees → `CLI`; sibling / other linked → `WT`.
- */
-export function sessionWorktreeBadgeLabel(
-  layoutKind?: "cli" | "sibling" | "other" | null,
-): string {
-  return layoutKind === "cli" ? "CLI" : "WT";
-}
-
-/**
- * Tooltip / aria body: layout + branch + path when available.
+ * Tooltip body: localized Worktree label + branch + path.
+ * Never surfaces CLI-home vs sibling placement: users only need to know the
+ * session is attached to a worktree.
  */
 export function sessionWorktreeTooltip(
-  badge: Pick<SessionWorktreeBadge, "path" | "branch" | "layoutKind">,
+  badge: Pick<SessionWorktreeBadge, "path" | "branch">,
   opts?: {
+    worktreeLabel?: string;
     detachedLabel?: string;
-    cliLayoutLabel?: string;
-    siblingLayoutLabel?: string;
-    otherLayoutLabel?: string;
   },
 ): string {
+  const label = (opts?.worktreeLabel || "Worktree").trim() || "Worktree";
   const detached = (opts?.detachedLabel || "detached").trim() || "detached";
   const branch = (badge.branch || "").trim() || detached;
   const path = normalizeWorktreePath(badge.path);
-  const layoutLabel =
-    badge.layoutKind === "cli"
-      ? (opts?.cliLayoutLabel || "CLI worktrees home").trim()
-      : badge.layoutKind === "sibling"
-        ? (opts?.siblingLayoutLabel || "Sibling worktree").trim()
-        : (opts?.otherLayoutLabel || "Worktree").trim();
-  const lines = [layoutLabel, branch];
+  const lines = [label, branch];
   if (path) lines.push(path);
   return lines.join("\n");
 }
