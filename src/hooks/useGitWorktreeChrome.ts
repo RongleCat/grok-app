@@ -79,7 +79,6 @@ export function useGitWorktreeChrome(opts: {
   const [gitWorktreesReason, setGitWorktreesReason] = useState<string | null>(
     null,
   );
-  const [cliGrokHome, setCliGrokHome] = useState<string | null>(null);
   const [cliWorktrees, setCliWorktrees] = useState<api.CliWorktreeEntry[]>([]);
   const [cliWorktreesAvailable, setCliWorktreesAvailable] = useState<
     boolean | null
@@ -119,7 +118,6 @@ export function useGitWorktreeChrome(opts: {
       setGitWorktrees([]);
       setGitWorktreesAvailable(null);
       setGitWorktreesReason(null);
-      setCliGrokHome(null);
       setGitWorktreesLoading(false);
       return;
     }
@@ -136,8 +134,6 @@ export function useGitWorktreeChrome(opts: {
     try {
       const res = await api.gitWorktreesList(path);
       if (reqId !== gitWorktreesReqRef.current) return;
-      const home = (res.cliGrokHome || "").trim() || null;
-      if (home) setCliGrokHome(home);
       if (!res.available) {
         setGitWorktrees([]);
         setGitWorktreesAvailable(false);
@@ -708,10 +704,9 @@ export function useGitWorktreeChrome(opts: {
         },
         proj?.path ?? s.worktreePath,
         gitWorktrees,
-        { grokHome: cliGrokHome },
       );
     },
-    [cliGrokHome, gitWorktrees, hostRef],
+    [gitWorktrees, hostRef],
   );
 
   const buildSidebarWorktreeBadge = useCallback(
@@ -720,21 +715,12 @@ export function useGitWorktreeChrome(opts: {
       const wtBadge = sessionWorktreeBadgeFor(s);
       if (!wtBadge) return null;
       const title = sessionWorktreeTooltip(wtBadge, {
+        worktreeLabel: h.tr("session.worktreeBadge"),
         detachedLabel: h.tr("composer.worktreeDetached"),
-        cliLayoutLabel: h.tr("session.worktreeLayoutCli"),
-        siblingLayoutLabel: h.tr("session.worktreeLayoutSibling"),
-        otherLayoutLabel: h.tr("session.worktreeBadge"),
       });
-      const ariaKey =
-        wtBadge.layoutKind === "cli"
-          ? "session.worktreeBadgeCliAria"
-          : "session.worktreeBadgeAria";
       return {
-        label: wtBadge.label,
-        branch: wtBadge.branch,
-        layoutKind: wtBadge.layoutKind,
         title,
-        ariaLabel: h.tr(ariaKey, {
+        ariaLabel: h.tr("session.worktreeBadgeAria", {
           branch: wtBadge.branch || h.tr("composer.worktreeDetached"),
         }),
       };
@@ -800,7 +786,6 @@ export function useGitWorktreeChrome(opts: {
     gitBranchesLoading,
     gitBranchesReason,
     gitBranchesBusy,
-    cliGrokHome,
     cliWorktrees,
     cliWorktreesAvailable,
     cliWorktreesLoading,

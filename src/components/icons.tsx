@@ -24,6 +24,7 @@ import {
   IconBrandGithub as TbBrandGithub,
   IconGitBranch as TbGitBranch,
   IconGitCommit as TbGitCommit,
+  IconGitFork as TbGitFork,
   IconBox as TbBox,
   IconBoxMultiple as TbBoxMultiple,
   IconBrush as TbBrush,
@@ -384,6 +385,8 @@ export const IconRewind = wrap(TbArrowBackUp);
 export const IconFork = wrap(TbGitBranch);
 /** Git branch indicator (composer context bar). */
 export const IconGitBranch = wrap(TbGitBranch);
+/** Worktree-bound session indicator (linked worktree fork). */
+export const IconWorktree = wrap(TbGitFork);
 /** Local machine / desktop workspace. */
 export const IconDeviceDesktop = wrap(TbDeviceDesktop);
 export const IconServer = wrap(TbServer);

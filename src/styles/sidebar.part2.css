@@ -324,38 +324,29 @@ html[data-sidebar-density="compact"] .tree-date-group__head {
   background: color-mix(in srgb, var(--accent, #6b9fff) 12%, transparent);
 }
 
-/* Compact worktree-bound session badge (sidebar). */
+/* Worktree-bound session icon (sidebar); shares the row's quiet kind-indicator look. */
 .tree-l3__wt {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  color: var(--text-secondary);
+  opacity: 0.85;
+}
+
+/* Task the session executes (`T-n`): compact text chip. */
+.tree-l3__wt--task {
   height: 14px;
   padding: 0 4px;
   border-radius: 4px;
   font-size: 9px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
   line-height: 1;
-  text-transform: uppercase;
-  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--text-tertiary) 18%, transparent);
   border: 1px solid color-mix(in srgb, var(--text-tertiary) 28%, transparent);
   opacity: 0.95;
-}
-
-/* CLI home (`~/.grok/worktrees`) — slightly accented so it is distinct from sibling WT. */
-.tree-l3__wt--cli {
-  color: var(--accent, var(--text-secondary));
-  background: color-mix(in srgb, var(--accent, var(--text-tertiary)) 16%, transparent);
-  border-color: color-mix(in srgb, var(--accent, var(--text-tertiary)) 32%, transparent);
-}
-
-/* Task the session executes (`T-n`): keys keep their case. */
-.tree-l3__wt--task {
-  text-transform: none;
-  letter-spacing: 0;
-  font-variant-numeric: tabular-nums;
 }
 
 .tree-l3__name {

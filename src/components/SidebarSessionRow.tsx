@@ -26,6 +26,7 @@ import {
   IconPin,
   IconPinOff,
   IconPlan,
+  IconWorktree,
 } from "@/components/icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Tip } from "@/components/ui/tooltip";
@@ -47,9 +48,6 @@ export type SidebarSessionRowSession = {
 };
 
 export type SidebarSessionWorktreeBadgeProp = {
-  label: string;
-  branch: string | null;
-  layoutKind: "cli" | "sibling" | "other";
   /** Pre-translated tooltip body. */
   title: string;
   /** Pre-translated aria-label. */
@@ -372,18 +370,11 @@ function SidebarSessionRowInner({
         ) : null}
         {worktreeBadge ? (
           <span
-            className={
-              "tree-l3__wt" +
-              (worktreeBadge.layoutKind === "cli"
-                ? " tree-l3__wt--cli"
-                : worktreeBadge.layoutKind === "sibling"
-                  ? " tree-l3__wt--sibling"
-                  : "")
-            }
+            className="tree-l3__wt"
             title={worktreeBadge.title}
             aria-label={worktreeBadge.ariaLabel}
           >
-            {worktreeBadge.label}
+            <IconWorktree size={13} aria-hidden="true" />
           </span>
         ) : null}
         {taskChip ? (
@@ -490,13 +481,7 @@ function worktreeBadgeEqual(
 ): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return (
-    a.label === b.label &&
-    a.branch === b.branch &&
-    a.layoutKind === b.layoutKind &&
-    a.title === b.title &&
-    a.ariaLabel === b.ariaLabel
-  );
+  return a.title === b.title && a.ariaLabel === b.ariaLabel;
 }
 
 function sidebarSessionRowPropsEqual(
