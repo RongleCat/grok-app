@@ -688,19 +688,16 @@ impl SessionManager {
                 Self::emit_state(app, &self.snapshot());
             }
             AcpEvent::Error { error } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                {
-                    let mut bg = self.background.lock();
-                    if let Some(s) = bg.get_mut(app_session_id) {
-                        pending_persists.push(PendingSessionPersist::TurnBoundary(Box::new(
-                            Self::prepare_turn_error(s, &error, &mut pending_emits),
-                        )));
-                        let _ = s.fsm.fail_with(error);
-                    }
-                }
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
+                let turn_id = self
+                    .with_session_mut(app_session_id, |s| {
+                        if s.prompt_in_flight {
+                            s.active_turn_id.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                self.handle_acp_failure(app.clone(), app_session_id, turn_id, &error);
                 self.promote_background_ready_to_parked(app_session_id);
                 Self::emit_state(app, &self.snapshot());
             }
@@ -922,28 +919,29 @@ impl SessionManager {
                     }),
                 );
                 if abort {
-                    let mut pending_emits = Vec::new();
-                    let mut pending_persists = Vec::new();
-                    let (acp, agent_sid) = {
+                    let (acp, agent_sid, turn_id) = {
                         let mut bg = self.background.lock();
                         if let Some(s) = bg.get_mut(app_session_id) {
                             if s.provider_retry_aborted {
-                                (None, None)
+                                (None, None, None)
                             } else {
                                 s.provider_retry_aborted = true;
-                                let err = provider_retry_abort_error(attempt, cap, &reason);
-                                pending_persists.push(PendingSessionPersist::TurnBoundary(
-                                    Box::new(Self::prepare_turn_error(s, &err, &mut pending_emits)),
-                                ));
-                                let _ = s.fsm.fail_with(err);
-                                (s.acp.clone(), s.meta.agent_session_id.clone())
+                                (
+                                    s.acp.clone(),
+                                    s.meta.agent_session_id.clone(),
+                                    s.active_turn_id.clone(),
+                                )
                             }
                         } else {
-                            (None, None)
+                            (None, None, None)
                         }
                     };
-                    Self::emit_stream_payloads(app, pending_emits);
-                    Self::commit_session_persists(Some(app), pending_persists);
+                    self.handle_acp_failure(
+                        app.clone(),
+                        app_session_id,
+                        turn_id,
+                        &provider_retry_abort_error(attempt, cap, &reason),
+                    );
                     if let Some(acp) = acp {
                         let abort_msg = provider_retry_abort_rpc_message(&reason);
                         acp.abort_pending_prompts(&abort_msg);

@@ -38,6 +38,9 @@ import {
 import { migrateDraftSendClaim, queueSessionKey } from "@/lib/sendQueue";
 import { IDLE_SNAPSHOT, type ChatMessage, type SessionSnapshot } from "@/lib/session";
 import {
+  runWithTransientRetry,
+} from "@/lib/session/errorRecovery";
+import {
   projectHostIntoLiveMap,
   type SessionLiveMap,
 } from "@/lib/sessionLiveStore";
@@ -397,12 +400,15 @@ export function useSessionConnect(opts: {
             const result = await saveCurrentDraftComposerRoute({
               currentRoute: () => h.draftComposerRouteRef.current,
               save: (route) =>
-                api.composerPrefsSet({
-                  sessionId: meta.id,
-                  projectId: connectProject?.id ?? null,
-                  providerId: route.providerId,
-                  modelId: route.modelId,
-                  effort: route.effort,
+                runWithTransientRetry({
+                  operation: () =>
+                    api.composerPrefsSet({
+                      sessionId: meta.id,
+                      projectId: connectProject?.id ?? null,
+                      providerId: route.providerId,
+                      modelId: route.modelId,
+                      effort: route.effort,
+                    }),
                 }),
             });
             if (result.status === "saved" && result.routeIsCurrent) {
@@ -550,11 +556,14 @@ export function useSessionConnect(opts: {
           api.isTauri()
         ) {
           try {
-            const provision = await api.worktreeProvisionForSession(
-              sessionId,
-              connectOpts.firstMessage!,
-              true,
-            );
+            const provision = await runWithTransientRetry({
+              operation: () =>
+                api.worktreeProvisionForSession(
+                  sessionId,
+                  connectOpts.firstMessage!,
+                  true,
+                ),
+            });
             provisionedPath = provision.path;
             // 绑定信息写进会话索引后要让侧栏行立刻带上 worktreePath，
             // 否则同一帧里的 composer 分支条 / 终端仍会沿用工作区根目录。

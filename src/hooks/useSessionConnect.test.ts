@@ -158,6 +158,47 @@ describe("useSessionConnect", () => {
     expect(host.draftComposerRouteRef.current).toBeNull();
   });
 
+  it("retries a transient draft-route save before connecting", async () => {
+    vi.spyOn(api, "hasHost").mockReturnValue(true);
+    vi.spyOn(api, "isTauri").mockReturnValue(true);
+    vi.spyOn(api, "sessionCreate").mockResolvedValue({
+      id: "session-retry",
+      title: "New chat",
+    });
+    const save = vi
+      .spyOn(api, "composerPrefsSet")
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValue({
+        modelId: "raw-model",
+        providerId: "custom-provider",
+        effort: "medium",
+        permissionPolicy: "ask",
+      });
+    const connect = vi.spyOn(api, "sessionConnect").mockResolvedValue({
+      ...IDLE_SNAPSHOT,
+      sessionId: "session-retry",
+      state: "ready",
+    });
+    const host = createSessionConnectHost();
+    host.draftComposerRouteRef.current = {
+      providerId: "custom-provider",
+      modelId: "raw-model",
+      effort: "medium",
+    };
+    host.currentViewFocus = () => ({ sessionId: null, epoch: 0 });
+    host.refreshSessions = vi.fn();
+    host.setLocalError = vi.fn();
+    const { result } = renderHook(() =>
+      useSessionConnect({ hostRef: { current: host }, liveMapEnabled: false, viewedSessionId: null }),
+    );
+    await act(async () => {
+      await result.current.ensureConnected();
+    });
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(host.setLocalError).not.toHaveBeenCalledWith(expect.stringContaining("timeout"));
+  });
+
   it("provisions a session worktree on the first message and connects inside it", async () => {
     vi.spyOn(api, "hasHost").mockReturnValue(true);
     vi.spyOn(api, "isTauri").mockReturnValue(true);

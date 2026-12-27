@@ -335,6 +335,14 @@ The agent fires `_x.ai/session/prompt_complete` **early** — while tools are op
 or with many seconds of answer text still to come. Treating that as the end of
 the turn is how answers got truncated mid-sentence while the chat kept spinning.
 
+### Transient error recovery
+
+Host owns the error taxonomy (`AgentError.recovery`: `transient` / `terminal`) and the retry budget. Transient failures include timeouts, temporary provider/network errors, rate limits, and process crashes. Authentication, permission, sandbox, terminal quota, workspace, and user-cancellation failures surface immediately.
+
+After a prompt RPC or ACP error, `session_manager/recovery.rs` schedules at most two silent recoveries for the original request's continuation chain (750 ms, then 2 s). It holds the prepared error boundary instead of emitting it while recovery is viable. Recovery first reconciles the linked agent journal, because an RPC timeout does not prove that the model stopped working. It cancels and reaps the original agent before reconnecting, then sends a hidden `retry_continue` prompt guarded by the failed turn id and the session recovery epoch. It never replays the original user prompt or the old permission RPC. A new send, Stop, or deleted session invalidates the scheduled generation; Stop discards the held error. Exhaustion, failed reconnect, or failed continuation publishes the held boundary through the normal journal + `session://turn_error` path. Manual Retry uses the same hidden continuation and removes the error row only after the Host accepts the send.
+
+Idempotent pre-dispatch draft-route saves and worktree provisioning use the same transient classification with two bounded retries. Host connection attempts are not blindly repeated from the frontend after an IPC timeout, because the original connection may still own focus.
+
 ### Host process death (false-complete heal)
 
 When the **App host** dies mid-turn (Windows cold start, no shutdown log), the stdio agent dies with it. `session/load` cannot resume at the permission / tool boundary (in-flight continuity gap).

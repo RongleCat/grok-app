@@ -1758,7 +1758,7 @@ impl SessionManager {
 }
 
 #[cfg(test)]
-mod recycle_tests {
+pub(crate) mod recycle_tests {
     use super::*;
     use std::time::Instant;
 
@@ -2456,7 +2456,12 @@ mod recycle_tests {
         assert!(mgr.pending_soft_respawn.lock().is_empty());
     }
 
-    fn ready_session(id: &str, process_id: &str, agent_id: &str, provider_id: &str) -> LiveSession {
+    pub(crate) fn ready_session(
+        id: &str,
+        process_id: &str,
+        agent_id: &str,
+        provider_id: &str,
+    ) -> LiveSession {
         let mut fsm = SessionFsm::new();
         let _ = fsm.start_connect();
         let _ = fsm.handshake_ok();

@@ -1419,26 +1419,20 @@ impl SessionManager {
                 crate::mirror::fanout_event(app, "session://ask_user", &pending);
             }
             AcpEvent::Error { error } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                {
-                    let mut guard = self.inner.lock();
-                    if let Some(s) = guard.as_mut() {
-                        if !s.provider_retry_aborted {
-                            pending_persists.push(PendingSessionPersist::TurnBoundary(Box::new(
-                                Self::prepare_turn_error(s, &error, &mut pending_emits),
-                            )));
+                let session_id = self.inner.lock().as_ref().map(|s| s.app_session_id.clone());
+                let turn_id = session_id.as_deref().and_then(|sid| {
+                    self.with_session_mut(sid, |s| {
+                        if s.prompt_in_flight && !s.provider_retry_aborted {
+                            s.active_turn_id.clone()
                         } else {
-                            // Retry path already recorded the error; still drop busy
-                            // markers so reconnect is not stuck Disconnected+busy.
-                            Self::release_failed_turn_markers(s, Some(&mut pending_emits));
+                            None
                         }
-                        let _ = s.fsm.fail_with(error);
-                    }
+                    })
+                    .flatten()
+                });
+                if let Some(session_id) = session_id {
+                    self.handle_acp_failure(app.clone(), &session_id, turn_id, &error);
                 }
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
-                Self::emit_state(app, &self.snapshot());
             }
             AcpEvent::ProcessExited { code } => {
                 let mut gate_invalidations: Vec<serde_json::Value> = Vec::new();
@@ -1706,34 +1700,30 @@ impl SessionManager {
                 );
 
                 if abort {
-                    let mut pending_emits = Vec::new();
-                    let mut pending_persists = Vec::new();
-                    let (acp, agent_sid) = {
+                    let (acp, agent_sid, session_id, turn_id) = {
                         let mut guard = self.inner.lock();
                         if let Some(s) = guard.as_mut() {
                             if s.provider_retry_aborted {
-                                (None, None)
+                                (None, None, String::new(), None)
                             } else {
                                 s.provider_retry_aborted = true;
-                                // `attempt` is how many tries the host saw; `cap`
-                                // is the agent/host budget — do not claim we ran
-                                // the full budget when hard-transport fail-fast
-                                // aborts early (e.g. attempt 3 of 12).
-                                // Terminal quota uses QuotaExceeded + the CLI sentence.
-                                let err = provider_retry_abort_error(attempt, cap, &reason);
-                                // Chat-visible error row (must happen before clearing stream ids)
-                                pending_persists.push(PendingSessionPersist::TurnBoundary(
-                                    Box::new(Self::prepare_turn_error(s, &err, &mut pending_emits)),
-                                ));
-                                let _ = s.fsm.fail_with(err);
-                                (s.acp.clone(), s.meta.agent_session_id.clone())
+                                (
+                                    s.acp.clone(),
+                                    s.meta.agent_session_id.clone(),
+                                    s.app_session_id.clone(),
+                                    s.active_turn_id.clone(),
+                                )
                             }
                         } else {
-                            (None, None)
+                            (None, None, String::new(), None)
                         }
                     };
-                    Self::emit_stream_payloads(app, pending_emits);
-                    Self::commit_session_persists(Some(app), pending_persists);
+                    self.handle_acp_failure(
+                        app.clone(),
+                        &session_id,
+                        turn_id,
+                        &provider_retry_abort_error(attempt, cap, &reason),
+                    );
                     if let Some(acp) = acp {
                         let abort_msg = provider_retry_abort_rpc_message(&reason);
                         acp.abort_pending_prompts(&abort_msg);

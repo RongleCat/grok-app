@@ -2118,7 +2118,7 @@ impl AcpClient {
                         out.push((
                             None,
                             AcpEvent::Error {
-                                error: classify_rpc_error(&full),
+                                error: classify_agent_error(&full),
                             },
                         ));
                     } else {
@@ -3852,7 +3852,7 @@ impl AcpClient {
 
         self.request_prompt(this_params)
             .await
-            .map_err(|e| classify_rpc_error(&e))?;
+            .map_err(|e| classify_agent_error(&e))?;
 
         // No trailing events: the queued `PromptRpcSettled` that released this
         // waiter already applied the authoritative `PromptComplete` in FIFO
@@ -6475,7 +6475,7 @@ fn format_jsonrpc_error(err: &Value) -> String {
     }
 }
 
-fn classify_rpc_error(e: &str) -> AgentError {
+pub(crate) fn classify_agent_error(e: &str) -> AgentError {
     // Linux bwrap / userns before "stream closed" → NetworkProvider (#541).
     if crate::error::looks_like_linux_sandbox_block(e) {
         return AgentError::new(AgentErrorCode::SandboxBlocked, e);
@@ -6572,16 +6572,16 @@ mod classify_rpc_error_tests {
         // Support: CharlieLam 2026-08-05 — xAI returns 400 + "Incorrect API key"
         // (no "auth" / "401" substring). Must not land on AgentCrashed.
         let msg = r#"Internal error (code -32603, data: {"http_status":400,"message":"API error (status 400 Bad Request): invalid-argument: Incorrect API key provided. You can obtain an API key from https://console.x.ai."})"#;
-        let err = classify_rpc_error(msg);
+        let err = classify_agent_error(msg);
         assert_eq!(err.code, AgentErrorCode::AuthFailed, "msg={msg}");
     }
 
     #[test]
     fn invalid_or_expired_credentials_is_auth() {
         let msg = "cli-proxy HTTP 401: Invalid or expired credentials (auth_kind=bearer, x_xai_token_auth=none, upstream=PermissionDenied, reason=no auth context)";
-        assert_eq!(classify_rpc_error(msg).code, AgentErrorCode::AuthFailed);
+        assert_eq!(classify_agent_error(msg).code, AgentErrorCode::AuthFailed);
         assert_eq!(
-            classify_rpc_error("WKE=unauthenticated:bad-credentials").code,
+            classify_agent_error("WKE=unauthenticated:bad-credentials").code,
             AgentErrorCode::AuthFailed
         );
     }
@@ -6589,7 +6589,7 @@ mod classify_rpc_error_tests {
     #[test]
     fn stream_closed_eof_is_network_not_crash() {
         assert_eq!(
-            classify_rpc_error("Agent stream closed (EOF)").code,
+            classify_agent_error("Agent stream closed (EOF)").code,
             AgentErrorCode::NetworkProvider
         );
     }
@@ -6599,7 +6599,7 @@ mod classify_rpc_error_tests {
         // Ubuntu 24.04: EOF + bwrap stderr must not land on NetworkProvider (#541).
         let msg = "Agent stream closed (EOF); stderr: bwrap: setting up uid map: Permission denied";
         assert_eq!(
-            classify_rpc_error(msg).code,
+            classify_agent_error(msg).code,
             AgentErrorCode::SandboxBlocked,
             "msg={msg}"
         );
@@ -6609,7 +6609,7 @@ mod classify_rpc_error_tests {
     fn process_exit_wording_still_crashes() {
         // Bare process-exit strings without network keywords stay crash.
         assert_eq!(
-            classify_rpc_error("Agent process exited").code,
+            classify_agent_error("Agent process exited").code,
             AgentErrorCode::AgentCrashed
         );
     }
@@ -6617,7 +6617,7 @@ mod classify_rpc_error_tests {
     #[test]
     fn provider_502_is_network() {
         assert_eq!(
-            classify_rpc_error(
+            classify_agent_error(
                 "API error (status 502 Bad Gateway): upstream_error: Upstream service temporarily unavailable"
             )
             .code,
@@ -6628,7 +6628,7 @@ mod classify_rpc_error_tests {
     #[test]
     fn free_usage_exhausted_429_is_quota_not_network() {
         let msg = "API error (status 429 Too Many Requests): subscription:free-usage-exhausted: You've used all the included free usage for model grok-4.6 for now. Usage resets over a rolling 24-hour window — tokens (actual/limit): 561857/500000. Upgrade to a Grok subscription for higher limits: https://grok.com/supergrok";
-        let err = classify_rpc_error(msg);
+        let err = classify_agent_error(msg);
         assert_eq!(err.code, AgentErrorCode::QuotaExceeded, "msg={msg}");
         assert!(
             err.message
@@ -6648,7 +6648,7 @@ mod classify_rpc_error_tests {
         let reason = "API error (status 429 Too Many Requests): subscription:free-usage-exhausted: You've used all the included free usage for model grok-4.6 for now.";
         let abort = provider_retry_abort_rpc_message(reason);
         assert_eq!(
-            classify_rpc_error(&abort).code,
+            classify_agent_error(&abort).code,
             AgentErrorCode::QuotaExceeded,
             "abort={abort}"
         );

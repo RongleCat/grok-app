@@ -72,6 +72,17 @@ export function registerGateAndMetaSubscriptions(
           }),
         );
        track(
+          listenWithRetry<{ sessionId?: string; messageId?: string; status?: string }>(
+            "session://turn_recovery",
+            (p) => {
+              if (isCancelled() || !p.sessionId || !p.messageId) return;
+              c.patchSessionMessages(p.sessionId, (rows) =>
+                rows.filter((row) => row.id !== p.messageId),
+              );
+            },
+          ),
+        );
+       track(
           listenWithRetry<PermissionPayload>("session://permission", (p) => {
             if (isCancelled()) return;
             // Park it against its session so returning to that chat can answer.

@@ -75,18 +75,98 @@ pub fn looks_like_linux_sandbox_block(msg: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorRecovery {
+    /// 临时故障，Host 可以有界恢复；是否已发送 prompt 决定恢复路径。
+    Transient,
+    /// 需要用户操作，Host 不应自动重试。
+    Terminal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentError {
     pub code: AgentErrorCode,
     pub message: String,
+    #[serde(default = "default_recovery")]
+    pub recovery: ErrorRecovery,
+}
+
+fn default_recovery() -> ErrorRecovery {
+    ErrorRecovery::Terminal
 }
 
 impl AgentError {
     pub fn new(code: AgentErrorCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let recovery = Self::classify_recovery(code, &message);
         Self {
             code,
-            message: message.into(),
+            message,
+            recovery,
         }
+    }
+
+    pub fn recovery_for_turn(&self) -> ErrorRecovery {
+        self.recovery
+    }
+
+    fn classify_recovery(code: AgentErrorCode, message: &str) -> ErrorRecovery {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("turn_cancelled")
+            || lower.contains("turn cancelled")
+            || lower.contains("user_stop")
+            || lower.contains("permission_denied")
+            || lower.contains("sandbox_blocked")
+            || (lower.contains("model")
+                && ["404", "not found", "unsupported", "not allowed"]
+                    .iter()
+                    .any(|reason| lower.contains(reason)))
+        {
+            return ErrorRecovery::Terminal;
+        }
+        if matches!(
+            code,
+            AgentErrorCode::NetworkProvider | AgentErrorCode::AgentCrashed
+        ) {
+            return ErrorRecovery::Transient;
+        }
+        if code == AgentErrorCode::QuotaExceeded {
+            let terminal = [
+                "free-usage-exhausted",
+                "usage-exhausted",
+                "included free usage",
+                "included usage exhausted",
+                "used all the included",
+                "out of credits",
+                "insufficient credit",
+                "quota exceeded",
+            ];
+            return if terminal.iter().any(|marker| lower.contains(marker)) {
+                ErrorRecovery::Terminal
+            } else {
+                ErrorRecovery::Transient
+            };
+        }
+        if code == AgentErrorCode::ConnectFailed {
+            let transient = [
+                "timed out",
+                "timeout",
+                "econnrefused",
+                "connection refused",
+                "channel closed",
+                "transport",
+                "stream closed",
+                "broken pipe",
+                "econnreset",
+            ];
+            return if transient.iter().any(|marker| lower.contains(marker)) {
+                ErrorRecovery::Transient
+            } else {
+                ErrorRecovery::Terminal
+            };
+        }
+        ErrorRecovery::Terminal
     }
 }
 
@@ -133,5 +213,26 @@ mod tests {
         assert!(!looks_like_linux_sandbox_block(
             "permission denied writing /tmp/foo"
         ));
+    }
+
+    #[test]
+    fn retry_policy_separates_transient_failures_from_user_recovery() {
+        let timeout = AgentError::new(AgentErrorCode::NetworkProvider, "rpc timeout");
+        let throttle = AgentError::new(AgentErrorCode::QuotaExceeded, "429 too many requests");
+        let quota = AgentError::new(AgentErrorCode::QuotaExceeded, "free-usage-exhausted");
+        let auth = AgentError::new(AgentErrorCode::AuthFailed, "401 unauthorized");
+        let connect = AgentError::new(AgentErrorCode::ConnectFailed, "connect timed out");
+        let cancelled = AgentError::new(AgentErrorCode::NetworkProvider, "turn cancelled");
+        let model = AgentError::new(
+            AgentErrorCode::NetworkProvider,
+            "model is unsupported (404)",
+        );
+        assert_eq!(timeout.recovery_for_turn(), ErrorRecovery::Transient);
+        assert_eq!(throttle.recovery_for_turn(), ErrorRecovery::Transient);
+        assert_eq!(quota.recovery_for_turn(), ErrorRecovery::Terminal);
+        assert_eq!(auth.recovery_for_turn(), ErrorRecovery::Terminal);
+        assert_eq!(connect.recovery_for_turn(), ErrorRecovery::Transient);
+        assert_eq!(cancelled.recovery_for_turn(), ErrorRecovery::Terminal);
+        assert_eq!(model.recovery_for_turn(), ErrorRecovery::Terminal);
     }
 }

@@ -15,11 +15,13 @@ See `docs/llm-wiki/release.md`.
 
 ### Fixed
 - Session and worktree names now use AI naming from the chat's model route.
+- Retry timeouts and temporary failures automatically without replaying your prompt.
 - Cmd+W now closes the focused terminal tab in the panel instead of the app window.
 - macOS no longer prompts for Music, Pictures, Downloads, or Documents folder access.
 
 **中文 · 修复**
 - 会话与 worktree 命名改为走当前会话模型路由的 AI 命名，不再机械截取首句提示词。
+- 超时和临时故障现在会自动重试，不重复发送你的提示词。
 - Cmd+W 现在只关闭面板中聚焦的终端标签页，不再关闭应用窗口。
 - macOS 正常使用不再弹出音乐、图片、下载或文稿文件夹权限提示。
 

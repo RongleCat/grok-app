@@ -6,4 +6,5 @@ export * from "./session/tools";
 export * from "./session/stream";
 export * from "./session/rewind";
 export * from "./session/errors";
+export * from "./session/errorRecovery";
 export { stripAnsi } from "./ansi";

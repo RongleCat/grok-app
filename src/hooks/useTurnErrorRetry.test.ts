@@ -105,6 +105,25 @@ describe("useTurnErrorRetry", () => {
     );
   });
 
+  it("keeps the error row until the continuation is accepted", async () => {
+    const hook = makeHook({
+      sendContinue: vi.fn(async () => false),
+    });
+    const errorRow: ChatMessage = {
+      id: "turn-error",
+      role: "assistant",
+      content: "NETWORK_PROVIDER: timeout",
+      isError: true,
+    };
+    await act(async () => {
+      await hook.retry(errorRow);
+    });
+    expect(hook.sendContinue).toHaveBeenCalledOnce();
+    expect(hook.patchSessionMessages).not.toHaveBeenCalled();
+    expect(hook.dismissErrorRow).not.toHaveBeenCalled();
+    expect(hook.clearError).not.toHaveBeenCalled();
+  });
+
   it("ignores rows that are not errors", async () => {
     const hook = makeHook();
     await act(async () => {

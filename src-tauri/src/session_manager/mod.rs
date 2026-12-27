@@ -29,6 +29,7 @@ mod fork_trim;
 mod journal;
 mod post_turn_reconcile;
 mod process;
+mod recovery;
 mod stream;
 mod turn;
 mod types;
@@ -115,6 +116,11 @@ pub struct SessionManager {
     /// effort change, proxy, …). Flushed when the turn becomes idle so
     /// the next process picks up spawn flags (P0-5 / #598).
     pub(super) pending_soft_respawn: Mutex<HashMap<String, String>>,
+    /// 每个失败回合最多一个恢复任务；新回合、Stop 和删除会话使旧任务失效。
+    pub(super) turn_recoveries: Mutex<HashMap<String, recovery::TurnRecoveryState>>,
+    /// 已排程/执行中的恢复不留在 map 时也保留次数，防止失败链无限重试。
+    pub(super) turn_recovery_counts: Mutex<HashMap<String, (String, usize)>>,
+    pub(super) turn_recovery_epoch: Mutex<HashMap<String, u64>>,
     /// 测试专用：强制 `set_config_option` 热路径的结果，绕过真实 RPC。
     #[cfg(test)]
     pub(super) hot_effort_result: Mutex<Option<Result<(), String>>>,
@@ -148,6 +154,9 @@ impl SessionManager {
             pending_children: Mutex::new(Vec::new()),
             post_turn_journal_locks: Mutex::new(HashMap::new()),
             pending_soft_respawn: Mutex::new(HashMap::new()),
+            turn_recoveries: Mutex::new(HashMap::new()),
+            turn_recovery_counts: Mutex::new(HashMap::new()),
+            turn_recovery_epoch: Mutex::new(HashMap::new()),
             #[cfg(test)]
             hot_effort_result: Mutex::new(None),
         }
@@ -156,6 +165,9 @@ impl SessionManager {
     /// Drop bookkeeping for a chat that no longer exists in the store.
     pub fn forget_deleted_session(&self, session_id: &str) {
         self.pending_soft_respawn.lock().remove(session_id);
+        self.discard_turn_recovery(session_id);
+        self.turn_recovery_counts.lock().remove(session_id);
+        self.bump_turn_recovery_epoch(session_id);
         self.remove_session_child_routes(session_id);
         let kids: Vec<PendingAcpChild> = {
             let mut list = self.pending_children.lock();
