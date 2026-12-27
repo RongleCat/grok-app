@@ -13,6 +13,7 @@ import {
   IconFolder,
   IconGitBranch,
   IconRefresh,
+  IconWorktree,
   IconTrash,
   IconUpload,
 } from "@/components/icons";
@@ -286,6 +287,9 @@ export function ComposerWorktreeMenu({
   const tip = current?.path
     ? `${labels.worktreeTip}\n${current.path}`
     : labels.worktreeTip;
+  // 主检出显示分支图标，链接 worktree 与侧栏 worktree 徽标保持一致。
+  const TriggerIcon =
+    current && !current.isMain ? IconWorktree : IconGitBranch;
   return (
     <div
       ref={rootRef}
@@ -316,7 +320,7 @@ export function ComposerWorktreeMenu({
           {currentBusy ? (
             <Spinner variant="ring" size={12} />
           ) : (
-            <IconGitBranch size={14} aria-hidden />
+            <TriggerIcon size={14} aria-hidden />
           )}
           <span
             className={isContext ? "composer__context-label" : "chip__label"}

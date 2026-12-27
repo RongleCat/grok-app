@@ -6,7 +6,7 @@
  * draft was pointed at one of the workspace's existing worktrees, the chip
  * shows that binding and a click returns the draft to the workspace folder.
  */
-import { IconGitBranch } from "@/components/icons";
+import { IconWorktree } from "@/components/icons";
 import { Tip } from "@/components/ui/tooltip";
 import type { DraftWorktreeBinding } from "@/lib/newSessionWorktree";
 
@@ -54,7 +54,7 @@ export function ComposerWorktreeOptionChip({
           else onToggle(!enabled);
         }}
       >
-        <IconGitBranch size={14} />
+        <IconWorktree size={14} aria-hidden />
         <span className="composer__context-label">
           {isBound ? branchLabel : labels.option}
         </span>

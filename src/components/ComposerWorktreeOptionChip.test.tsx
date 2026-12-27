@@ -29,6 +29,8 @@ describe("ComposerWorktreeOptionChip", () => {
     const chip = screen.getByRole("button", { name: "Worktree" });
     expect(chip.getAttribute("aria-pressed")).toBe("false");
     expect(chip.className).not.toContain("is-active");
+    // 与侧栏 worktree 徽标共用 Tabler git-fork 图标。
+    expect(chip.querySelector('path[d="M12 12l0 4"]')).not.toBeNull();
     fireEvent.click(chip);
     expect(onToggle).toHaveBeenCalledWith(true);
   });

@@ -383,9 +383,9 @@ export const IconHistory = wrap(TbRefresh);
 export const IconRewind = wrap(TbArrowBackUp);
 /** Session fork / branch. */
 export const IconFork = wrap(TbGitBranch);
-/** Git branch indicator (composer context bar). */
+/** Git branch indicator (composer main checkout / branch rows). */
 export const IconGitBranch = wrap(TbGitBranch);
-/** Worktree-bound session indicator (linked worktree fork). */
+/** Worktree indicator (sidebar badge, composer linked worktree chip, worktree menu). */
 export const IconWorktree = wrap(TbGitFork);
 /** Local machine / desktop workspace. */
 export const IconDeviceDesktop = wrap(TbDeviceDesktop);

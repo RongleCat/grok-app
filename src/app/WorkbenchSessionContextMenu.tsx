@@ -4,7 +4,7 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { type ContextMenuItem } from "@/components/ContextMenu";
 import * as api from "@/lib/api";
-import { IconArchive, IconArrowsMinimize, IconBell, IconBellOff, IconChat, IconCheck, IconCircle, IconCopy, IconExportImage, IconExternalLink, IconFiles, IconFolder, IconFork, IconGitBranch, IconList, IconListCheck, IconListNumbers, IconNotes, IconPin, IconPinOff, IconPlan, IconPuzzle, IconRename, IconRewind, IconRobot, IconSettings, IconTrash, IconUpload } from "@/components/icons";
+import { IconArchive, IconArrowsMinimize, IconBell, IconBellOff, IconChat, IconCheck, IconCircle, IconCopy, IconExportImage, IconExternalLink, IconFiles, IconFolder, IconFork, IconGitBranch, IconList, IconListCheck, IconListNumbers, IconNotes, IconPin, IconPinOff, IconPlan, IconPuzzle, IconRename, IconRewind, IconRobot, IconSettings, IconTrash, IconUpload, IconWorktree } from "@/components/icons";
 import { dispatchCollapseAllActivity } from "@/lib/collapseAllActivity";
 import { canRemoveWorktree, pathsEqual, type GitWorktreeEntry, type SessionWorktreeBadge } from "@/lib/gitWorktree";
 import { canOpenSessionInNewWindow } from "@/lib/multiWindow";
@@ -766,7 +766,7 @@ export function buildSessionContextMenuItems(
                     {
                       id: "worktree",
                       label: tr("session.menuWorktree"),
-                      icon: <IconGitBranch size={16} />,
+                      icon: <IconWorktree size={16} />,
                       children: worktreeChildren,
                     } satisfies ContextMenuItem,
                   ]

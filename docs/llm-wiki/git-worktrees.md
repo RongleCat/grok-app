@@ -194,8 +194,8 @@ grok worktree db rebuild   # filesystem scan → rebuild index
 - Frontend pure helpers: `src/lib/prHubDeepLink.ts` — ship → PR hub hash `#/settings/runtime/tools?pr=N` parse/build + PR number from URL (+ unit tests)
 - UI:
   - Project: `ComposerProjectMenu` (folder only)
-  - Branch / worktree: `ComposerWorktreeMenu` (context bar chip; in-place branch list + search; per-row remove; **Ship…**; **CLI worktrees** section)
-  - New-session worktree option: `ComposerWorktreeOptionChip` (draft only, git project only) + `useNewSessionWorktree` (`src/lib/newSessionWorktree.ts` for the per-workspace choice and the draft binding)
+  - Branch / worktree: `ComposerWorktreeMenu` (context bar chip: `IconGitBranch` on the main checkout, `IconWorktree` fork icon when attached to a linked worktree; in-place branch list + search; per-row remove; **Ship…**; **CLI worktrees** section)
+  - New-session worktree option: `ComposerWorktreeOptionChip` (draft only, git project only, `IconWorktree` fork icon) + `useNewSessionWorktree` (`src/lib/newSessionWorktree.ts` for the per-workspace choice and the draft binding)
   - Sidebar worktree icon + session context menu manage actions (**Ship…**)
   - Changes → Workspace: **Ship…** when git branch known
   - Remove confirm + GC + Ship dialogs (no create dialog — provisioning is automatic)
