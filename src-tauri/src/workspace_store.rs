@@ -303,8 +303,22 @@ pub fn upsert_workspace(
 /// write roots to read when the plan cannot activate write.
 pub fn apply_capability_plan(record: &mut WorkspaceRecord) -> Result<(), String> {
     let settings = store::load_settings();
-    let plan =
-        crate::workspace_sandbox::plan_for_session_mode(&settings.session_data_mode, record)?;
+    let plan = crate::workspace_sandbox::plan_for_session_mode(
+        &settings.session_data_mode,
+        record,
+        !settings
+            .session_data_mode
+            .eq_ignore_ascii_case("independent")
+            && matches!(
+                crate::providers::active_route(),
+                crate::providers::ActiveRoute::Custom { .. }
+            ),
+    )?;
+    apply_plan(record, plan);
+    Ok(())
+}
+
+fn apply_plan(record: &mut WorkspaceRecord, plan: crate::workspace_sandbox::WorkspaceSandboxPlan) {
     if plan.spawn_sandbox.is_none() {
         for root in &mut record.roots {
             if root.role == WorkspaceRootRole::Extra {
@@ -315,7 +329,24 @@ pub fn apply_capability_plan(record: &mut WorkspaceRecord) -> Result<(), String>
     record.capability = plan.capability;
     record.profile_ref = plan.profile_ref;
     record.capability_reason = Some(plan.reason);
-    Ok(())
+}
+
+/// Recheck a shared workspace for a chat without modifying the project-wide
+/// record. A per-chat route can differ from the current default provider.
+pub fn check_shared_workspace(record: &mut WorkspaceRecord, provider_id: Option<&str>) {
+    if record.capability != WorkspaceCapability::ExtraWriteActive
+        || store::load_settings()
+            .session_data_mode
+            .eq_ignore_ascii_case("independent")
+    {
+        return;
+    }
+    let route = crate::providers::session_route_provider_id(provider_id);
+    let plan = crate::workspace_sandbox::detect_shared_capability(
+        record,
+        !crate::providers::is_session_provider_official(&route),
+    );
+    apply_plan(record, plan);
 }
 
 /// Recompute capability for every stored workspace (Doctor refresh).
@@ -387,9 +418,10 @@ pub fn bind_default_workspace_if_unbound(session_id: &str) -> Result<store::Sess
     else {
         return Ok(meta);
     };
-    let Some(ws) = default_workspace_for_project(pid) else {
+    let Some(mut ws) = default_workspace_for_project(pid) else {
         return Ok(meta);
     };
+    check_shared_workspace(&mut ws, meta.provider_id.as_deref());
     for root in &ws.roots {
         if root.role == WorkspaceRootRole::Extra {
             crate::path_scope::grant_path(std::path::Path::new(&root.path));
@@ -404,10 +436,10 @@ pub fn bind_default_workspace_if_unbound(session_id: &str) -> Result<store::Sess
 }
 
 /// Spawn sandbox override for a bound workspace, if any.
-pub fn spawn_sandbox_for_workspace(workspace_id: &str) -> Option<String> {
+fn spawn_sandbox_for_workspace(workspace_id: &str, custom_route: bool) -> Option<String> {
     let ws = get_workspace(workspace_id)?;
     let settings = store::load_settings();
-    crate::workspace_sandbox::plan_for_session_mode(&settings.session_data_mode, &ws)
+    crate::workspace_sandbox::plan_for_session_mode(&settings.session_data_mode, &ws, custom_route)
         .ok()
         .and_then(|p| p.spawn_sandbox)
 }
@@ -418,11 +450,12 @@ pub fn resolve_spawn_sandbox(
     global: &str,
     project_override: Option<&str>,
     workspace_id: Option<&str>,
+    custom_route: bool,
 ) -> String {
     let fallback = store::resolve_sandbox_profile(global, project_override);
     workspace_id
         .filter(|id| is_bound_workspace_id(Some(id)))
-        .and_then(spawn_sandbox_for_workspace)
+        .and_then(|id| spawn_sandbox_for_workspace(id, custom_route))
         .unwrap_or(fallback)
 }
 
@@ -488,9 +521,12 @@ mod tests {
 
     #[test]
     fn resolve_spawn_sandbox_falls_back_without_workspace() {
-        assert_eq!(resolve_spawn_sandbox("workspace", None, None), "workspace");
         assert_eq!(
-            resolve_spawn_sandbox("workspace", Some("strict"), None),
+            resolve_spawn_sandbox("workspace", None, None, false),
+            "workspace"
+        );
+        assert_eq!(
+            resolve_spawn_sandbox("workspace", Some("strict"), None, false),
             "strict"
         );
     }
@@ -602,7 +638,8 @@ mod tests {
         let bound = bind_default_workspace_if_unbound(&meta.id).expect("bind");
         assert_eq!(bound.workspace_id.as_deref(), Some(ws.id.as_str()));
 
-        let sandbox = resolve_spawn_sandbox("workspace", None, bound.workspace_id.as_deref());
+        let sandbox =
+            resolve_spawn_sandbox("workspace", None, bound.workspace_id.as_deref(), false);
         assert!(
             sandbox.starts_with(crate::workspace_sandbox::APP_PROFILE_PREFIX),
             "expected app-managed profile, got {sandbox}"
@@ -625,7 +662,7 @@ mod tests {
             "explicit detach must not re-inherit the project workspace"
         );
         assert_eq!(
-            resolve_spawn_sandbox("workspace", None, detached.workspace_id.as_deref()),
+            resolve_spawn_sandbox("workspace", None, detached.workspace_id.as_deref(), false),
             "workspace"
         );
 
@@ -640,7 +677,7 @@ mod tests {
         assert!(!is_bound_workspace_id(Some(UNBOUND_WORKSPACE_ID)));
         assert!(is_bound_workspace_id(Some("ws_abc")));
         assert_eq!(
-            resolve_spawn_sandbox("workspace", None, Some(UNBOUND_WORKSPACE_ID)),
+            resolve_spawn_sandbox("workspace", None, Some(UNBOUND_WORKSPACE_ID), true),
             "workspace"
         );
     }

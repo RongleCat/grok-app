@@ -33,6 +33,7 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = { version = "1.1", features = ["preserve_order"] }
 # Trimmed from "full": no `tokio::fs` / `tokio::signal` usage in this crate
 # (file IO goes through `spawn_blocking` + `std::fs`). Add a feature here
 # only when a new `tokio::<feature>::…` call site actually appears.

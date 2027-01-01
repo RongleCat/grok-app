@@ -5,17 +5,29 @@ use crate::workspace_store::{self, root_snapshot, WorkspaceRecord, WorkspaceRoot
 
 #[tauri::command]
 pub fn workspaces_list() -> Result<Vec<WorkspaceRecord>, String> {
-    Ok(workspace_store::list_workspaces())
+    let mut list = workspace_store::list_workspaces();
+    for ws in &mut list {
+        workspace_store::check_shared_workspace(ws, None);
+    }
+    Ok(list)
 }
 
 #[tauri::command]
 pub fn workspaces_for_project(project_id: String) -> Result<Vec<WorkspaceRecord>, String> {
-    Ok(workspace_store::workspaces_for_project(&project_id))
+    let mut list = workspace_store::workspaces_for_project(&project_id);
+    for ws in &mut list {
+        workspace_store::check_shared_workspace(ws, None);
+    }
+    Ok(list)
 }
 
 #[tauri::command]
 pub fn workspace_get(id: String) -> Result<Option<WorkspaceRecord>, String> {
-    Ok(workspace_store::get_workspace(&id))
+    let mut ws = workspace_store::get_workspace(&id);
+    if let Some(record) = &mut ws {
+        workspace_store::check_shared_workspace(record, None);
+    }
+    Ok(ws)
 }
 
 #[tauri::command]
@@ -64,8 +76,13 @@ pub async fn session_set_workspace(
         .filter(|s| !s.is_empty() && s != workspace_store::UNBOUND_WORKSPACE_ID);
 
     let (stored_id, snapshot, capability) = if let Some(ref wid) = wid {
-        let ws = workspace_store::get_workspace(wid)
-            .ok_or_else(|| "workspace not found".to_string())?;
+        let mut ws =
+            workspace_store::get_workspace(wid).ok_or_else(|| "workspace not found".to_string())?;
+        let meta = store::load_sessions_index()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "session not found".to_string())?;
+        workspace_store::check_shared_workspace(&mut ws, meta.provider_id.as_deref());
         for root in &ws.roots {
             if root.role == workspace_store::WorkspaceRootRole::Extra {
                 crate::path_scope::grant_path(std::path::Path::new(&root.path));

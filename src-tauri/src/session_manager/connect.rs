@@ -833,6 +833,7 @@ impl SessionManager {
                     &settings.sandbox_profile,
                     project_sandbox.as_deref(),
                     meta.workspace_id.as_deref(),
+                    !crate::providers::is_session_provider_official(&route),
                 )
             };
             let mut stale_prewarm: Vec<Arc<AcpClient>> = Vec::new();
@@ -1281,6 +1282,7 @@ impl SessionManager {
             &settings.sandbox_profile,
             project_sandbox.as_deref(),
             meta.workspace_id.as_deref(),
+            !crate::providers::is_session_provider_official(&route),
         );
         if let Some(wid) = meta.workspace_id.as_deref() {
             if let Some(ws) = crate::workspace_store::get_workspace(wid) {

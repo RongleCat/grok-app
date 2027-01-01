@@ -134,6 +134,11 @@ mod tests {
                 ("app_ws_abc", "daemon/run/app_ws_abc"),
                 ("off", "agent-host"),
             ] {
+                if base == "app_ws_abc" {
+                    let config =
+                        "[profiles.app_ws_abc]\nextends = 'workspace'\nread_write = ['/project']\n";
+                    fs::write(canonical.join("sandbox.toml"), config).unwrap();
+                }
                 let id = uuid::Uuid::new_v4().to_string();
                 let first = mount_test(&canonical, base);
                 assert!(!first.join("daemon/private").exists());
@@ -185,6 +190,9 @@ mod tests {
                 assert!(forget(&id).unwrap());
                 assert!(!restored.exists());
                 assert!(!forget(&id).unwrap());
+                if base == "app_ws_abc" {
+                    fs::remove_file(canonical.join("sandbox.toml")).unwrap();
+                }
                 discard(&next);
                 discard(&other);
             }

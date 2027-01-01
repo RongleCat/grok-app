@@ -312,7 +312,7 @@ pub fn prepare_session_storage(
         String::new()
     };
     let updated = if spawn_name.eq_ignore_ascii_case(base) {
-        ensure_profile_read_write(&existing, &spawn_name, &paths)
+        ensure_profile_read_write(&existing, &spawn_name, &paths)?
     } else {
         let section = render_sealed_share_section(&spawn_name, &base.to_ascii_lowercase(), &paths);
         merge_profile_section(&existing, &spawn_name, &section)
@@ -403,136 +403,30 @@ fn merge_profile_section(existing: &str, profile_name: &str, body: &str) -> Stri
     out
 }
 
-/// Add `paths` to an existing profile's `read_write` list. A missing section
-/// is created as an extension of `workspace` so the spawn name still resolves.
-fn ensure_profile_read_write(existing: &str, profile: &str, paths: &[String]) -> String {
-    let marker = format!("[profiles.{profile}]");
-    if !existing.lines().any(|line| line.trim() == marker) {
-        let section = render_sealed_share_section(profile, "workspace", paths);
-        return merge_profile_section(existing, profile, &section);
-    }
-    let mut before = String::new();
-    let mut section: Vec<String> = Vec::new();
-    let mut after = String::new();
-    let mut phase = 0u8;
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if phase == 0 {
-            if trimmed == marker {
-                phase = 1;
-                section.push(line.to_string());
-            } else {
-                before.push_str(line);
-                before.push('\n');
-            }
-        } else if phase == 1 {
-            if trimmed.starts_with("[profiles.") {
-                phase = 2;
-                after.push_str(line);
-                after.push('\n');
-            } else {
-                section.push(line.to_string());
-            }
-        } else {
-            after.push_str(line);
-            after.push('\n');
-        }
-    }
-    let section = upsert_read_write_lines(&section, paths);
-    let mut out = before;
-    for line in section {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out.push_str(&after);
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-fn upsert_read_write_lines(section: &[String], paths: &[String]) -> Vec<String> {
-    let start = section.iter().position(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("read_write") && trimmed.contains('=') && trimmed.contains('[')
-    });
-    let Some(start) = start else {
-        let mut out: Vec<String> = section
-            .iter()
-            .filter(|line| !line.trim().is_empty())
-            .cloned()
-            .collect();
-        out.push("read_write = [".into());
-        for path in paths {
-            out.push(format!("  {},", toml_basic_string(path)));
-        }
-        out.push("]".into());
-        return out;
-    };
-    let first = &section[start];
-    let inline = first.contains('[') && first.contains(']');
-    let end = if inline {
-        start
-    } else {
-        section
-            .iter()
-            .enumerate()
-            .skip(start + 1)
-            .find(|(_, line)| line.trim() == "]")
-            .map(|(index, _)| index)
-            .unwrap_or(start)
-    };
-    let mut have = Vec::new();
-    let last = end.min(section.len() - 1);
-    for line in &section[start..=last] {
-        for path in toml_quoted_strings(line) {
-            push_unique_path(&mut have, path);
-        }
-    }
+/// Update only the sealed copy. Parsing TOML avoids turning a quoted
+/// comment into a grant, and preserves literal Windows paths. Do not
+/// invent a profile if it vanished after workspace validation.
+fn ensure_profile_read_write(
+    existing: &str,
+    profile: &str,
+    paths: &[String],
+) -> Result<String, String> {
+    let mut config = existing
+        .parse::<toml::Table>()
+        .map_err(|_| "invalid sealed sandbox.toml".to_string())?;
+    let grants = config
+        .get_mut("profiles")
+        .and_then(|p| p.get_mut(profile))
+        .and_then(|p| p.get_mut("read_write"))
+        .and_then(toml::Value::as_array_mut)
+        .filter(|entries| entries.iter().all(toml::Value::is_str))
+        .ok_or_else(|| "missing or invalid workspace sandbox profile".to_string())?;
     for path in paths {
-        push_unique_path(&mut have, path.clone());
-    }
-    let mut block = vec!["read_write = [".to_string()];
-    for path in &have {
-        block.push(format!("  {},", toml_basic_string(path)));
-    }
-    block.push("]".to_string());
-    let mut out = Vec::new();
-    out.extend(section[..start].iter().cloned());
-    out.extend(block);
-    if end + 1 < section.len() {
-        out.extend(section[end + 1..].iter().cloned());
-    }
-    out
-}
-
-fn toml_quoted_strings(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '"' {
-            continue;
+        if !grants.iter().any(|p| p.as_str() == Some(path.as_str())) {
+            grants.push(toml::Value::String(path.clone()));
         }
-        let mut cur = String::new();
-        while let Some(next) = chars.next() {
-            if next == '\\' {
-                if let Some(escaped) = chars.next() {
-                    cur.push(match escaped {
-                        'n' => '\n',
-                        't' => '\t',
-                        other => other,
-                    });
-                }
-                continue;
-            }
-            if next == '"' {
-                break;
-            }
-            cur.push(next);
-        }
-        out.push(cur);
     }
-    out
+    toml::to_string(&config).map_err(|_| "failed to prepare sealed sandbox.toml".to_string())
 }
 
 /// Drop sealed homes left by a crashed process. The app is single-instance,
@@ -957,8 +851,8 @@ extends = \"read-only\"
             "/proj/a".into(),
             "/agent/memory".into(),
         ];
-        let once = ensure_profile_read_write(existing, "app_ws_ab12", &paths);
-        let twice = ensure_profile_read_write(&once, "app_ws_ab12", &paths);
+        let once = ensure_profile_read_write(existing, "app_ws_ab12", &paths).unwrap();
+        let twice = ensure_profile_read_write(&once, "app_ws_ab12", &paths).unwrap();
         assert_eq!(once, twice);
         assert!(once.contains("[profiles.other]"));
         assert!(once.contains("extends = \"strict\""));
@@ -973,6 +867,57 @@ extends = \"read-only\"
     }
 
     #[test]
+    fn custom_workspace_extends_only_the_private_snapshot() {
+        with_app_home(|root| {
+            let canonical = canonical_with_config(&root);
+            let original = "profiles.demo = { extends = 'workspace', read_write = ['/project'] }\n";
+            fs::write(canonical.join("sandbox.toml"), original).unwrap();
+            let sealed = create_from(&canonical, true, None).unwrap();
+            let prepare =
+                |name| prepare_session_storage(&sealed, &canonical, name, Some("grok 1.0.116"));
+            assert!(prepare("missing").is_err());
+            assert_eq!(
+                fs::read_to_string(sealed.join("sandbox.toml")).unwrap(),
+                original
+            );
+            prepare("demo").unwrap();
+            assert_eq!(
+                fs::read_to_string(canonical.join("sandbox.toml")).unwrap(),
+                original
+            );
+            let text = fs::read_to_string(sealed.join("sandbox.toml")).unwrap();
+            let config = text.parse::<toml::Table>().unwrap();
+            let grants = config["profiles"]["demo"]["read_write"].as_array().unwrap();
+            assert_eq!(grants[0].as_str(), Some("/project"));
+            assert!(grants.len() > 1);
+        });
+    }
+
+    #[test]
+    fn sealed_workspace_preserves_literal_paths_and_never_grants_commented_paths() {
+        let existing = r#"[profiles."demo"]
+extends = "workspace"
+read_write = [
+ 'D:\repo', # "/not-a-grant"
+ "/second",
+]
+"#;
+        let rendered =
+            ensure_profile_read_write(existing, "demo", &["/app/session".into()]).unwrap();
+        let config = rendered.parse::<toml::Table>().unwrap();
+        let grants = config["profiles"]["demo"]["read_write"].as_array().unwrap();
+        assert_eq!(
+            grants
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>(),
+            [r"D:\repo", "/second", "/app/session"]
+        );
+        assert!(ensure_profile_read_write(existing, "other", &[]).is_err());
+        assert!(ensure_profile_read_write("[profiles.demo]\nread_write = [", "demo", &[]).is_err());
+    }
+
+    #[test]
     fn sealed_share_section_escapes_quotes() {
         let section = render_sealed_share_section(
             "grok_app_sealed_workspace",
@@ -980,8 +925,11 @@ extends = \"read-only\"
             &["/tmp/a\"b\\c".into()],
         );
         assert!(section.contains("\"/tmp/a\\\"b\\\\c\""));
-        let parsed = toml_quoted_strings(&section);
-        assert!(parsed.iter().any(|path| path == "/tmp/a\"b\\c"));
+        let parsed = section.parse::<toml::Table>().unwrap();
+        assert_eq!(
+            parsed["profiles"]["grok_app_sealed_workspace"]["read_write"][0].as_str(),
+            Some("/tmp/a\"b\\c")
+        );
     }
 
     #[test]

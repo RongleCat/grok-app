@@ -185,11 +185,11 @@ fn merge_or_replace_profile(existing: &str, profile_name: &str, body: &str) -> S
     out
 }
 
-/// Shared mode: never write ~/.grok. Detect a user profile that already lists
-/// every write root under some `read_write` array (best-effort text scan).
-pub fn detect_shared_capability(ws: &WorkspaceRecord) -> WorkspaceSandboxPlan {
-    let extras = extra_write_roots(ws);
-    if extras.is_empty() {
+/// A shared workspace must be covered by a user profile. Custom routes
+/// additionally need that same profile in the home the CLI actually uses.
+/// Neither file is modified or copied to grant extra access.
+pub fn detect_shared_capability(ws: &WorkspaceRecord, custom_route: bool) -> WorkspaceSandboxPlan {
+    if extra_write_roots(ws).is_empty() {
         return WorkspaceSandboxPlan {
             profile_name: String::new(),
             capability: WorkspaceCapability::ContextOnly,
@@ -198,18 +198,11 @@ pub fn detect_shared_capability(ws: &WorkspaceRecord) -> WorkspaceSandboxPlan {
             spawn_sandbox: None,
         };
     }
-    let path = shared_sandbox_toml();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return WorkspaceSandboxPlan {
-            profile_name: String::new(),
-            capability: WorkspaceCapability::ContextOnly,
-            profile_ref: Some("user_managed:missing".into()),
-            reason: "shared mode: no ~/.grok/sandbox.toml — cross-root write disabled".into(),
-            spawn_sandbox: None,
-        };
-    };
+    let shared = fs::read_to_string(shared_sandbox_toml()).unwrap_or_default();
+    let agent =
+        custom_route.then(|| fs::read_to_string(agent_home_sandbox_toml()).unwrap_or_default());
     let writes = write_roots(ws);
-    if let Some(profile) = find_covering_profile(&text, &writes) {
+    if let Some(profile) = find_covering_profile(&shared, agent.as_deref(), &writes) {
         WorkspaceSandboxPlan {
             profile_name: profile.clone(),
             capability: WorkspaceCapability::ExtraWriteActive,
@@ -228,78 +221,94 @@ pub fn detect_shared_capability(ws: &WorkspaceRecord) -> WorkspaceSandboxPlan {
     }
 }
 
-/// Pick a `[profiles.X]` whose own `read_write` list contains every path.
-fn find_covering_profile(text: &str, write_paths: &[String]) -> Option<String> {
+/// Only normalize absolute Windows drive paths. Rust canonicalize can
+/// introduce a verbatim prefix. Never fold directory case or rewrite UNC,
+/// device paths, drive-relative paths, or backslashes in POSIX file names.
+fn windows_drive_path(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let [drive, b':', b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let tail = path[3..].strip_suffix('/').unwrap_or(&path[3..]);
+    if !tail.is_empty()
+        && tail
+            .split('/')
+            .any(|part| part.is_empty() || part.ends_with(['.', ' ']) || part.contains(':'))
+    {
+        return None;
+    }
+    Some(format!("{}:/{tail}", drive.to_ascii_uppercase() as char))
+}
+
+fn same_write_root(root: &str, candidate: &str) -> bool {
+    if root == candidate {
+        return root.starts_with('/') || windows_drive_path(root).is_some();
+    }
+    windows_drive_path(root).is_some_and(|p| windows_drive_path(candidate).as_ref() == Some(&p))
+}
+
+fn profile_covers(profile: &toml::Value, roots: &[String]) -> bool {
+    let Some(entries) = profile.get("read_write").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    entries.iter().all(toml::Value::is_str)
+        && roots.iter().all(|root| {
+            entries
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|p| same_write_root(root, p))
+        })
+}
+
+/// Validate a single named profile. An absent custom home is passed as
+/// Some("") and must fail closed, unlike an official route (None).
+fn find_covering_profile(
+    shared: &str,
+    agent: Option<&str>,
+    write_paths: &[String],
+) -> Option<String> {
     if write_paths.is_empty() {
         return None;
     }
-    let mut current: Option<String> = None;
-    let mut rw_block = false;
-    let mut covered: Vec<String> = Vec::new();
-    let mut best: Option<String> = None;
-
-    let flush = |name: &Option<String>, covered: &mut Vec<String>, best: &mut Option<String>| {
-        if let Some(n) = name {
-            if write_paths.iter().all(|p| covered.iter().any(|c| c == p)) {
-                *best = Some(n.clone());
-            }
-        }
-        covered.clear();
-    };
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("[profiles.") {
-            flush(&current, &mut covered, &mut best);
-            if best.is_some() {
-                break;
-            }
-            current = rest.strip_suffix(']').map(|s| s.trim().to_string());
-            rw_block = false;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            flush(&current, &mut covered, &mut best);
-            if best.is_some() {
-                break;
-            }
-            current = None;
-            rw_block = false;
-            continue;
-        }
-        if trimmed.starts_with("read_write") {
-            rw_block = true;
-        } else if trimmed.starts_with("read_only")
-            || trimmed.starts_with("deny")
-            || trimmed.starts_with("extends")
-            || trimmed.starts_with("restrict_network")
+    let shared = shared.parse::<toml::Table>().ok()?;
+    let agent = agent.map(str::parse::<toml::Table>).transpose().ok()?;
+    let profiles = shared.get("profiles")?.as_table()?;
+    for (name, profile) in profiles {
+        // Spawn lowercases the profile name and wraps built-ins. In
+        // particular, a [profiles.off] entry must never disable the sandbox.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            || crate::store::SANDBOX_PROFILES.contains(&name.as_str())
+            || !profile_covers(profile, write_paths)
         {
-            rw_block = trimmed.starts_with("read_write");
-        }
-        if !rw_block {
             continue;
         }
-        for p in write_paths {
-            if trimmed.contains(p) && !covered.iter().any(|c| c == p) {
-                covered.push(p.clone());
+        if let Some(agent) = &agent {
+            let matching = agent.get("profiles")?.get(name);
+            if !matching.is_some_and(|p| profile_covers(p, write_paths)) {
+                continue;
             }
         }
-        if trimmed.contains(']') {
-            rw_block = false;
-        }
+        return Some(name.clone());
     }
-    flush(&current, &mut covered, &mut best);
-    best
+    None
 }
 
 pub fn plan_for_session_mode(
     session_data_mode: &str,
     ws: &WorkspaceRecord,
+    custom_route: bool,
 ) -> Result<WorkspaceSandboxPlan, String> {
     if session_data_mode_is_independent(session_data_mode) {
         ensure_independent_profile(ws)
     } else {
-        Ok(detect_shared_capability(ws))
+        Ok(detect_shared_capability(ws, custom_route))
     }
 }
 
@@ -367,9 +376,97 @@ read_write = ["/tmp/other"]
 extends = "workspace"
 read_write = ["/tmp/a", "/tmp/b"]
 "#;
-        let got = find_covering_profile(toml, &["/tmp/a".into(), "/tmp/b".into()]);
+        let got = find_covering_profile(toml, None, &["/tmp/a".into(), "/tmp/b".into()]);
         assert_eq!(got.as_deref(), Some("beta"));
-        assert!(find_covering_profile(toml, &["/tmp/missing".into()]).is_none());
+        assert!(find_covering_profile(toml, None, &["/tmp/missing".into()]).is_none());
+    }
+
+    #[test]
+    fn only_literal_grants_in_one_valid_profile_count() {
+        let roots = ["/tmp/a".into(), "/tmp/b".into()];
+        let good = r#"[profiles."demo"]
+read_write = [
+    '/tmp/a',
+    "/tmp/\u0062", # "/not-a-grant"
+]
+"#;
+        assert_eq!(
+            find_covering_profile(good, None, &roots).as_deref(),
+            Some("demo")
+        );
+        for entries in [
+            r#"read_write = ["/tmp/a", "/tmp/b-sibling"]"#,
+            r#"read_write = ["/tmp/a", "/tmp/b/nested"]"#,
+            r#"read_write = ["/tmp/a", "/tmp/B"]"#,
+            r#"read_write = ["/tmp/a"] # "/tmp/b""#,
+            r#"read_write = ["/tmp/a", "/tmp/b", false]"#,
+            r#"read_write = ["/tmp/a", "/tmp/b""#,
+            r#"read_write_other = ["/tmp/a", "/tmp/b"]"#,
+            "read_write = ['/tmp/a']\nread_only = ['/tmp/b']",
+            "read_write = ['/tmp/a']\n[profiles.other]\nread_write = ['/tmp/b']",
+        ] {
+            let text = format!("[profiles.test]\n{entries}\n");
+            assert_eq!(find_covering_profile(&text, None, &roots), None, "{text}");
+        }
+        for name in [
+            "off",
+            "workspace",
+            "strict",
+            "devbox",
+            "read-only",
+            "CaseSensitive",
+        ] {
+            assert_eq!(
+                find_covering_profile(&good.replace("demo", name), None, &roots),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_equivalent_windows_drive_paths_match() {
+        let roots = ["//?/C:/Project".into(), "//?/D:/中文 路径".into()];
+        let profile = r#"[profiles.local]
+read_write = ['c:\Project\', "D:/中文 路径"]"#;
+        assert_eq!(
+            find_covering_profile(profile, None, &roots).as_deref(),
+            Some("local")
+        );
+        for (a, b) in [
+            ("//?/C:/Project", "C:/project"),
+            ("//?/C:/Project", "C:Project"),
+            ("//?/C:/Project", "C:/Project-backup"),
+            ("//?/C:/Project", "C:/Other/../Project"),
+            ("//?/UNC/host/Project", "//host/Project"),
+            ("//server/share", "//SERVER/share"),
+            ("/tmp/file", r"\tmp\file"),
+        ] {
+            assert!(!same_write_root(a, b), "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn shared_custom_route_requires_the_same_profile_and_grants_in_the_runtime_home() {
+        let roots = ["/tmp/a".into(), "/tmp/b".into()];
+        let shared = "[profiles.demo]\nread_write = ['/tmp/a', '/tmp/b']";
+        assert_eq!(
+            find_covering_profile(shared, None, &roots).as_deref(),
+            Some("demo")
+        );
+        for agent in [
+            "",
+            "[profiles.demo]\nread_write = ['/tmp/a']",
+            "[profiles.other]\nread_write = ['/tmp/a', '/tmp/b']",
+            "[profiles.demo]\nread_write = ['/tmp/a', '/tmp/b'",
+        ] {
+            assert_eq!(find_covering_profile(shared, Some(agent), &roots), None);
+        }
+        assert_eq!(find_covering_profile("", Some(shared), &roots), None);
+        assert_eq!(
+            find_covering_profile(shared, Some(shared), &roots).as_deref(),
+            Some("demo")
+        );
     }
 
     #[test]

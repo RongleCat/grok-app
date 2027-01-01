@@ -27,6 +27,8 @@ External apps on this machine that need to **list chats and continue one by id**
 
 New chats in a project inherit that project's multi-root workspace so extra-root write is not bound only to the session that opened the modal (#1233).
 
+In shared mode, check the selected provider each time a workspace is bound or its agent starts. A named profile in the user's `~/.grok/sandbox.toml` must cover all write roots in its own `read_write` list. Custom providers also require the same profile and grants in the app's agent home. Missing or malformed profiles leave extra folders available for context only. Do not rewrite shared configuration. The process may add its session storage paths only to its private copy. Compare full paths and preserve the case of directory names, including on Windows.
+
 ## Reopening and navigating a live conversation
 
 Wait for window role, settings and the session index before making the one-time restore decision. A selection or draft that the user started during boot wins. Avoid saving the temporary empty composer before hydration.
