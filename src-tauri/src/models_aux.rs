@@ -938,6 +938,7 @@ pub fn run_aux_headless(
     use std::process::Command;
     use std::time::Instant;
 
+    let started = Instant::now();
     let model_id = model_id.trim();
     if model_id.is_empty() {
         return Err("model_id is required".into());
@@ -984,21 +985,17 @@ pub fn run_aux_headless(
         prompt.len()
     );
 
-    let started = Instant::now();
-    let output = std::thread::spawn(move || cmd.output())
-        .join()
-        .map_err(|_| "aux headless thread join failed".to_string())?
-        .map_err(|e| format!("aux headless spawn: {e}"))?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let output = crate::cli_headless::output(cmd, remaining).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("aux headless timed out after {}s", timeout.as_secs())
+        } else {
+            format!("aux headless: {e}")
+        }
+    })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let elapsed = started.elapsed();
-    if elapsed > timeout {
-        tracing::warn!(
-            target: "models_aux",
-            "aux headless slow model={model_id} elapsed={elapsed:?}"
-        );
-    }
     if !output.status.success() && stdout.trim().is_empty() {
         let preview: String = stderr.chars().take(400).collect();
         return Err(format!("aux headless failed: {preview}"));

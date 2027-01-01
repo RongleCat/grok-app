@@ -535,65 +535,23 @@ pub fn read_version_of(path: &Path) -> Option<String> {
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn read_version(path: &Path) -> Option<String> {
-    use std::process::Stdio;
-    use std::time::Instant;
-
     let mut cmd = Command::new(path);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // GUI-spawned probes: PATH + HOME + no console window (Windows).
+    cmd.arg("--version");
     process_util::apply_cli_env_std(&mut cmd);
-
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = {
-                    let mut s = String::new();
-                    if let Some(mut pipe) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = pipe.read_to_string(&mut s);
-                    }
-                    s
-                };
-                let stderr = {
-                    let mut s = String::new();
-                    if let Some(mut pipe) = child.stderr.take() {
-                        use std::io::Read;
-                        let _ = pipe.read_to_string(&mut s);
-                    }
-                    s
-                };
-                if status.success() {
-                    let line = stdout.lines().next()?.trim().to_string();
-                    return if line.is_empty() { None } else { Some(line) };
-                }
-                // Some builds print version on stderr
-                let line = stderr.lines().next()?.trim().to_string();
-                if !line.is_empty() && line.to_ascii_lowercase().contains("grok") {
-                    return Some(line);
-                }
-                return None;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "cli --version timed out after {}s — killing",
-                        VERSION_PROBE_TIMEOUT.as_secs()
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
-    }
+    // A launcher may exit before its child closes the inherited pipes. Keep
+    // draining both streams and waiting for exit under the same deadline.
+    let result = crate::cli_headless::output(cmd, VERSION_PROBE_TIMEOUT)
+        .inspect_err(|error| tracing::debug!(%error, "cli version probe failed"))
+        .ok()?;
+    let success = result.status.success();
+    let output = if success {
+        result.stdout
+    } else {
+        result.stderr
+    };
+    let line = std::str::from_utf8(&output).ok()?.lines().next()?.trim();
+    (!line.is_empty() && (success || line.to_ascii_lowercase().contains("grok")))
+        .then(|| line.to_owned())
 }
 
 fn classify_source(path: &Path, manual_first: bool) -> String {
@@ -707,6 +665,21 @@ fn finish_probe_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_from_runtime_drains_both_pipes_and_accepts_stderr_banner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fixture");
+        fs::write(
+            &exe,
+            "#!/bin/sh\nprintf 'Grok 2.0.31\\n' >&2\nhead -c 524288 /dev/zero\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read_version(&exe).as_deref(), Some("Grok 2.0.31"));
+    }
 
     #[test]
     fn extracts_version_from_common_banners() {

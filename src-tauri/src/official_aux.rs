@@ -16,6 +16,7 @@
 //! Never writes official `auth.json` into the main agent-home while a custom
 //! relay is active (OIDC pollution).
 
+mod acp_job;
 mod native_media_hook;
 mod native_media_hook_stdio;
 pub use native_media_hook_stdio::dispatch_native_media_hook;
@@ -26,7 +27,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::acp_client::{AcpClient, AcpEvent, SpawnOptions, StreamKind};
+use crate::acp_client::{AcpClient, SpawnOptions};
 use crate::agent_home_config::set_table_string;
 use crate::cli_probe;
 use crate::paths::{app_data_root, ensure_app_dirs};
@@ -440,177 +441,11 @@ No repo edits. Prefer built-in tools. Keep the final answer concise and complete
         timeout
     );
 
-    let (client, mut events) = AcpClient::spawn_with_home(cli_path, cwd, "independent", opts)
+    let (client, events) = AcpClient::spawn_with_home(cli_path, cwd, "independent", opts)
         .await
         .map_err(|e| format!("official ACP spawn: {}", e.message))?;
 
-    let acc = Arc::new(std::sync::Mutex::new(String::new()));
-    let acc_ev = Arc::clone(&acc);
-    let progress_ev = progress.clone();
-    let client_pump = Arc::clone(&client);
-    let pump = tokio::spawn(async move {
-        while let Some((_sid, ev)) = events.recv().await {
-            match ev {
-                AcpEvent::Stream { kind, text, .. } => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if matches!(kind, StreamKind::Assistant | StreamKind::Thought) {
-                        if let Ok(mut g) = acc_ev.lock() {
-                            g.push_str(&text);
-                            if let Some(ref cb) = progress_ev {
-                                // Full accumulated body for native tool expand (cap for UI).
-                                // Keep newlines so the rail matches other tool dumps.
-                                let body = clip_detail(g.as_str(), 4_000);
-                                cb(OfficialAcpProgress {
-                                    detail: body,
-                                    tool_title: None,
-                                    tool_status: Some("in_progress".into()),
-                                });
-                            }
-                        }
-                    }
-                }
-                AcpEvent::ToolCall {
-                    title,
-                    status,
-                    kind,
-                    ..
-                } => {
-                    // Status/progress only — never overwrite the stream body with a tool name.
-                    if let Some(ref cb) = progress_ev {
-                        let label = if !title.is_empty() {
-                            title.clone()
-                        } else if !kind.is_empty() {
-                            kind.replace('_', " ")
-                        } else {
-                            String::new()
-                        };
-                        let body = acc_ev
-                            .lock()
-                            .ok()
-                            .map(|g| clip_detail(g.as_str(), 4_000))
-                            .unwrap_or_default();
-                        cb(OfficialAcpProgress {
-                            detail: if body.is_empty() && !label.is_empty() {
-                                label.clone()
-                            } else {
-                                body
-                            },
-                            tool_title: if label.is_empty() { None } else { Some(label) },
-                            tool_status: Some(if status.is_empty() {
-                                "in_progress".into()
-                            } else {
-                                status
-                            }),
-                        });
-                    }
-                }
-                AcpEvent::PromptComplete {
-                    authoritative: true,
-                    ..
-                } => break,
-                AcpEvent::ProcessExited { .. } | AcpEvent::Error { .. } => break,
-                AcpEvent::PermissionRequest { rpc_id, .. } => {
-                    // Always-approve path: CLI wire optionId (#523).
-                    let _ = client_pump
-                        .respond_permission(
-                            rpc_id,
-                            crate::acp_client::PermissionOutcome::Selected {
-                                option_id: crate::permission::FALLBACK_ALLOW_ONCE.into(),
-                            },
-                        )
-                        .await;
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let open = tokio::time::timeout(
-        Duration::from_secs(45),
-        client.initialize_and_open_session(None, false),
-    )
-    .await;
-    match open {
-        Ok(Ok((sid, _))) => {
-            if client.needs_session_effort(OFFICIAL_CATALOG_MODEL) {
-                let apply = client.set_model_for(&sid, OFFICIAL_CATALOG_MODEL);
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(5), apply).await,
-                    Ok(Ok(()))
-                ) {
-                    client.kill().await;
-                    let _ = pump.await;
-                    return Err("official ACP could not apply reasoning effort".into());
-                }
-            }
-        }
-        Ok(Err(e)) => {
-            client.kill().await;
-            let _ = pump.await;
-            return Err(format!("official ACP open: {}", e.message));
-        }
-        Err(_) => {
-            client.kill().await;
-            let _ = pump.await;
-            return Err("official ACP open timeout".into());
-        }
-    }
-
-    if let Some(ref cb) = progress {
-        cb(OfficialAcpProgress {
-            detail: "connected…".into(),
-            tool_title: None,
-            tool_status: Some("in_progress".into()),
-        });
-    }
-
-    let prompt_fut = client.prompt(prompt);
-    let prompt_res = tokio::time::timeout(timeout, prompt_fut).await;
-    match prompt_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            client.kill().await;
-            let _ = pump.await;
-            // Prefer partial stream if any.
-            let partial = acc.lock().map(|g| g.clone()).unwrap_or_default();
-            if partial.trim().len() > 40 {
-                tracing::warn!(
-                    target: "official_aux",
-                    "official ACP prompt error but partial text ok: {}",
-                    e.message
-                );
-                return Ok(partial);
-            }
-            return Err(format!("official ACP prompt: {}", e.message));
-        }
-        Err(_) => {
-            client.abort_pending_prompts("official aux timeout");
-            let _ = client.cancel().await;
-            client.kill().await;
-            let _ = pump.await;
-            let partial = acc.lock().map(|g| g.clone()).unwrap_or_default();
-            if partial.trim().len() > 40 {
-                return Ok(partial);
-            }
-            return Err("official ACP timeout".into());
-        }
-    }
-
-    client.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
-
-    let text = acc.lock().map(|g| g.clone()).unwrap_or_default();
-    if text.trim().is_empty() {
-        return Err("official ACP empty response".into());
-    }
-    tracing::info!(
-        target: "official_aux",
-        "ACP ok chars={}",
-        text.len()
-    );
-    Ok(text)
+    acp_job::run(&client, events, prompt, timeout, progress.as_ref()).await
 }
 
 // ── Capability wrappers ─────────────────────────────────────────────────────

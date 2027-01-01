@@ -2,7 +2,7 @@
 //! Instant heuristic + optional low-effort CLI refine (background).
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
@@ -165,6 +165,7 @@ fn title_prompt(snippet: &str, locale: Locale) -> String {
 
 /// Call Grok CLI headless with low effort.
 fn llm_title_via_cli(message: &str) -> Option<String> {
+    let started = Instant::now();
     // Same settings path as other CLI call sites (doctor, session spawn, etc.).
     let settings = store::load_settings();
     let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
@@ -195,7 +196,9 @@ fn llm_title_via_cli(message: &str) -> Option<String> {
     }
     crate::proxy::apply_to_std_command(&mut cmd);
 
-    let output = std::thread::spawn(move || cmd.output()).join().ok()?.ok()?;
+    // Two model turns can take 10–25s. Leave the heuristic title on timeout.
+    let remaining = Duration::from_secs(45).saturating_sub(started.elapsed());
+    let output = crate::cli_headless::output(cmd, remaining).ok()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -240,14 +243,7 @@ pub fn refine_title_in_background(
     first_message: String,
 ) {
     crate::process_util::spawn_named_catch("session-title-refine", move || {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let msg = first_message.clone();
-        crate::process_util::spawn_named_catch("session-title-cli", move || {
-            let _ = tx.send(llm_title_via_cli(&msg));
-        });
-        // Headless title often needs ~2 model turns (~10–25s); 20s was racing the CLI.
-        let refined = rx.recv_timeout(Duration::from_secs(45)).ok().flatten();
-        if let Some(title) = refined {
+        if let Some(title) = llm_title_via_cli(&first_message) {
             // Do not clobber a manual rename: only replace placeholder / prior heuristic.
             let list = store::load_sessions_index();
             let Some(current) = list.iter().find(|s| s.id == id) else {

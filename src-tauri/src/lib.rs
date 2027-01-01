@@ -53,6 +53,8 @@ mod batch_agents;
 
 mod cc_switch_import;
 
+mod cli_headless;
+
 mod cli_install;
 
 mod cli_probe;
