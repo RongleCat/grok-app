@@ -466,18 +466,22 @@ class SessionTranscriptStore {
   /** A live turn becomes evictable only after a matching persisted replay.
    * A verified, unchanged prefix may already have passed this comparison. */
   confirmJournalSnapshot(id: string, current: ChatMessage[], journal: ChatMessage[], start = 0): void {
-    if (this.bySession.get(id) !== current || this.diskSnapshots.get(current)?.id === id) return;
-    if (current.length !== start + journal.length) return;
+    if (this.bySession.get(id) !== current) return;
+    // A shorter or rewritten journal can leave the live array untouched.
+    // Recheck it before a new revision inherits the previous confirmation.
+    const confirmed = this.isConfirmedSnapshot(id, current);
+    let matches = current.length === start + journal.length;
     // Reject stale tails before walking a long history. A repeated user prompt
     // alone cannot prove that a newly queued send has reached the host.
     let answered = false;
-    for (let i = current.length - 1; i >= start; i--) {
+    for (let i = current.length - 1; matches && i >= start; i--) {
       const row = current[i]!;
-      if (!matchesJournalRow(row, journal[i - start]!, answered)) return;
+      matches = matchesJournalRow(row, journal[i - start]!, answered);
       if (row.role === "assistant") answered = true;
       if (row.role === "user") answered = false;
     }
-    this.rememberDiskSnapshot(id, undefined, current);
+    if (confirmed && !matches) this.diskSnapshots.delete(current);
+    if (!confirmed && matches) this.rememberDiskSnapshot(id, undefined, current);
   }
 
   /** Mark only projections built entirely from a successful journal read. */

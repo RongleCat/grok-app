@@ -178,14 +178,10 @@ const pending: ChatMessage[] = [
   { id: "a-pending-1", role: "assistant", content: "", streaming: true },
 ];
 
-it.each([undefined, "auto_wake"] as const)("repairs only a fresh large-journal turn (%s) without losing older rows", async marker => {
+function setupLargeJournal(saved: ChatMessage[]) {
   vi.useFakeTimers();
   const store = sessionTranscriptStore;
   const id = "large";
-  const saved: ChatMessage[] = [
-    { id: "old", role: "user", content: "question" },
-    { id: "answer", role: "assistant", content: "earlier" },
-  ];
   store.setViewingSessionId(id);
   store.setMessages(saved);
   const host: Partial<SessionHostEventsCtx> = {
@@ -203,6 +199,15 @@ it.each([undefined, "auto_wake"] as const)("repairs only a fresh large-journal t
     listeners.get("session://journal_reconciled")!({ sessionId: id });
     await vi.advanceTimersByTimeAsync(0);
   });
+  return { store, id, repair };
+}
+
+it.each([undefined, "auto_wake"] as const)("repairs only a fresh large-journal turn (%s) without losing older rows", async marker => {
+  const saved: ChatMessage[] = [
+    { id: "old", role: "user", content: "question" },
+    { id: "answer", role: "assistant", content: "earlier" },
+  ];
+  const { store, id, repair } = setupLargeJournal(saved);
   const revision = "8500000:" + "a".repeat(64);
   const next = "8500400:" + "b".repeat(64);
   vi.mocked(pollSessionJournal).mockResolvedValueOnce({ revision, messages: saved });
@@ -223,6 +228,45 @@ it.each([undefined, "auto_wake"] as const)("repairs only a fresh large-journal t
   expect(updated[1]).toBe(saved[1]);
   expect(updated.at(-1)?.content).toBe(reply.content);
   expect(store.isConfirmedSnapshot(id, updated)).toBe(true);
+});
+
+it.each(["shortened", "removed"])("revokes stale prefix confirmation after a reply is %s on disk", async edit => {
+  const saved: ChatMessage[] = Array.from({ length: 8200 }, (_, i) => ({
+    id: "row-" + i, role: i % 2 ? "assistant" : "user", content: "original " + i,
+  }));
+  const { store, id, repair } = setupLargeJournal(saved);
+  const read = vi.mocked(pollSessionJournal).mockClear();
+  const original = "880000:" + "a".repeat(64);
+  const rewritten = "879900:" + "b".repeat(64);
+  const appended = "880100:" + "c".repeat(64);
+  read.mockResolvedValueOnce({ revision: original, messages: saved });
+  await repair();
+  expect(store.isConfirmedSnapshot(id, saved)).toBe(true);
+
+  // Same user IDs and unchanged UI objects. The host rejected the old
+  // prefix, so the previous confirmation must not attach to this revision.
+  const disk = saved.slice(0, -1);
+  if (edit === "shortened") disk.push({ ...saved.at(-1)!, content: "original" });
+  read.mockResolvedValueOnce({ revision: rewritten, messages: disk });
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  expect(read).toHaveBeenLastCalledWith(id, original, original);
+  expect(store.getCached(id)).toBe(saved);
+  expect(store.isConfirmedSnapshot(id, saved)).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(read).toHaveBeenLastCalledWith(id, rewritten, rewritten);
+
+  cancelSessionJournalPoll(id, "new-turn");
+  const prompt: ChatMessage = { role: "user", id: "new", content: "question" };
+  const reply: ChatMessage = { role: "assistant", id: "reply", content: "new answer" };
+  store.setMessages([...saved, prompt, { ...reply, content: "new" }]);
+  read.mockResolvedValueOnce({ revision: appended, appendedTo: rewritten, messages: [prompt, reply] });
+  await repair();
+  expect(read).toHaveBeenLastCalledWith(id, "", rewritten);
+  const updated = store.getCached(id)!;
+  expect(updated.at(-1)?.content).toBe(reply.content);
+  expect(store.isConfirmedSnapshot(id, updated)).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(read.mock.calls.slice(4)).toEqual(Array(3).fill([id, appended, appended]));
 });
 
 it("keeps Review and live tools consistent on a late refusal, journal repair and rewind", async () => {
