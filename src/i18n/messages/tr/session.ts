@@ -201,6 +201,7 @@ export const trSession = {
   "session.rewindOk": "Sohbet geri sarıldı",
   "session.rewindLocalOnly": "Sohbet geri alındı. Sonraki iletide korunan yakın geçmiş kullanılacak.",
   "session.rewindFilesNotConfirmed": "Dosyaların geri yüklendiği doğrulanamadı. Sohbet değiştirilmedi.",
+  "session.rewindChanged": "Sohbet değişti. En güncel sohbet geçmişi korundu. Yeniden denemeden önce sohbeti tekrar açıp dosyaları kontrol edin.",
   "session.rewindFailed": "Sohbet geri sarılamadı",
   "session.rewindUnavailableAfterRestart": "Bu tur, ajan yeniden başladıktan sonra yalnızca yeniden oluşturulan dökümde var. Yeniden bağlandıktan sonra gönderilen bir tura geri sarın.",
   "session.rewindBusy": "Geri sarmadan önce mevcut turun bitmesini bekleyin",

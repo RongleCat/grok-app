@@ -431,7 +431,8 @@ impl SessionManager {
         // X/web: tools-first via official-aux MCP — no Host keyword pre-search.
         let host_vision = crate::models_aux::host_vision_will_run(&agent_prompt);
         let host_tool_id = if host_vision {
-            let id = format!("host-vision-{}", Uuid::new_v4());
+            let call_id = format!("host-vision-{}", Uuid::new_v4());
+            let id = transcript_tool_id(&call_id, Some(&turn_id));
             let (title, detail_run) = if zh {
                 ("识别图片内容", "正在识别，请耐心等待…")
             } else {
@@ -452,20 +453,31 @@ impl SessionManager {
             self.with_session_mut(&app_sid, |s| {
                 SessionManager::touch_stream_progress_locked(s);
             });
-            Some((id, title.to_string()))
+            Some((call_id, id, title.to_string()))
         } else {
             None
         };
         // Stream progress from official ACP into the *same* host-vision tool row
         // (native tool_step upsert by toolCallId — no second chip).
         let vision_progress: Option<crate::official_aux::OfficialProgressCb> =
-            host_tool_id.as_ref().map(|(id, title)| {
+            host_tool_id.as_ref().map(|(_, id, title)| {
+                let owner = turn_id.clone();
                 let app_p = app.clone();
                 let sid_p = app_sid.clone();
                 let tool_id = id.clone();
                 let title_p = title.clone();
                 let mgr = Arc::clone(self);
                 std::sync::Arc::new(move |p: crate::official_aux::OfficialAcpProgress| {
+                    let current = mgr.with_session_mut(&sid_p, |s| {
+                        if !s.prompt_in_flight || s.active_turn_id.as_deref() != Some(&owner) {
+                            return false;
+                        }
+                        SessionManager::touch_stream_progress_locked(s);
+                        true
+                    });
+                    if current != Some(true) {
+                        return;
+                    }
                     let detail = if p.detail.trim().is_empty() {
                         if zh {
                             "正在识别…".to_string()
@@ -488,9 +500,6 @@ impl SessionManager {
                             "detail": detail,
                         }),
                     );
-                    mgr.with_session_mut(&sid_p, |s| {
-                        SessionManager::touch_stream_progress_locked(s);
-                    });
                 }) as crate::official_aux::OfficialProgressCb
             });
 
@@ -506,7 +515,7 @@ impl SessionManager {
             Some(cmd) => prefix_goal_command(&cmd, &prep.prompt),
             None => prep.prompt,
         };
-        if let Some((id, title)) = host_tool_id {
+        if let Some((call_id, id, title)) = host_tool_id {
             let status = if prep.ok { "completed" } else { "failed" };
             // Keep full description in detail for expand / journal (not "识别完成").
             let detail = if !prep.description.trim().is_empty() {
@@ -534,9 +543,13 @@ impl SessionManager {
                     "detail": detail,
                 }),
             );
-            journal_host_tool_step(&app_sid, &id, status, "vision", &title, &detail);
+            persist_completed_tool_journal_job(PendingCompletedToolJournal::host_vision(
+                &app_sid, &turn_id, call_id, &title, &detail, prep.ok,
+            ));
             self.with_session_mut(&app_sid, |s| {
-                SessionManager::touch_stream_progress_locked(s);
+                if s.active_turn_id.as_deref() == Some(&turn_id) {
+                    SessionManager::touch_stream_progress_locked(s);
+                }
             });
         }
         // Emit runtime for background targets; state for live focus.

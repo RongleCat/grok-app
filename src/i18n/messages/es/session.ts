@@ -201,6 +201,7 @@ export const esSession = {
   "session.rewindOk": "Conversación rebobinada",
   "session.rewindLocalOnly": "Se ha rebobinado la conversación. El próximo mensaje usará el historial reciente conservado.",
   "session.rewindFilesNotConfirmed": "No se pudo confirmar la restauración de los archivos. La conversación sigue intacta.",
+  "session.rewindChanged": "La conversación cambió y se conservó el historial más reciente. Vuelve a abrirla y revisa los archivos antes de intentarlo de nuevo.",
   "session.rewindFailed": "No se pudo rebobinar la conversación",
   "session.rewindUnavailableAfterRestart": "Ese turno solo está en la transcripción reconstruida tras el reinicio del agente. Retrocede a un turno enviado después de reconectar.",
   "session.rewindBusy": "Espera a que termine el turno actual antes de rebobinar",

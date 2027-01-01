@@ -8,6 +8,39 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+pub(crate) const REWIND_CONFLICT: &str = "journal changed during rewind";
+
+/// The CLI can take seconds to rewind. Never hold the sidecar lock across
+/// its RPC or apply an old cut to a newer revision from another process.
+pub(crate) struct RewindJournal<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) rows: Vec<ChatMessageStored>,
+    digest: [u8; 32],
+}
+
+impl<'a> RewindJournal<'a> {
+    pub(crate) fn read(id: &'a str) -> Result<Self, String> {
+        let bytes = fs::read(crate::paths::session_dir(id).join("messages.json"))
+            .map_err(|e| format!("read journal: {e}"))?;
+        Ok(Self {
+            id,
+            rows: serde_json::from_slice(&bytes).map_err(|e| format!("decode journal: {e}"))?,
+            digest: Sha256::digest(&bytes).into(),
+        })
+    }
+
+    pub(crate) fn check_current(&self) -> Result<(), String> {
+        let mut file = fs::File::open(crate::paths::session_dir(self.id).join("messages.json"))
+            .map_err(|_| REWIND_CONFLICT)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|_| REWIND_CONFLICT)?;
+        if <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(REWIND_CONFLICT.into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct RewindFence {
     blocked: HashSet<String>,
@@ -43,19 +76,25 @@ impl RewindFence {
     }
 
     pub(super) fn blocks(&self, role: &str, content: &str, tool_id: Option<&str>) -> bool {
-        self.block_all || self.blocked.contains(&Self::digest(role, content, tool_id))
+        self.block_all
+            || (!self.blocked.is_empty()
+                && self.blocked.contains(&Self::digest(role, content, tool_id)))
     }
 
     pub(super) fn blocks_prompt(&self, content: &str) -> bool {
         self.block_all
-            || self
-                .blocked_prompts
-                .contains(&Self::digest("user", &user_body_key(content), None))
+            || (!self.blocked_prompts.is_empty()
+                && self.blocked_prompts.contains(&Self::digest(
+                    "user",
+                    &user_body_key(content),
+                    None,
+                )))
     }
 
     /// Capture before asking the CLI to rewind, since that RPC may rewrite its
     /// disk log. Failed RPCs never commit this pending fence.
-    pub(crate) fn capture(session_id: &str, kept_prompts: u32) -> Self {
+    pub(crate) fn capture(snapshot: &RewindJournal<'_>, kept_prompts: u32) -> Self {
+        let session_id = snapshot.id;
         let mut fence = Self::default();
         let Some(meta) = store::load_sessions_index()
             .into_iter()
@@ -116,7 +155,7 @@ impl RewindFence {
             }
         }
         // A late/incomplete flush cannot establish all discarded rows.
-        if users < store::user_prompt_count(&store::load_messages(session_id)) {
+        if users < store::user_prompt_count(&snapshot.rows) {
             fence.block_all = true;
             fence.blocked.clear();
         }
@@ -127,11 +166,14 @@ impl RewindFence {
     /// and truncate. Reconcile acquires this same lock before loading a fence.
     pub(crate) fn replace_journal(
         self,
-        session_id: &str,
-        kept: &[ChatMessageStored],
+        snapshot: &RewindJournal<'_>,
+        cut: usize,
     ) -> Result<(), String> {
+        let session_id = snapshot.id;
+        let kept = snapshot.rows.get(..cut).ok_or("invalid rewind cut")?;
         let journal_path = crate::paths::session_dir(session_id).join("messages.json");
         crate::store_lock::with_exclusive_lock(&journal_path, || {
+            snapshot.check_current()?;
             let mut fence = Self::load(session_id);
             fence.blocked.extend(self.blocked);
             fence.blocked_prompts.extend(self.blocked_prompts);
@@ -144,11 +186,10 @@ impl RewindFence {
                 fence.blocked_prompts.clear();
             }
             let encoded = serde_json::to_vec(&fence).map_err(|e| e.to_string())?;
-            let messages = serde_json::to_vec(kept).map_err(|e| e.to_string())?;
             // A fence write failure leaves the old journal untouched. If the
             // journal write fails afterwards the extra exclusions are safe.
             crate::store_lock::write_bytes_replace(&Self::path(session_id), &encoded)?;
-            crate::store_lock::write_bytes_replace(&journal_path, &messages)
+            store::write_messages_locked(&journal_path, kept)
         })
     }
 }
@@ -180,7 +221,7 @@ mod tests {
         store::replace_messages(&session.id, &[row]).unwrap();
         fs::create_dir(RewindFence::path(&session.id)).unwrap();
         assert!(RewindFence::default()
-            .replace_journal(&session.id, &[])
+            .replace_journal(&RewindJournal::read(&session.id).unwrap(), 0)
             .is_err());
         assert_eq!(store::load_messages(&session.id)[0].content, "keep me");
         std::env::remove_var("GROK_APP_HOME");

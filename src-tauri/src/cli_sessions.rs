@@ -9,7 +9,7 @@ pub(crate) mod rewind_fence;
 #[cfg(test)]
 mod rewind_reconcile_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1250,19 +1250,31 @@ fn tool_failure(value: &Value) -> Option<&'static str> {
     }
 }
 
+/// Limit each reconciliation pass to the file as opened. The CLI may still
+/// be appending. Reuse one line buffer and skip incomplete JSON as before.
+/// Callers discard all accumulated rows on a read or UTF-8 error.
+fn visit_jsonl(path: &Path, mut visit: impl FnMut(Value)) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::new(file.take(len));
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        if let Ok(value) = serde_json::from_str(line.trim()) {
+            visit(value);
+        }
+        line.clear();
+    }
+    if reader.get_ref().limit() != 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
 /// Walk CLI history in stream order. The update log supplies the tool input.
 fn parse_chat_history_rows(path: &Path) -> Result<Vec<HistoryRow>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read chat_history: {e}"))?;
     let mut out = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue, // skip broken lines
-        };
+    visit_jsonl(path, |v| {
         let typ = v
             .get("type")
             .or_else(|| v.get("role"))
@@ -1274,12 +1286,12 @@ fn parse_chat_history_rows(path: &Path) -> Result<Vec<HistoryRow>, String> {
                 let content = if typ == "user" {
                     match imported_user_content(&v, &content) {
                         Some(c) => c,
-                        None => continue,
+                        None => return,
                     }
                 } else {
                     let content = content.trim().to_string();
                     if content.is_empty() {
-                        continue;
+                        return;
                     }
                     content
                 };
@@ -1311,7 +1323,8 @@ fn parse_chat_history_rows(path: &Path) -> Result<Vec<HistoryRow>, String> {
             }
             _ => {}
         }
-    }
+    })
+    .map_err(|e| format!("read chat_history: {e}"))?;
     if out.is_empty() {
         return Err("no messages in chat_history.jsonl".into());
     }
@@ -1444,60 +1457,6 @@ fn user_body_key(content: &str) -> String {
     parse_at_path_attachments(content).0.trim().to_string()
 }
 
-fn user_bodies_match(journal_content: &str, agent_body: &str) -> bool {
-    let j = user_body_key(journal_content);
-    let a = user_body_key(agent_body);
-    if j.is_empty() && a.is_empty() {
-        return true;
-    }
-    if j.is_empty() || a.is_empty() {
-        return false;
-    }
-    j == a || a.starts_with(&j) || j.starts_with(&a)
-}
-
-/// Backfill missing structured `attachments` on journal **user** rows from
-/// agent `chat_history` user turns (which still carry `@/abs/path` lines).
-///
-/// Older App builds stored only display text (`attachments: null`), so reopening
-/// history showed bare bubbles. Returns how many rows gained attachments.
-pub fn backfill_user_attachments_from_agent_pairs(
-    journal: &mut [ChatMessageStored],
-    pairs: &[(String, String)],
-) -> u32 {
-    let mut changed = 0u32;
-    let mut used = std::collections::HashSet::new();
-    for m in journal.iter_mut() {
-        if m.role != "user" {
-            continue;
-        }
-        if m.attachments
-            .as_ref()
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        for (i, (role, content)) in pairs.iter().enumerate() {
-            if role != "user" || used.contains(&i) {
-                continue;
-            }
-            let (_atext, atts) = parse_at_path_attachments(content);
-            if atts.is_empty() {
-                continue;
-            }
-            if !user_bodies_match(&m.content, content) {
-                continue;
-            }
-            m.attachments = Some(atts);
-            used.insert(i);
-            changed += 1;
-            break;
-        }
-    }
-    changed
-}
-
 /// True when journal already covers this agent assistant body.
 ///
 /// - Exact match or journal row contains the body (stream-concat / prefix cases).
@@ -1549,22 +1508,10 @@ enum CoverKind {
 fn load_tool_calls_from_events(events_path: &Path) -> HashMap<String, Vec<ToolCallRecord>> {
     let mut out: HashMap<String, Vec<ToolCallRecord>> = HashMap::new();
     let mut open = HashSet::new();
-    let raw = match std::fs::read_to_string(events_path) {
-        Ok(r) => r,
-        Err(_) => return out,
-    };
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+    let result = visit_jsonl(events_path, |v| {
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if typ != "tool_started" && typ != "tool_completed" {
-            continue;
+            return;
         }
         let name = v
             .get("tool_name")
@@ -1579,7 +1526,7 @@ fn load_tool_calls_from_events(events_path: &Path) -> HashMap<String, Vec<ToolCa
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            continue;
+            return;
         };
         let calls = out.entry(cid.to_owned()).or_default();
         let mut record = if typ == "tool_completed" && open.remove(cid) {
@@ -1596,6 +1543,9 @@ fn load_tool_calls_from_events(events_path: &Path) -> HashMap<String, Vec<ToolCa
         }
         record.failure = record.failure.or_else(|| tool_failure(&v));
         calls.push(record);
+    });
+    if result.is_err() {
+        return HashMap::new();
     }
     out
 }
@@ -1621,18 +1571,9 @@ fn load_tool_calls_from_updates(
     events_path: &Path,
 ) -> HashMap<String, Vec<ToolCallRecord>> {
     let mut out: HashMap<String, Vec<ToolCallRecord>> = HashMap::new();
-    let raw = std::fs::read_to_string(updates_path).unwrap_or_default();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+    let result = visit_jsonl(updates_path, |v| {
         let Some(up) = v.pointer("/params/update") else {
-            continue;
+            return;
         };
         let Some(cid) = up
             .get("toolCallId")
@@ -1640,7 +1581,7 @@ fn load_tool_calls_from_updates(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            continue;
+            return;
         };
         let duration_ms = crate::acp_client::completed_subagent_duration_ms(up);
         match up.get("sessionUpdate").and_then(|v| v.as_str()) {
@@ -1651,13 +1592,13 @@ fn load_tool_calls_from_updates(
                 if let Some(rec) = out.get_mut(cid).and_then(|calls| calls.last_mut()) {
                     rec.duration_ms = rec.duration_ms.or(duration_ms);
                     rec.failure = rec.failure.or_else(|| tool_failure(up));
-                    continue;
+                    return;
                 }
                 if duration_ms.is_none() && tool_failure(up).is_none() {
-                    continue;
+                    return;
                 }
             }
-            _ => continue,
+            _ => return,
         }
         let meta = up
             .get("_meta")
@@ -1687,8 +1628,8 @@ fn load_tool_calls_from_updates(
             duration_ms,
             failure: tool_failure(up),
         });
-    }
-    if out.is_empty() {
+    });
+    if result.is_err() || out.is_empty() {
         return load_tool_calls_from_events(events_path);
     }
     out
@@ -1748,13 +1689,16 @@ pub fn reconcile_journal_from_chat_history(
     if !history.is_file() {
         return Ok(0);
     }
-    // Tool identity + call arguments from the CLI's own update log
-    // (terminal ACP updates are status-only; chat_history carries no input).
-    let tool_calls =
-        load_tool_calls_from_updates(&dir.join("updates.jsonl"), &dir.join("events.jsonl"));
     let rows = match parse_chat_history_rows(&history) {
         Ok(r) => r,
         Err(_) => return Ok(0),
+    };
+    // Large streamed replies can dominate updates.jsonl. A conversation
+    // without tool results cannot use any of its per-call records.
+    let tool_calls = if rows.iter().any(|row| row.role == "tool") {
+        load_tool_calls_from_updates(&dir.join("updates.jsonl"), &dir.join("events.jsonl"))
+    } else {
+        HashMap::new()
     };
     let changed = store::update_messages(app_session_id, |journal| {
         reconcile_history_rows(
@@ -1785,20 +1729,26 @@ fn reconcile_history_rows(
     tool_calls: &HashMap<String, Vec<ToolCallRecord>>,
     fence: &rewind_fence::RewindFence,
 ) -> u32 {
-    let prompts: Vec<_> = journal
-        .iter()
-        .filter(|m| store::is_user_prompt_message(m))
-        .map(|m| (m.id.clone(), m.content.clone()))
-        .collect();
+    // Keep occurrences in journal order. A matched turn can gain assistant
+    // and tool rows, but no user prompts move ahead of it during this pass.
+    let original_len = journal.len();
+    let mut prompts = HashMap::<String, VecDeque<usize>>::new();
+    for (index, row) in journal.iter().enumerate() {
+        if store::is_user_prompt_message(row) {
+            prompts
+                .entry(user_body_key(&row.content))
+                .or_default()
+                .push_back(index);
+        }
+    }
     let mut next_prompt = 0;
-    let mut active_prompt: Option<String> = None;
-    let mut matched_pairs = Vec::new();
+    let mut active_prompt = None;
     let mut changed = 0u32;
     let now = Utc::now();
     // Insert anchor: journal index after which the next rebuilt tool row goes,
     // so turn-2 fragments + their tools land in stream order (not appended at
     // the tail after later turns).
-    let mut anchor: Option<usize> = None;
+    let mut anchor = 0;
 
     // Match occurrences before applying the rewind fence or skipping unmatched
     // prompts. Partial logs with unequal counts cannot identify the right input.
@@ -1826,52 +1776,60 @@ fn reconcile_history_rows(
         });
         if role == "user" {
             active_prompt = None;
-            anchor = None;
             // Identical re-issued prompts have no stable branch identity in
             // legacy CLI logs. Prefer live text over importing an old answer.
             if fence.blocks_prompt(content) {
                 continue;
             }
-            if let Some(offset) = prompts[next_prompt..]
-                .iter()
-                .position(|(_, body)| user_body_key(body) == user_body_key(content))
+            let (body, attachments) = parse_at_path_attachments(content);
+            let Some(indices) = prompts.get_mut(body.trim()) else {
+                continue;
+            };
+            let Some(index) =
+                std::iter::from_fn(|| indices.pop_front()).find(|i| *i >= next_prompt)
+            else {
+                continue;
+            };
+            next_prompt = index + 1;
+            // Every prior insertion was before this prompt. Restore files on
+            // this exact occurrence, never an earlier prefix or duplicate.
+            let start = index + (journal.len() - original_len);
+            if !attachments.is_empty()
+                && journal[start]
+                    .attachments
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
             {
-                let at = next_prompt + offset;
-                active_prompt = Some(prompts[at].0.clone());
-                next_prompt = at + 1;
-                matched_pairs.push((role.clone(), content.clone()));
+                journal[start].attachments = Some(attachments);
+                changed += 1;
             }
+            let end = journal[start + 1..]
+                .iter()
+                .position(store::is_user_prompt_message)
+                .map_or(journal.len(), |offset| start + 1 + offset);
+            active_prompt = Some((start, end));
+            anchor = start;
             continue;
         }
+        let Some((start, end)) = active_prompt else {
+            continue;
+        };
         if fence.blocks(role, content, tool_call_id.as_deref()) {
             continue;
-        }
-        let Some(prompt_id) = active_prompt.as_deref() else {
-            continue;
-        };
-        let Some(start) = journal.iter().position(|m| m.id == prompt_id) else {
-            continue;
-        };
-        let end = journal[start + 1..]
-            .iter()
-            .position(store::is_user_prompt_message)
-            .map_or(journal.len(), |offset| start + 1 + offset);
-        if anchor.is_none() {
-            anchor = Some(start);
         }
         if role == "assistant" {
             match journal_covers_assistant(&journal[start + 1..end], content) {
                 CoverKind::Covered(idx) => {
                     // usize::MAX = empty body sentinel; never a real anchor.
                     if idx != usize::MAX {
-                        anchor = Some(start + 1 + idx);
+                        anchor = start + 1 + idx;
                     }
                 }
                 CoverKind::Extend(idx) => {
                     let idx = start + 1 + idx;
                     journal[idx].content = content.clone();
                     changed += 1;
-                    anchor = Some(idx);
+                    anchor = idx;
                 }
                 CoverKind::Missing => {
                     journal.insert(
@@ -1888,7 +1846,8 @@ fn reconcile_history_rows(
                         },
                     );
                     changed += 1;
-                    anchor = Some(end);
+                    anchor = end;
+                    active_prompt = Some((start, end + 1));
                 }
             }
             continue;
@@ -1902,6 +1861,7 @@ fn reconcile_history_rows(
         if call_id.is_empty() {
             continue;
         }
+        let prompt_id = journal[start].id.as_str();
         let mid = format!("tool-{}", transcript_tool_id(call_id, Some(prompt_id)));
         let legacy_mid = format!("tool-{call_id}");
         let name = rec
@@ -1963,7 +1923,7 @@ fn reconcile_history_rows(
             if rec.is_some() || failure.is_some() {
                 changed += u32::from(merge_tool_result(&mut journal[at], row_content, is_error));
             }
-            anchor = Some(at);
+            anchor = at;
         } else {
             let row = ChatMessageStored {
                 id: mid,
@@ -1976,21 +1936,12 @@ fn reconcile_history_rows(
                 marker: Some("tool_step".into()),
             };
             // Stream order: insert right after the preceding assistant row.
-            match anchor {
-                Some(at) => {
-                    journal.insert(at + 1, row);
-                    anchor = Some(at + 1);
-                }
-                None => {
-                    journal.push(row);
-                    anchor = Some(journal.len() - 1);
-                }
-            }
+            anchor += 1;
+            journal.insert(anchor, row);
+            active_prompt = Some((start, end + 1));
             changed += 1;
         }
     }
-
-    changed += backfill_user_attachments_from_agent_pairs(journal, &matched_pairs);
     changed
 }
 
@@ -2740,7 +2691,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_user_attachments_from_agent_pairs_fills_missing() {
+    fn reconcile_restores_missing_attachments_only_once() {
         let mut journal = vec![ChatMessageStored {
             id: "u1".into(),
             role: "user".into(),
@@ -2751,21 +2702,28 @@ mod tests {
             attachments: None,
             marker: None,
         }];
-        let pairs = vec![(
-            "user".into(),
-            "以参考图形象为准，生成一张精致像素风格的图片\n\n@/Users/me/Downloads/ref.png".into(),
-        )];
-        let n = backfill_user_attachments_from_agent_pairs(&mut journal, &pairs);
+        let rows = vec![HistoryRow {
+            role: "user".into(),
+            content: "以参考图形象为准，生成一张精致像素风格的图片\n\n@/Users/me/Downloads/ref.png"
+                .into(),
+            ..Default::default()
+        }];
+        let reconcile = |journal: &mut Vec<ChatMessageStored>| {
+            reconcile_history_rows(
+                journal,
+                &rows,
+                &HashMap::new(),
+                &rewind_fence::RewindFence::default(),
+            )
+        };
+        let n = reconcile(&mut journal);
         assert_eq!(n, 1);
         let atts = journal[0].attachments.as_ref().unwrap();
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].path, "/Users/me/Downloads/ref.png");
         assert_eq!(atts[0].name, "ref.png");
         // Idempotent — already filled rows are skipped.
-        assert_eq!(
-            backfill_user_attachments_from_agent_pairs(&mut journal, &pairs),
-            0
-        );
+        assert_eq!(reconcile(&mut journal), 0);
     }
 
     #[test]

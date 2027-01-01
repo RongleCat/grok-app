@@ -201,6 +201,7 @@ export const filSession = {
   "session.rewindOk": "Na-rewind ang usapan",
   "session.rewindLocalOnly": "Naibalik ang usapan sa napiling punto. Gagamitin ng susunod na mensahe ang pinakabagong natirang kasaysayan.",
   "session.rewindFilesNotConfirmed": "Hindi nakumpirma ang pagpapanumbalik ng mga file. Hindi binago ang usapan.",
+  "session.rewindChanged": "May nagbago sa pag-uusap. Napanatili ang pinakabagong tala. Buksan ulit ang pag-uusap at suriin ang mga file bago subukang muli.",
   "session.rewindFailed": "Hindi ma-rewind ang usapan",
   "session.rewindUnavailableAfterRestart": "Ang turn na iyon ay nasa reconstructed transcript lang pagkatapos mag-restart ang agent. Mag-rewind sa turn na ipinadala pagkatapos mag-reconnect.",
   "session.rewindBusy": "Hintayin tapusin ang kasalukuyang turn bago mag-rewind",

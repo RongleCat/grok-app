@@ -201,6 +201,7 @@ export const zhSession = {
   "session.rewindOk": "对话已回退",
   "session.rewindLocalOnly": "已回退对话。下次发送时将用保留的近期记录重建上下文。",
   "session.rewindFilesNotConfirmed": "未能确认文件已恢复，已保留原对话。",
+  "session.rewindChanged": "会话有新变化，已保留最新记录。请重新打开会话，检查文件后再试。",
   "session.rewindFailed": "回退对话失败",
   "session.rewindUnavailableAfterRestart": "该回合只存在于进程重启后的重建记录里。请回退到重连之后发送的回合。",
   "session.rewindBusy": "请等待当前回合结束后再回退",

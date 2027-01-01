@@ -201,6 +201,7 @@ export const ptBRSession = {
   "session.rewindOk": "Conversa rebobinada",
   "session.rewindLocalOnly": "Conversa restaurada ao ponto escolhido. A próxima mensagem usará o histórico recente mantido.",
   "session.rewindFilesNotConfirmed": "Não foi possível confirmar a restauração dos arquivos. A conversa foi mantida intacta.",
+  "session.rewindChanged": "A conversa mudou e o histórico mais recente foi mantido. Reabra a conversa e confira os arquivos antes de tentar novamente.",
   "session.rewindFailed": "Não foi possível rebobinar a conversa",
   "session.rewindUnavailableAfterRestart": "Esse turno só existe na transcrição reconstruída após o reinício do agente. Volte a um turno enviado depois de reconectar.",
   "session.rewindBusy": "Aguarde o turno atual terminar antes de rebobinar",

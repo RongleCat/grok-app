@@ -201,6 +201,7 @@ export const itSession = {
   "session.rewindOk": "Conversazione riavvolta",
   "session.rewindLocalOnly": "Conversazione riportata al punto scelto. Il prossimo messaggio userà la cronologia recente conservata.",
   "session.rewindFilesNotConfirmed": "Ripristino dei file non confermato. La conversazione è rimasta intatta.",
+  "session.rewindChanged": "La conversazione è cambiata. La cronologia più recente è stata mantenuta. Riapri la conversazione e controlla i file prima di riprovare.",
   "session.rewindFailed": "Impossibile riavvolgere la conversazione",
   "session.rewindUnavailableAfterRestart": "Quel turno esiste solo nella trascrizione ricostruita dopo il riavvio dell’agente. Torna a un turno inviato dopo la riconnessione.",
   "session.rewindBusy": "Attendi la fine del turno corrente prima di riavvolgere",

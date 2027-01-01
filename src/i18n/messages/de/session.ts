@@ -201,6 +201,7 @@ export const deSession = {
   "session.rewindOk": "Unterhaltung zurückgespult",
   "session.rewindLocalOnly": "Chat zurückgesetzt. Die nächste Nachricht verwendet den jüngsten erhaltenen Verlauf.",
   "session.rewindFilesNotConfirmed": "Die Wiederherstellung der Dateien wurde nicht bestätigt. Der Chat blieb unverändert.",
+  "session.rewindChanged": "Die Unterhaltung hat sich geändert. Der aktuelle Verlauf wurde beibehalten. Öffne die Unterhaltung erneut und prüfe die Dateien, bevor du es noch einmal versuchst.",
   "session.rewindFailed": "Unterhaltung konnte nicht zurückgespult werden",
   "session.rewindUnavailableAfterRestart": "Diese Runde gibt es nach dem Agent-Neustart nur in der rekonstruierten Historie. Spulen Sie zu einer Runde nach dem erneuten Verbinden zurück.",
   "session.rewindBusy": "Warte, bis der aktuelle Vorgang endet, bevor du zurückspulst",

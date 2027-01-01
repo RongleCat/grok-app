@@ -201,6 +201,7 @@ export const frSession = {
   "session.rewindOk": "Conversation revenue",
   "session.rewindLocalOnly": "Conversation rétablie au point choisi. Le prochain message utilisera l’historique récent conservé.",
   "session.rewindFilesNotConfirmed": "La restauration des fichiers n’a pas été confirmée. La conversation reste intacte.",
+  "session.rewindChanged": "La conversation a changé. L’historique le plus récent a été conservé. Rouvrez la conversation et vérifiez les fichiers avant de réessayer.",
   "session.rewindFailed": "Impossible de revenir dans la conversation",
   "session.rewindUnavailableAfterRestart": "Ce tour n’existe que dans la transcription reconstruite après le redémarrage de l’agent. Revenez à un tour envoyé après la reconnexion.",
   "session.rewindBusy": "Attendez la fin du tour en cours avant de revenir",

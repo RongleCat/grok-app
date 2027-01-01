@@ -201,6 +201,7 @@ export const zhTWSession = {
   "session.rewindOk": "對話已回退",
   "session.rewindLocalOnly": "已回溯對話。下次傳送時會用保留的近期記錄重建上下文。",
   "session.rewindFilesNotConfirmed": "無法確認檔案已還原，已保留原對話。",
+  "session.rewindChanged": "對話有變動，已保留最新紀錄。請重新開啟對話，檢查檔案後再試。",
   "session.rewindFailed": "回退對話失敗",
   "session.rewindUnavailableAfterRestart": "該回合只存在於行程重啟後的重建記錄裡。請回退到重連之後傳送的回合。",
   "session.rewindBusy": "請等待目前回合結束後再回退",

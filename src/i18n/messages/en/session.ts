@@ -201,6 +201,7 @@ export const enSession = {
   "session.rewindOk": "Conversation rewound",
   "session.rewindLocalOnly": "Conversation rewound. Your next message will use recent history from before the cut.",
   "session.rewindFilesNotConfirmed": "File restoration wasn’t confirmed. The conversation was kept intact.",
+  "session.rewindChanged": "The conversation changed, so we kept the latest messages. Reopen the conversation and check your files before trying again.",
   "session.rewindFailed": "Could not rewind conversation",
   "session.rewindUnavailableAfterRestart": "That turn is only in the reconstructed transcript after the agent restarted. Rewind to a turn sent after reconnect.",
   "session.rewindBusy": "Wait for the current turn to finish before rewinding",

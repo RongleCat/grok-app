@@ -2386,12 +2386,15 @@ pub fn exclusively_owned_agent(rows: &[SessionMeta], id: &str) -> Option<String>
 
 /// Drop a CLI session link that cannot represent the rewound journal.
 /// The next send starts a new agent session. Does not bump `updated_at`.
-pub fn clear_session_agent_link(id: &str) -> Result<SessionMeta, String> {
+pub(crate) fn clear_session_agent_link(id: &str, expected: Option<&str>) -> Result<(), String> {
     update_session_row(id, |s| {
+        if expected.is_some() && s.agent_session_id.as_deref() != expected {
+            return Ok(());
+        }
         s.agent_session_id = None;
         s.fork_agent_session = false;
         s.fork_rewind_prompt_index = None;
-        Ok(s.clone())
+        Ok(())
     })
 }
 

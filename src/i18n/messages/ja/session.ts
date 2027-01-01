@@ -201,6 +201,7 @@ export const jaSession = {
   "session.rewindOk": "会話を巻き戻しました",
   "session.rewindLocalOnly": "会話を巻き戻しました。次回の送信時に、残した直近の履歴から文脈を再構成します。",
   "session.rewindFilesNotConfirmed": "ファイルの復元を確認できなかったため、会話はそのまま残しました。",
+  "session.rewindChanged": "会話が更新されたため、最新の履歴を保持しました。会話を開き直し、ファイルを確認してからもう一度お試しください。",
   "session.rewindFailed": "会話を巻き戻せませんでした",
   "session.rewindUnavailableAfterRestart": "そのターンはエージェント再起動後の再構築履歴にしかありません。再接続後に送ったターンへ巻き戻してください。",
   "session.rewindBusy": "巻き戻す前に、現在のターンが終わるのを待ってください",

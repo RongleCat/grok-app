@@ -97,6 +97,14 @@ describe("first-turn edit / regenerate after rewind (#1407)", () => {
   });
 });
 
+it("distinguishes a concurrent journal change from an unconfirmed file restore", () => {
+  const tr = (key: string) => key;
+  const reason = "journal changed during rewind";
+  expect(rewindFailureMessage(tr, reason)).toBe("session.rewindChanged");
+  expect(rewindFailureMessage(tr, new Error(reason))).toBe("session.rewindChanged");
+  expect(rewindFailureMessage(tr, reason + " (other)")).toContain("session.rewindFailed");
+});
+
 it("explains a missing file restore without claiming a successful conversation cut", () => {
   const tr = (key: string) => key;
   expect(rewindFailureMessage(tr, new Error("agent did not restore files"))).toBe(

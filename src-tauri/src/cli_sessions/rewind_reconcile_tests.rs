@@ -24,6 +24,57 @@ fn reconcile_test_rows(rows: &[(&str, &str)]) -> Vec<HistoryRow> {
 }
 
 #[test]
+fn pending_rewind_cannot_overwrite_concurrent_append_edit_or_deletion() {
+    let _guard = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let prev = std::env::var_os("GROK_APP_HOME");
+    std::env::set_var("GROK_APP_HOME", home.path());
+    crate::paths::ensure_app_dirs().unwrap();
+    let old = vec![
+        reconcile_test_message("u1", "user", "keep"),
+        reconcile_test_message("a1", "assistant", "before"),
+        reconcile_test_message("u2", "user", "cut"),
+    ];
+    for change in ["append", "edit", "delete"] {
+        let id = store::create_session(None, None, false).unwrap().id;
+        let dir = crate::paths::session_dir(&id);
+        let path = dir.join("messages.json");
+        store::replace_messages(&id, &old).unwrap();
+        let snapshot = rewind_fence::RewindJournal::read(&id).unwrap();
+        let fence = rewind_fence::RewindFence::capture(&snapshot, 1);
+        // Model a second process writing during the native rewind RPC.
+        match change {
+            "append" => {
+                store::append_message(&id, reconcile_test_message("u3", "user", "new")).unwrap()
+            }
+            "edit" => {
+                let mut update = old[1].clone();
+                update.content = "edited".into();
+                let len = fs::metadata(&path).unwrap().len();
+                store::append_message(&id, update).unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().len(), len);
+            }
+            _ => fs::remove_file(&path).unwrap(),
+        }
+        let before = fs::read(&path).ok();
+        let result = fence.replace_journal(&snapshot, 2);
+        assert_eq!(
+            result,
+            Err("journal changed during rewind".into()),
+            "{change}"
+        );
+        assert_eq!(fs::read(&path).ok(), before);
+        assert!(!dir.join("rewind_reconcile_fence.json").exists());
+    }
+    match prev {
+        Some(value) => std::env::set_var("GROK_APP_HOME", value),
+        None => std::env::remove_var("GROK_APP_HOME"),
+    }
+}
+
+#[test]
 fn reconcile_disk_history_after_rewind_preserves_new_answer() {
     reconcile_disk_rewind_scenario(false, false);
 }
@@ -79,11 +130,13 @@ fn reconcile_disk_rewind_scenario(same_prompt: bool, corrupt_history: bool) {
     .unwrap();
     store::replace_messages(&session.id, &old).unwrap();
     let kept = store::truncate_through_user_prompt(&old, 0).unwrap();
-    let fence = rewind_fence::RewindFence::capture(&session.id, 1);
-    fence.replace_journal(&session.id, &kept).unwrap();
+    let snapshot = rewind_fence::RewindJournal::read(&session.id).unwrap();
+    let fence = rewind_fence::RewindFence::capture(&snapshot, 1);
+    fence.replace_journal(&snapshot, kept.len()).unwrap();
     // Repeated rewind unions the same exclusions and remains idempotent.
-    rewind_fence::RewindFence::capture(&session.id, 1)
-        .replace_journal(&session.id, &kept)
+    let snapshot = rewind_fence::RewindJournal::read(&session.id).unwrap();
+    rewind_fence::RewindFence::capture(&snapshot, 1)
+        .replace_journal(&snapshot, kept.len())
         .unwrap();
     store::append_message(
         &session.id,
@@ -314,4 +367,82 @@ fn reused_tool_ids_match_their_prompt_inputs_and_failures_on_reload() {
     let mut empty = vec![reconcile_test_message("second-id", "user", "second")];
     reconcile_history_rows(&mut empty, &rows, &truncated, &fence);
     assert!(!empty[1].content.contains("input:"));
+}
+
+#[test]
+fn reconcile_restores_attachments_to_the_matching_prompt_occurrence() {
+    let mut journal = vec![
+        reconcile_test_message("u0", "user", "show"),
+        reconcile_test_message("u1", "user", "show this"),
+        reconcile_test_message("u2", "user", "show this"),
+        reconcile_test_message("u3", "user", "last"),
+    ];
+    let rows = reconcile_test_rows(&[
+        ("user", "show this"),
+        ("assistant", "first"),
+        ("user", "show this\n\n@/tmp/photo.png"),
+        ("assistant", "second"),
+        ("user", "last"),
+        ("assistant", "third"),
+    ]);
+    let fence = rewind_fence::RewindFence::default();
+    assert_eq!(
+        reconcile_history_rows(&mut journal, &rows, &HashMap::new(), &fence),
+        4
+    );
+    assert!(
+        journal[0].attachments.is_none(),
+        "partial text is not a match"
+    );
+    assert!(
+        journal[1].attachments.is_none(),
+        "earlier duplicate has no file"
+    );
+    assert_eq!(journal[2].content, "first");
+    assert_eq!(journal[3].id, "u2");
+    assert_eq!(
+        journal[3].attachments.as_ref().unwrap()[0].path,
+        "/tmp/photo.png"
+    );
+    assert_eq!(journal[4].content, "second");
+    assert_eq!(journal[5].id, "u3");
+    assert_eq!(journal[6].content, "third");
+    assert_eq!(
+        reconcile_history_rows(&mut journal, &rows, &HashMap::new(), &fence),
+        0
+    );
+}
+
+#[test]
+fn history_reader_handles_large_lines_partial_json_and_invalid_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat_history.jsonl");
+    let reply = "多行内容\n".repeat(12_000);
+    let line = serde_json::json!({"type":"assistant","content":reply}).to_string();
+    fs::write(&path, format!("\r\n{line}\r\n{{\"type\":")).unwrap();
+    let rows = parse_chat_history_rows(&path).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, reply.trim());
+    let mut bytes = line.into_bytes();
+    bytes.extend_from_slice(b"\n\xff");
+    fs::write(&path, bytes).unwrap();
+    assert!(parse_chat_history_rows(&path).is_err());
+}
+
+#[test]
+fn incomplete_update_log_does_not_mix_partial_calls_with_event_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let updates = dir.path().join("updates.jsonl");
+    fs::write(
+        &events,
+        r#"{"type":"tool_started","tool_call_id":"old","tool_name":"read"}"#,
+    )
+    .unwrap();
+    let mut bytes = br#"{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"live","title":"write"}}}"#.to_vec();
+    bytes.extend_from_slice(b"\n\xff");
+    fs::write(&updates, bytes).unwrap();
+    let calls = load_tool_calls_from_updates(&updates, &events);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls["old"][0].name, "read");
 }

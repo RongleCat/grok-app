@@ -201,6 +201,7 @@ export const koSession = {
   "session.rewindOk": "대화를 되돌렸습니다",
   "session.rewindLocalOnly": "대화를 되돌렸습니다. 다음 메시지를 보낼 때 남아 있는 최근 기록으로 맥락을 복원합니다.",
   "session.rewindFilesNotConfirmed": "파일 복원을 확인할 수 없어 기존 대화를 유지했습니다.",
+  "session.rewindChanged": "대화가 변경되어 최신 기록을 유지했습니다. 대화를 다시 열고 파일을 확인한 후 다시 시도하세요.",
   "session.rewindFailed": "대화를 되돌리지 못했습니다",
   "session.rewindUnavailableAfterRestart": "해당 턴은 에이전트 재시작 후 재구성된 기록에만 있습니다. 다시 연결한 뒤에 보낸 턴으로 되감으세요.",
   "session.rewindBusy": "되돌리기 전에 현재 턴이 끝날 때까지 기다리세요",

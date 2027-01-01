@@ -8,10 +8,11 @@ import { withJournalLoadDeadline } from "./sessionJournalTimeout";
 import { sessionTranscriptStore as transcripts } from "./sessionTranscriptStore";
 
 export function rewindFailureMessage(
-  tr: (key: "session.rewindFailed" | "session.rewindFilesNotConfirmed") => string,
+  tr: (key: "session.rewindFailed" | "session.rewindFilesNotConfirmed" | "session.rewindChanged") => string,
   error: unknown,
 ): string {
   const reason = error instanceof Error ? error.message : String(error);
+  if (reason === "journal changed during rewind") return tr("session.rewindChanged");
   if (reason === "agent did not restore files") return tr("session.rewindFilesNotConfirmed");
   if (reason === "agent declined rewind" || reason === "agent rewound to a different prompt") {
     return tr("session.rewindFailed");

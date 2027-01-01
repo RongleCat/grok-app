@@ -604,6 +604,8 @@ fn empty_run_skips_when_saw_model_output_even_if_buf_cleared() {
     assert!(SessionManager::empty_run_signal_from_live(&s, "end_turn").is_none());
 }
 
+mod rewind;
+
 include!("routing_tests_p2.rs");
 include!("permission_dispatch_tests.rs");
 

@@ -201,6 +201,7 @@ export const idSession = {
   "session.rewindOk": "Percakapan diputar ulang",
   "session.rewindLocalOnly": "Percakapan dikembalikan ke titik yang dipilih. Pesan berikutnya akan menggunakan riwayat terbaru yang tersisa.",
   "session.rewindFilesNotConfirmed": "Pemulihan file tidak dapat dikonfirmasi. Percakapan tetap utuh.",
+  "session.rewindChanged": "Percakapan berubah. Riwayat terbaru tetap tersimpan. Buka kembali percakapan dan periksa berkas sebelum mencoba lagi.",
   "session.rewindFailed": "Percakapan tidak dapat diputar ulang",
   "session.rewindUnavailableAfterRestart": "Giliran itu hanya ada di transkrip yang direkonstruksi setelah agen dimulai ulang. Putar ulang ke giliran yang dikirim setelah tersambung kembali.",
   "session.rewindBusy": "Tunggu giliran saat ini selesai sebelum memutar ulang",

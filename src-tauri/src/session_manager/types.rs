@@ -12,7 +12,7 @@ use crate::journal_throttle::JournalWriteThrottle;
 use crate::mock_acp::MockStreamHandle;
 use crate::permission::{PermissionPolicy, SessionAllowCache};
 use crate::session_fsm::{SessionFsm, SessionState};
-use crate::store::{self, ChatMessageStored, MessageAttachmentStored, SessionMeta};
+use crate::store::{self, MessageAttachmentStored, SessionMeta};
 use crate::stream_stall::StallTier;
 
 /// Outcome of one stall-watchdog pass on a single live/background session.
@@ -973,67 +973,6 @@ pub(super) fn enrich_tool_identity_from_raw(
     (kind_out, title_out)
 }
 
-/// Persist a Host side-channel tool (vision) into the session journal so
-/// reload weaves it into the same activity rail as native ACP tools.
-pub(super) fn journal_host_tool_step(
-    app_sid: &str,
-    tool_call_id: &str,
-    status: &str,
-    kind: &str,
-    title: &str,
-    detail: &str,
-) {
-    if app_sid.is_empty() || tool_call_id.is_empty() {
-        return;
-    }
-    let st = if status.is_empty() {
-        "completed"
-    } else {
-        status
-    };
-    let kind_store = if kind.is_empty() { "tool" } else { kind };
-    let label = if title.trim().is_empty() {
-        kind_store
-    } else {
-        title.trim()
-    };
-    let mut content = format!("tool_step|{st}|{kind_store}|{label}");
-    let d = detail.trim();
-    if !d.is_empty() {
-        content.push('\n');
-        // Cap journal size; UI already holds live stream via session://tool.
-        content.push_str(&d.chars().take(6_000).collect::<String>());
-    }
-    let mid = format!("tool-{tool_call_id}");
-    let mut msgs = store::load_messages(app_sid);
-    if let Some(slot) = msgs.iter_mut().find(|m| m.id == mid) {
-        if tool_journal_richer(&slot.content, &content) {
-            slot.content = content;
-            slot.marker = Some("tool_step".into());
-            slot.is_error = matches!(st, "failed" | "error");
-            if let Err(e) = store::save_messages(app_sid, &msgs) {
-                tracing::error!(session = %app_sid, tool = %tool_call_id, "host tool journal update failed: {e}");
-            }
-        }
-    } else {
-        if let Err(e) = store::append_message(
-            app_sid,
-            ChatMessageStored {
-                id: mid,
-                role: "tool".into(),
-                content,
-                thought: None,
-                created_at: chrono::Utc::now(),
-                is_error: matches!(st, "failed" | "error"),
-                attachments: None,
-                marker: Some("tool_step".into()),
-            },
-        ) {
-            tracing::error!(session = %app_sid, tool = %tool_call_id, "host tool journal append failed: {e}");
-        }
-    }
-}
-
 /// Owned completed-tool journal RMW inputs. Clone under a session-map lock;
 /// persist only after that lock is released (shared GROK_HOME file lock can
 /// stall for seconds and must not block `inner` / `background`).
@@ -1047,6 +986,32 @@ pub(super) struct PendingCompletedToolJournal {
 }
 
 impl PendingCompletedToolJournal {
+    /// Host vision completes asynchronously. Use the same prompt-scoped,
+    /// locked journal transaction as terminal ACP tool events.
+    pub(super) fn host_vision(
+        app_sid: &str,
+        turn_id: &str,
+        tool_call_id: String,
+        title: &str,
+        detail: &str,
+        ok: bool,
+    ) -> Self {
+        let status = if ok { "completed" } else { "failed" };
+        let mut content = format!("tool_step|{status}|vision|{title}");
+        let detail = detail.trim();
+        if !detail.is_empty() {
+            content.push('\n');
+            content.extend(detail.chars().take(6_000));
+        }
+        Self {
+            app_sid: app_sid.to_owned(),
+            tool_call_id,
+            turn_id: Some(turn_id.to_owned()),
+            content,
+            is_error: !ok,
+        }
+    }
+
     /// Background chats normally omit stdout. Keep the bounded failure reason
     /// available both on the live row and after reopening the chat.
     pub(super) fn background_failure_output(&mut self, raw: &serde_json::Value) -> Option<String> {

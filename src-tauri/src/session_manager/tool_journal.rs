@@ -159,6 +159,31 @@ mod tests {
     }
 
     #[test]
+    fn late_host_vision_result_stays_in_its_turn_and_cannot_restore_rewound_history() {
+        let mut rows = vec![prompt("first"), prompt("second")];
+        let job = PendingCompletedToolJournal::host_vision(
+            "chat",
+            "first",
+            "host-vision-id".into(),
+            "Recognizing image",
+            &"图".repeat(6002),
+            false,
+        );
+        assert_eq!(job.clone().apply(&mut rows), 1);
+        assert_eq!(rows[1].id, "tool-host-vision-id::turn:first");
+        assert_eq!(
+            rows[1].content.lines().nth(1).unwrap().chars().count(),
+            6000
+        );
+        assert!(rows[1].is_error);
+        assert_eq!(rows[2].id, "second");
+        assert_eq!(job.clone().apply(&mut rows), 0);
+        rows.drain(..2);
+        assert_eq!(job.apply(&mut rows), 0);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
     fn delayed_write_and_same_id_in_next_turn_keep_their_own_results() {
         let mut journal = vec![prompt("first"), prompt("second")];
         let old = job("first", "failed", "原文件.md");
