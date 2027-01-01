@@ -35,6 +35,8 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 
 `{app_data}/session-api.json`（unix `0600`）
 
+启动时先在同目录的私有临时文件中写完连接信息，关闭后再原子替换。客户端在启动过程中读取时，可以得到上一版或当前版的完整内容。需要连接指定进程时仍要核对 PID。
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/v1/health` | 探活。JSON：`{ ok, connectLockBusy }`。`connectLockBusy: true` 表示会话通道卡住，App 仍在跑 |

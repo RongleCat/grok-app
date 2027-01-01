@@ -10,6 +10,7 @@
 //!   (`set_session_worktree`); it does not create a worktree or a new project.
 //! - Read one session's turn phase (#1356).
 
+mod private_file;
 mod queue;
 mod receipts;
 pub(crate) use queue::forget_external_queue;
@@ -773,15 +774,7 @@ pub fn read_endpoint_file() -> Option<EndpointFile> {
 
 fn write_endpoint_file(ep: &EndpointFile) -> Result<(), String> {
     let _ = ensure_app_dirs();
-    let path = endpoint_path();
-    let body = serde_json::to_string_pretty(ep).map_err(|e| e.to_string())?;
-    fs::write(&path, body).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    private_file::publish_endpoint(&endpoint_path(), ep)
 }
 
 fn random_token() -> String {

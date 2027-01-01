@@ -1,7 +1,6 @@
 //! Durable external prompt FIFO. A successful enqueue must survive restart.
 //! Read failures and capacity pressure must never evict acknowledged prompts.
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,24 +48,9 @@ pub(super) fn load_persisted_queue() -> PersistedQueue {
     read_queue(&queue_path()).unwrap_or_default()
 }
 
-// Restrict permissions before the first byte of a private prompt reaches disk.
 fn save_queue(path: &Path, store: &PersistedQueue) -> Result<(), String> {
     let body = serde_json::to_vec(store).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
-    let written = file.write_all(&body).and_then(|_| file.sync_all());
-    drop(file);
-    written.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    super::private_file::replace(path, &body)
 }
 
 fn update_queue<T>(

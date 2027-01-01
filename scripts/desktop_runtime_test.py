@@ -8,9 +8,24 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 runtime = runpy.run_path(str(Path(__file__).with_name("test-desktop-runtime.py")))
 summarize = runtime["summarize"]
+
+
+class RuntimeCleanupTest(unittest.TestCase):
+    def test_webview_lock_removed_during_cleanup(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "runtime"
+            root.mkdir()
+            with patch("time.sleep"), patch("shutil.rmtree", side_effect=[
+                    FileNotFoundError("lockfile"), PermissionError("busy"), None]) as remove:
+                runtime["cleanup_runtime"](root)
+                self.assertEqual(remove.call_count, 3)
+            with patch("time.sleep"), patch("shutil.rmtree", side_effect=PermissionError("busy")):
+                with self.assertRaises(PermissionError):
+                    runtime["cleanup_runtime"](root)
 
 
 class ProjectWritesTest(unittest.TestCase):

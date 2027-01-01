@@ -674,6 +674,20 @@ def run(args, root, policy):
             raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
 
+def cleanup_runtime(root):
+    # WebView2 can still hold a lock or remove it between scandir and unlink.
+    for attempt in range(20):
+        try:
+            shutil.rmtree(root)
+            return
+        except (PermissionError, FileNotFoundError):
+            if not root.exists():
+                return
+            if attempt == 19:
+                raise
+            time.sleep(.5)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path)
@@ -716,12 +730,4 @@ if __name__ == "__main__":
         try:
             run(args, root, policy)
         finally:
-            # On Windows the OS can still be releasing the last runtime lock.
-            for n in range(20):
-                try:
-                    shutil.rmtree(root)
-                    break
-                except PermissionError:
-                    if n == 19:
-                        raise
-                    time.sleep(.5)
+            cleanup_runtime(root)

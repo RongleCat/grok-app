@@ -41,6 +41,7 @@ See `docs/llm-wiki/release.md`.
 - Sending to two chats at once no longer drops one request while connecting.
 - Long chats no longer go blank when new replies arrive in the background.
 - Slow Grok Build downloads can now continue past ten minutes.
+- Local integrations no longer read an empty connection file during startup.
 
 **中文 · 修复**
 
@@ -60,6 +61,7 @@ See `docs/llm-wiki/release.md`.
 - 同时向两个会话发送消息时，两个请求都会排队连接。
 - 长会话在后台收到新回复后，切回窗口时不再一片空白。
 - 网速较慢时，Grok Build 安装包下载超过十分钟也能继续。
+- 本地应用连接 Grok App 时，不会再读到刚创建的空连接文件。
 
 ### Changed
 
