@@ -744,6 +744,18 @@
 
 /* ── Settings → Runtime → Workflows (list + headless run) ─────────────── */
 
+#settings-anchor-workflows :is(.settings-row__hint, .settings-row__desc) {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.settings-workflows-list__row > button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .settings-workflows-list {
   list-style: none;
   margin: 8px 0 0;
@@ -769,6 +781,8 @@
 
 .settings-workflows-list__actions {
   display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;

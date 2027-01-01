@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import "@/test/jsdomStubs";
+import "@testing-library/jest-dom/vitest";
 import { useRef, useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -49,6 +50,41 @@ afterEach(() => {
 
 const save = () => fireEvent.click(screen.getByRole("button", { name: tr("settings.configTomlEdit.save") }));
 const toggle = async () => fireEvent.click(await screen.findByRole("checkbox", { name: tr("settings.configTomlEdit.uiYolo") }));
+
+it("never sends hidden settings or a stale code indexing override with a feature edit", async () => {
+  const snap = {
+    ...config, memoryEnabled: true, subagentsEnabled: false, workflowsEnabled: true,
+    autoWakeEnabled: true, twoPassCompactionEnabled: true, codebaseIndexing: false,
+  };
+  vi.mocked(api.agentConfigEditGet).mockResolvedValue(snap);
+  vi.mocked(api.agentConfigEditSet).mockRejectedValueOnce(new Error("access denied"))
+    .mockResolvedValue({ ...snap, lspToolsEnabled: true });
+  const onSaved = vi.fn();
+  render(<AgentConfigEditPanel locale="en" confirmYolo={vi.fn()} onSaved={onSaved} />);
+  const lsp = await screen.findByRole("checkbox", { name: tr("settings.configTomlEdit.lspTools") });
+  expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+  fireEvent.click(lsp);
+  save();
+  expect(await screen.findByRole("alert")).toHaveTextContent("access denied");
+  expect(onSaved).not.toHaveBeenCalled();
+  expect(lsp).toBeChecked();
+  save();
+  await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+  expect(api.agentConfigEditSet).toHaveBeenLastCalledWith({
+    permissionMode: null, yolo: null, lspToolsEnabled: true, remoteFetch: null,
+  });
+});
+
+it("leaves the shared configuration read-only and keeps the redacted preview", async () => {
+  vi.mocked(api.agentConfigEditGet).mockResolvedValue({
+    ...config, writable: false, mode: "shared", redactedPreview: "workflows_enabled = true",
+  });
+  render(<AgentConfigEditPanel locale="en" confirmYolo={vi.fn()} onSaved={vi.fn()} />);
+  expect(await screen.findByText("workflows_enabled = true")).toBeInTheDocument();
+  for (const box of screen.getAllByRole("checkbox")) expect(box).toBeDisabled();
+  save();
+  expect(api.agentConfigEditSet).not.toHaveBeenCalled();
+});
 
 it.each(["checkbox", "permission mode"])("confirms enabling YOLO twice via the advanced %s", async (via) => {
   vi.mocked(api.agentConfigEditGet).mockResolvedValue(config);

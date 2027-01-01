@@ -1,5 +1,6 @@
 /** API domain: agents */
 
+import type { WorkflowInvokePath, WorkflowRunMode, WorkflowRunReason } from "../workflows";
 import {
   invoke,
 } from "./host";
@@ -63,6 +64,8 @@ export type WorkflowDefDto = {
 
 export type WorkflowsListResult = {
   workflows: WorkflowDefDto[];
+  /** False for a detected 0.x/1.x CLI. Otherwise use JavaScript. */
+  javascript?: boolean;
   userDir?: string;
   projectDir?: string | null;
   agentHomeDir?: string | null;
@@ -71,8 +74,7 @@ export type WorkflowsListResult = {
 };
 
 /**
- * Read-only soft-fail discovery of Grok Build workflow `.rhai` files.
- * No CLI required; missing dirs return an empty list.
+ * Read-only discovery of Grok Build JavaScript and legacy Rhai workflows.
  */
 export async function workflowsList(projectPath?: string | null) {
   return invoke<WorkflowsListResult>("workflows_list", {
@@ -80,10 +82,10 @@ export async function workflowsList(projectPath?: string | null) {
   });
 }
 
-/** Soft-fail headless workflow invoke result from host `workflows_run`. */
+/** Local metadata check or legacy headless result from `workflows_run`. */
 export type WorkflowRunResultDto = {
   ok: boolean;
-  reason: string;
+  reason: WorkflowRunReason;
   workflowName: string;
   mode: string;
   log?: string | null;
@@ -91,20 +93,17 @@ export type WorkflowRunResultDto = {
   durationMs?: number;
   cliPath?: string | null;
   cliVersion?: string | null;
-  /** Always `headless_workflow_tool` — no top-level `grok workflow` subcommand. */
-  invokePath?: string;
+  invokePath?: WorkflowInvokePath;
 };
 
 /**
- * Soft-fail headless run of a registered workflow by name.
- *
- * Host spawns short `grok -p` that must call the agent `workflow` tool
- * (no CLI `workflow` subcommand). Default mode `validate` = validate_only smoke.
+ * Use metadata for local checks. JavaScript execution starts in the session
+ * composer. Validate and launch retain the legacy headless protocol.
  */
 export async function workflowsRun(opts: {
   name: string;
   projectPath?: string | null;
-  mode?: "validate" | "launch" | string | null;
+  mode?: WorkflowRunMode | string | null;
   timeoutMs?: number | null;
 }) {
   return invoke<WorkflowRunResultDto>("workflows_run", {
@@ -115,7 +114,7 @@ export async function workflowsRun(opts: {
   });
 }
 
-/** Result of host `workflows_create` (template `.rhai` write). */
+/** Result of host `workflows_create`. */
 export type WorkflowsCreateResult = {
   name: string;
   path: string;
@@ -125,20 +124,21 @@ export type WorkflowsCreateResult = {
 };
 
 /**
- * Create a minimal `.rhai` workflow template under user (`~/.grok/workflows`)
- * or project (`.grok/workflows`). Refuses overwrite unless `force`.
+ * The host rechecks the previewed destination before creating the template.
  */
 export async function workflowsCreate(opts: {
   name: string;
   scope?: "user" | "project" | string;
   projectPath?: string | null;
   force?: boolean;
+  expectedPath?: string | null;
 }) {
   return invoke<WorkflowsCreateResult>("workflows_create", {
     name: opts.name,
     scope: opts.scope ?? "user",
     projectPath: opts.projectPath ?? null,
     force: opts.force ?? false,
+    expectedPath: opts.expectedPath ?? null,
   });
 }
 

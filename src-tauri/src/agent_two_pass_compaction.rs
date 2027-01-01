@@ -8,7 +8,9 @@
 //! No dedicated CLI flag. Shared mode never rewrites `~/.grok/config.toml`.
 //! Soft-fail older CLIs: omit env when version is known &lt; 0.2.117.
 
-use crate::agent_home_config::{set_top_level_bool, update_config_toml_if_independent};
+use crate::agent_home_config::{
+    set_table_bool, set_top_level_bool, update_config_toml_if_independent,
+};
 
 /// First CLI that accepts the config / env surface.
 pub const TWO_PASS_COMPACTION_MIN_CLI: (u64, u64, u64) = (0, 2, 117);
@@ -52,7 +54,8 @@ pub fn should_apply_env(raw_cli_version: Option<&str>) -> bool {
 
 /// Upsert `two_pass_compaction_enabled` into a TOML-ish text blob.
 pub fn set_two_pass_compaction_in_toml(text: &str, enabled: bool) -> String {
-    set_top_level_bool(text, CONFIG_KEY, enabled)
+    let next = set_top_level_bool(text, CONFIG_KEY, enabled);
+    set_table_bool(&next, "features", "two_pass_compaction", enabled)
 }
 
 /// Write the config key into App agent-home (independent GROK_HOME only).

@@ -64,6 +64,43 @@ it("awaits profile writes before reading settings for JSON, and propagates failu
   expect(settings.agentProfilePath).toBe("another.md");
 });
 
+it("commits Agent switches in order and keeps the UI unchanged on a failed or stale write", async () => {
+  throwOnRender = false;
+  let settings = { sessionDataMode: "independent", subagentsEnabled: true } as api.AppSettings;
+  vi.spyOn(api, "settingsGet").mockImplementation(async () => settings);
+  const set = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+    settings = { ...settings, ...next };
+    return settings;
+  });
+  const flags = {
+    setSubagentsEnabled: vi.fn(), setExperimentalMemory: vi.fn(), setAutoWakeEnabled: vi.fn(),
+    setTwoPassCompactionEnabled: vi.fn(), setWorkflowsEnabled: vi.fn(),
+  };
+  render(<WorkbenchSettingsStage {...(stageProps(flags) as any)} />);
+  const first = settingsProps.onSubagentsEnabled!(false);
+  expect(flags.setSubagentsEnabled).not.toHaveBeenCalled();
+  await Promise.all([
+    first, settingsProps.onExperimentalMemory!(true), settingsProps.onAutoWakeEnabled!(true),
+    settingsProps.onTwoPassCompactionEnabled!(true), settingsProps.onWorkflowsEnabled!(false),
+  ]);
+  expect(settings).toEqual({
+    sessionDataMode: "independent", subagentsEnabled: false, experimentalMemory: true,
+    autoWakeEnabled: true, twoPassCompactionEnabled: true, workflowsEnabled: false,
+  });
+  for (const setter of Object.values(flags)) expect(setter).toHaveBeenCalledOnce();
+
+  set.mockRejectedValueOnce(new Error("write failed"));
+  await expect(settingsProps.onAutoWakeEnabled!(false)).rejects.toThrow("write failed");
+  expect(flags.setAutoWakeEnabled).toHaveBeenCalledOnce();
+  await settingsProps.onAutoWakeEnabled!(false);
+  expect(flags.setAutoWakeEnabled).toHaveBeenLastCalledWith(false);
+  settings.sessionDataMode = "shared";
+  set.mockClear();
+  await expect(settingsProps.onWorkflowsEnabled!(true)).rejects.toThrow();
+  expect(set).not.toHaveBeenCalled();
+  expect(flags.setWorkflowsEnabled).toHaveBeenCalledOnce();
+});
+
 beforeEach(() => {
   // React 18 logs boundary errors to console.error; keep the suite quiet.
   vi.spyOn(console, "error").mockImplementation(() => {});

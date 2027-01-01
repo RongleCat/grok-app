@@ -17,11 +17,13 @@ See `docs/llm-wiki/release.md`.
 
 - Turn on Fast in the model picker’s Advanced menu for supported Grok Build models.
 - Hide unused models in Settings and restore them at any time.
+- Create JavaScript workflows and check their headers locally before starting them in chat.
 
 **中文 · 新增**
 
 - 选择支持快速模式的模型后，可在「高级」里开启快速模式。
 - 设置里可以隐藏不常用的模型，随时恢复显示。
+- 可以新建 JavaScript 工作流，在本机检查文件头，再放到会话里运行。
 
 ### Fixed
 
@@ -62,6 +64,8 @@ See `docs/llm-wiki/release.md`.
 - A rewind now stops if another window has changed the conversation.
 - On Windows, folded replies now show their final lines.
 - Forking a chat into another project uses the new project's folder.
+- Stalled chat titles and auxiliary model requests now time out and release their processes.
+- Agent preferences stay in sync when you reconnect.
 
 **中文 · 修复**
 
@@ -102,6 +106,8 @@ See `docs/llm-wiki/release.md`.
 - 回退时如果另一个窗口改了会话，应用会保留最新记录。
 - 在 Windows 上，长回复折叠后也能看到最后几行。
 - 将会话分叉到另一个项目后，文件会写入新项目的目录。
+- 自动生成标题或调用辅助模型卡住时，应用会在超时后清理相关进程。
+- 重新连接后，智能体会沿用已保存的设置。
 
 ### Changed
 
@@ -113,6 +119,8 @@ See `docs/llm-wiki/release.md`.
 - Long chats can load new turns without repeatedly transferring the entire history.
 - Closing the desktop pet releases its chat previews.
 - Saving long chats and checking their status use less memory.
+- On Mac, long conversations with large replies leave less memory in use.
+- Agent settings now have one control for each option.
 
 **中文 · 优化**
 
@@ -124,6 +132,8 @@ See `docs/llm-wiki/release.md`.
 - 长会话收到新消息后，可以只读取新增的对话内容。
 - 关闭桌宠后会释放缓存的对话预览。
 - 保存长会话和查询会话状态时，内存占用更少。
+- Mac 上连续收到大段回复后，应用占用的内存更少。
+- 合并了智能体设置里重复的开关。
 
 ## [0.2.54] - 2026-12-24
 

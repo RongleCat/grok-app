@@ -50,18 +50,7 @@ export function AgentConfigEditPanel({
 
   const applySnap = useCallback((s: AgentConfigEditSnapshot) => {
     setSnap(s);
-    const vals = valuesFromSnapshot({
-      permissionMode: s.permissionMode,
-      yolo: s.yolo,
-      subagentsEnabled: s.subagentsEnabled,
-      memoryEnabled: s.memoryEnabled,
-      workflowsEnabled: s.workflowsEnabled,
-      autoWakeEnabled: s.autoWakeEnabled,
-      twoPassCompactionEnabled: s.twoPassCompactionEnabled,
-      lspToolsEnabled: s.lspToolsEnabled,
-      codebaseIndexing: s.codebaseIndexing,
-      remoteFetch: s.remoteFetch,
-    });
+    const vals = valuesFromSnapshot(s);
     setBaseline(vals);
     setDraft(vals);
   }, []);
@@ -114,13 +103,7 @@ export function AgentConfigEditPanel({
       const res = await api.agentConfigEditSet({
         permissionMode: patch.permissionMode ?? null,
         yolo: patch.yolo ?? null,
-        subagentsEnabled: patch.subagentsEnabled ?? null,
-        memoryEnabled: patch.memoryEnabled ?? null,
-        workflowsEnabled: patch.workflowsEnabled ?? null,
-        autoWakeEnabled: patch.autoWakeEnabled ?? null,
-        twoPassCompactionEnabled: patch.twoPassCompactionEnabled ?? null,
         lspToolsEnabled: patch.lspToolsEnabled ?? null,
-        codebaseIndexing: patch.codebaseIndexing ?? null,
         remoteFetch: patch.remoteFetch ?? null,
       });
       applySnap(res);
@@ -129,7 +112,6 @@ export function AgentConfigEditPanel({
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
       onError?.(msg);
-      await load();
     } finally {
       setBusy(false);
     }
@@ -261,116 +243,6 @@ export function AgentConfigEditPanel({
             <div className="settings-row">
               <div className="settings-row__text">
                 <div className="settings-row__label">
-                  {t("settings.configTomlEdit.subagents")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.subagentsDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.subagentsEnabled}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    subagentsEnabled: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.subagents")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
-                  {t("settings.configTomlEdit.memory")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.memoryDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.memoryEnabled}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    memoryEnabled: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.memory")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
-                  {t("settings.configTomlEdit.workflows")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.workflowsDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.workflowsEnabled}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    workflowsEnabled: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.workflows")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
-                  {t("settings.configTomlEdit.autoWake")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.autoWakeDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.autoWakeEnabled}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    autoWakeEnabled: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.autoWake")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
-                  {t("settings.configTomlEdit.twoPass")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.twoPassDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.twoPassCompactionEnabled}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    twoPassCompactionEnabled: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.twoPass")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
                   {t("settings.configTomlEdit.lspTools")}
                 </div>
                 <div className="settings-row__desc">
@@ -387,28 +259,6 @@ export function AgentConfigEditPanel({
                   }))
                 }
                 ariaLabel={t("settings.configTomlEdit.lspTools")}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row__text">
-                <div className="settings-row__label">
-                  {t("settings.configTomlEdit.codebaseIndexing")}
-                </div>
-                <div className="settings-row__desc">
-                  {t("settings.configTomlEdit.codebaseIndexingDesc")}
-                </div>
-              </div>
-              <UiCheck
-                checked={draft.codebaseIndexing}
-                disabled={disabled}
-                onChange={(next) =>
-                  setDraft((d) => ({
-                    ...d,
-                    codebaseIndexing: next,
-                  }))
-                }
-                ariaLabel={t("settings.configTomlEdit.codebaseIndexing")}
               />
             </div>
 

@@ -77,6 +77,7 @@ import { saveStopAllSkipConfirmPref } from "@/lib/stopAllSkipConfirmPref";
 import { saveAlwaysQuitWithoutAskingPref } from "@/lib/confirmQuit";
 import { normalizeHHmm } from "@/lib/notifyQuietHours";
 import { PermissionRulesPanel } from "@/components/PermissionRulesPanel";
+import { AgentSettingCheck } from "./AgentSettingCheck";
 import { AgentConfigEditPanel } from "@/components/AgentConfigEditPanel";
 import { MemoryBrowserPanel } from "@/components/MemoryBrowserPanel";
 import { MemoryEmbedPanel } from "@/components/MemoryEmbedPanel";
@@ -864,9 +865,9 @@ export function GeneralSection() {
                       {t("settings.experimentalMemoryDesc")}
                     </div>
                   </div>
-                  <UiCheck
+                  <AgentSettingCheck
                     checked={!!experimentalMemory}
-                    onChange={() => onExperimentalMemory(!experimentalMemory)}
+                    onChange={onExperimentalMemory}
                     ariaLabel={t("settings.experimentalMemory")}
                   />
                 </div>
@@ -980,11 +981,9 @@ export function GeneralSection() {
                       {t("settings.twoPassCompactionDesc")}
                     </div>
                   </div>
-                  <UiCheck
+                  <AgentSettingCheck
                     checked={!!twoPassCompactionEnabled}
-                    onChange={() =>
-                      onTwoPassCompactionEnabled(!twoPassCompactionEnabled)
-                    }
+                    onChange={onTwoPassCompactionEnabled}
                     ariaLabel={t("settings.twoPassCompaction")}
                   />
                 </div>
@@ -1066,9 +1065,9 @@ export function GeneralSection() {
                       {t("settings.subagentsEnabledDesc")}
                     </div>
                   </div>
-                  <UiCheck
+                  <AgentSettingCheck
                     checked={!!subagentsEnabled}
-                    onChange={() => onSubagentsEnabled(!subagentsEnabled)}
+                    onChange={onSubagentsEnabled}
                     ariaLabel={t("settings.subagentsEnabled")}
                   />
                 </div>
@@ -1115,9 +1114,9 @@ export function GeneralSection() {
                       {t("settings.autoWakeDesc")}
                     </div>
                   </div>
-                  <UiCheck
+                  <AgentSettingCheck
                     checked={!!autoWakeEnabled}
-                    onChange={() => onAutoWakeEnabled(!autoWakeEnabled)}
+                    onChange={onAutoWakeEnabled}
                     ariaLabel={t("settings.autoWake")}
                   />
                 </div>
@@ -1605,6 +1604,13 @@ export function GeneralSection() {
               <BackgroundWaitRow />
               <div className={rowHighlight("settings-anchor-configTomlEdit")}>
                 <AgentConfigEditPanel locale={resolveLocale(locale)} {...agentConfigActions} />
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => s.navigateTo("runtime", "tools", "settings-anchor-workflows")}
+                >
+                  {t("settings.workflows")}
+                </button>
               </div>
             </div>
             </>

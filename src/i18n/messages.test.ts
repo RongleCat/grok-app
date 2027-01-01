@@ -82,6 +82,19 @@ describe("i18n catalog", () => {
     expect(t("ru", "sidebar.selectedCount", { n: 3 })).toContain("3");
   });
 
+  it("preserves the supplied workflow filename and distinguishes local checks from migration", () => {
+    for (const locale of LOCALES) {
+      const tr = createT(locale);
+      for (const name of ["review-changes.js", "review-changes.rhai"]) {
+        const preview = tr("settings.workflows.create.namePreview", { name });
+        expect(preview, locale).toContain(name);
+        expect(preview.replace(name, ""), locale).not.toMatch(/\.(?:rhai|js)\b/i);
+      }
+      expect(tr("settings.workflows.jsHint"), locale).toContain(".js");
+      expect(tr("settings.workflows.legacyHint"), locale).toContain("/migrate-workflow");
+    }
+  });
+
   it("createT binds locale (English is the product default)", () => {
     const tr = createT("en");
     expect(tr("sidebar.settings")).toBe("Settings");

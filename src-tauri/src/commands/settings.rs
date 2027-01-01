@@ -80,7 +80,9 @@ pub async fn settings_set(
     let subagent_wt_snap_flip =
         prev.subagent_worktree_snapshot_enabled != settings.subagent_worktree_snapshot_enabled;
     let auto_wake_flip = prev.auto_wake_enabled != settings.auto_wake_enabled;
-    let workflows_flip = prev.workflows_enabled != settings.workflows_enabled;
+    let workflows_flip = crate::agent_home_config::normalize_mode(&settings.session_data_mode)
+        == "independent"
+        && prev.workflows_enabled != settings.workflows_enabled;
     let two_pass_compaction_flip =
         prev.two_pass_compaction_enabled != settings.two_pass_compaction_enabled;
     let preferred_agent_flip = prev.preferred_agent.trim() != settings.preferred_agent.trim();
@@ -204,25 +206,13 @@ pub async fn settings_set(
         mgr.recycle_all_agents(&app, "session_data_mode").await;
     }
 
-    let mut need_soft_respawn = false;
-    if memory_flip {
-        if let Err(e) = crate::agent_memory::sync_memory_to_agent_profile(
-            &settings.session_data_mode,
-            settings.experimental_memory,
-        ) {
-            tracing::warn!("settings_set sync memory profile: {e}");
-        }
-        need_soft_respawn = true;
-    }
-    if subagents_flip {
-        if let Err(e) = crate::agent_subagents::sync_subagents_to_agent_profile(
-            &settings.session_data_mode,
-            settings.subagents_enabled,
-        ) {
-            tracing::warn!("settings_set sync subagents profile: {e}");
-        }
-        need_soft_respawn = true;
-    }
+    // The settings form already committed these switches in a single
+    // profile edit. In shared mode spawn flags still apply except workflows.
+    let mut need_soft_respawn = memory_flip
+        || subagents_flip
+        || auto_wake_flip
+        || workflows_flip
+        || two_pass_compaction_flip;
     if todo_gate_flip {
         if let Err(e) = crate::agent_todo_gate::sync_todo_gate_to_agent_profile(
             &settings.session_data_mode,
@@ -239,33 +229,6 @@ pub async fn settings_set(
             settings.subagent_worktree_snapshot_enabled,
         ) {
             tracing::warn!("settings_set sync subagent_wt_snap profile: {e}");
-        }
-        need_soft_respawn = true;
-    }
-    if auto_wake_flip {
-        if let Err(e) = crate::agent_auto_wake::sync_auto_wake_to_agent_profile(
-            &settings.session_data_mode,
-            settings.auto_wake_enabled,
-        ) {
-            tracing::warn!("settings_set sync auto_wake profile: {e}");
-        }
-        need_soft_respawn = true;
-    }
-    if workflows_flip {
-        if let Err(e) = crate::agent_workflows::sync_workflows_to_agent_profile(
-            &settings.session_data_mode,
-            settings.workflows_enabled,
-        ) {
-            tracing::warn!("settings_set sync workflows profile: {e}");
-        }
-        need_soft_respawn = true;
-    }
-    if two_pass_compaction_flip {
-        if let Err(e) = crate::agent_two_pass_compaction::sync_two_pass_compaction_to_agent_profile(
-            &settings.session_data_mode,
-            settings.two_pass_compaction_enabled,
-        ) {
-            tracing::warn!("settings_set sync two_pass_compaction profile: {e}");
         }
         need_soft_respawn = true;
     }

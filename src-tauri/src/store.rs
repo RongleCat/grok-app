@@ -601,8 +601,8 @@ pub struct AppSettings {
     pub auto_wake_enabled: bool,
     /// Enable Grok Build workflows (`workflows_enabled` in agent-home config.toml).
     /// Default **true** (aligned with Grok Build CLI ≥0.2.111 / 1.0). Workflows are
-    /// Rhai scripts under `~/.grok/workflows` / project `.grok/workflows` run by the
-    /// CLI `workflow` tool. App lists names + headless smoke/run; no visual editor.
+    /// New builds load JavaScript modules in-session, older builds use Rhai.
+    /// Shared mode uses the CLI configuration and has no writable toggle.
     /// Independent mode writes the top-level key; shared mode does not rewrite
     /// `~/.grok`. Soft-respawns on change.
     #[serde(default = "default_true")]
@@ -1464,27 +1464,41 @@ pub fn save_settings(s: &AppSettings) -> Result<(), String> {
 }
 
 fn save_settings_snapshot(s: &AppSettings) -> Result<(String, String), String> {
-    update_settings(|current| {
+    save_snapshot_with(s, |_, _| Ok(()))
+}
+
+fn save_snapshot_with(
+    s: &AppSettings,
+    before_save: impl FnOnce(&AppSettings, &AppSettings) -> Result<(), String>,
+) -> Result<(String, String), String> {
+    try_update_settings(|current| {
         let mut next = s.clone();
         normalize_proxy_settings(&mut next);
         next.permission_policy
             .clone_from(&current.permission_policy);
         next.composer_prefs_scope
             .clone_from(&current.composer_prefs_scope);
+        before_save(current, &next)?;
         *current = next;
-        (
+        Ok((
             current.permission_policy.clone(),
             current.composer_prefs_scope.clone(),
-        )
+        ))
     })
 }
 
 pub(crate) fn update_settings<R>(edit: impl FnOnce(&mut AppSettings) -> R) -> Result<R, String> {
+    try_update_settings(|s| Ok(edit(s)))
+}
+
+fn try_update_settings<R>(
+    edit: impl FnOnce(&mut AppSettings) -> Result<R, String>,
+) -> Result<R, String> {
     let _ = ensure_app_dirs();
     let path = settings_file();
     crate::store_lock::with_exclusive_lock(&path, || {
         let mut current: AppSettings = read_for_update(&path)?;
-        let result = edit(&mut current);
+        let result = edit(&mut current)?;
         let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
         crate::store_lock::write_bytes_replace(&path, &bytes)?;
         Ok(result)
@@ -1493,9 +1507,11 @@ pub(crate) fn update_settings<R>(edit: impl FnOnce(&mut AppSettings) -> R) -> Re
 
 pub async fn save_settings_form(s: &AppSettings) -> Result<(String, String), String> {
     let s = s.clone();
-    tokio::task::spawn_blocking(move || save_settings_snapshot(&s))
-        .await
-        .map_err(|e| format!("settings save task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        save_snapshot_with(&s, crate::agent_config_edit::sync_runtime_preferences)
+    })
+    .await
+    .map_err(|e| format!("settings save task failed: {e}"))?
 }
 
 // A policy pick can end up writing a project or session, not settings.
@@ -4124,6 +4140,75 @@ mod tests {
         std::env::set_var("GROK_APP_HOME", &home.path);
         ensure_app_dirs().expect("initialize isolated app home");
         f(&home.path)
+    }
+
+    #[test]
+    fn settings_form_syncs_agent_controls_on_mode_change_and_survives_respawn() {
+        with_temp_app_home("runtime-form", |_| {
+            let path = crate::paths::agent_config_toml();
+            let sync = crate::agent_config_edit::sync_runtime_preferences;
+            let mut s = AppSettings {
+                auto_wake_enabled: true,
+                two_pass_compaction_enabled: true,
+                workflows_enabled: false,
+                ..AppSettings::default()
+            };
+            let custom = "[workflows]\nenabled = true\n[features]\nauto_wake = false\ntwo_pass_compaction = false\nremote_fetch = true\n";
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, custom).unwrap();
+            save_snapshot_with(&s, sync).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+            s.session_data_mode = "independent".into();
+            save_snapshot_with(&s, sync).unwrap();
+            for value in [true, false] {
+                s.auto_wake_enabled = value;
+                s.two_pass_compaction_enabled = value;
+                s.workflows_enabled = !value;
+                save_snapshot_with(&s, sync).unwrap();
+                let text = fs::read_to_string(&path).unwrap();
+                let doc: toml::Table = toml::from_str(&text).unwrap();
+                assert_eq!(doc["workflows"]["enabled"].as_bool(), Some(!value));
+                assert_eq!(doc["workflows_enabled"].as_bool(), Some(!value));
+                assert_eq!(doc["features"]["auto_wake"].as_bool(), Some(value));
+                assert_eq!(doc["auto_wake_enabled"].as_bool(), Some(value));
+                assert_eq!(
+                    doc["features"]["two_pass_compaction"].as_bool(),
+                    Some(value)
+                );
+                assert_eq!(doc["two_pass_compaction_enabled"].as_bool(), Some(value));
+                assert_eq!(doc["features"]["remote_fetch"].as_bool(), Some(true));
+                let saved = load_settings();
+                let spawned =
+                    crate::agent_auto_wake::set_auto_wake_in_toml(&text, saved.auto_wake_enabled);
+                let spawned = crate::agent_two_pass_compaction::set_two_pass_compaction_in_toml(
+                    &spawned,
+                    saved.two_pass_compaction_enabled,
+                );
+                assert_eq!(text, spawned);
+            }
+        });
+    }
+
+    #[test]
+    fn rejected_agent_form_does_not_commit_the_failed_toggle() {
+        with_temp_app_home("runtime-reject", |_| {
+            let path = crate::paths::agent_config_toml();
+            let mut s = AppSettings {
+                session_data_mode: "independent".into(),
+                ..AppSettings::default()
+            };
+            save_settings(&s).unwrap();
+            let original = fs::read(settings_file()).unwrap();
+            let custom = "workflows = { enabled = true }\n";
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, custom).unwrap();
+            s.workflows_enabled = false;
+            assert!(
+                save_snapshot_with(&s, crate::agent_config_edit::sync_runtime_preferences).is_err()
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+            assert_eq!(fs::read(settings_file()).unwrap(), original);
+        });
     }
 
     fn write_proxy_settings_fixture(mode: &str, proxy_url: Option<&str>) {

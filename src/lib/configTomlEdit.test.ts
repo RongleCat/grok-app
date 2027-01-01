@@ -10,13 +10,7 @@ import {
 const base: ConfigEditValues = {
   permissionMode: "default",
   yolo: false,
-  subagentsEnabled: true,
-  memoryEnabled: false,
-  workflowsEnabled: true,
-  autoWakeEnabled: true,
-  twoPassCompactionEnabled: false,
   lspToolsEnabled: false,
-  codebaseIndexing: true,
   remoteFetch: true,
 };
 
@@ -37,16 +31,12 @@ describe("buildConfigEditPatch", () => {
     const draft: ConfigEditValues = {
       ...base,
       yolo: true,
-      memoryEnabled: true,
-      workflowsEnabled: false,
-      twoPassCompactionEnabled: true,
+      remoteFetch: false,
     };
     const patch = buildConfigEditPatch(draft, base);
     expect(patch).toEqual({
       yolo: true,
-      memoryEnabled: true,
-      workflowsEnabled: false,
-      twoPassCompactionEnabled: true,
+      remoteFetch: false,
     });
     expect(hasConfigEditChanges(patch)).toBe(true);
     expect(hasConfigEditChanges(buildConfigEditPatch(base, base))).toBe(false);
@@ -63,15 +53,11 @@ describe("buildConfigEditPatch", () => {
   it("tracks feature toggles", () => {
     const draft: ConfigEditValues = {
       ...base,
-      autoWakeEnabled: false,
       lspToolsEnabled: true,
-      codebaseIndexing: false,
       remoteFetch: false,
     };
     expect(buildConfigEditPatch(draft, base)).toEqual({
-      autoWakeEnabled: false,
       lspToolsEnabled: true,
-      codebaseIndexing: false,
       remoteFetch: false,
     });
   });
@@ -82,38 +68,20 @@ describe("valuesFromSnapshot", () => {
     expect(valuesFromSnapshot({})).toEqual({
       permissionMode: "",
       yolo: false,
-      subagentsEnabled: true,
-      memoryEnabled: false,
-      workflowsEnabled: true,
-      autoWakeEnabled: true,
-      twoPassCompactionEnabled: false,
       lspToolsEnabled: false,
-      codebaseIndexing: true,
       remoteFetch: true,
     });
     expect(
       valuesFromSnapshot({
         permissionMode: "acceptEdits",
         yolo: true,
-        subagentsEnabled: false,
-        memoryEnabled: true,
-        workflowsEnabled: false,
-        autoWakeEnabled: false,
-        twoPassCompactionEnabled: true,
         lspToolsEnabled: true,
-        codebaseIndexing: false,
         remoteFetch: false,
       }),
     ).toEqual({
       permissionMode: "acceptEdits",
       yolo: true,
-      subagentsEnabled: false,
-      memoryEnabled: true,
-      workflowsEnabled: false,
-      autoWakeEnabled: false,
-      twoPassCompactionEnabled: true,
       lspToolsEnabled: true,
-      codebaseIndexing: false,
       remoteFetch: false,
     });
   });

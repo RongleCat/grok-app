@@ -1,24 +1,10 @@
 /**
- * Grok Build workflows — pure helpers (enable config + discovery + run).
- *
- * Workflows are deterministic Rhai scripts that orchestrate subagents via the
- * Grok Build **`workflow` tool** (agent tool; not a top-level `grok workflow`
- * CLI subcommand as of 0.2.117). Files live under:
- * - User: `~/.grok/workflows/<name>.rhai`
- * - Project: `<repo>/.grok/workflows/<name>.rhai`
- *
- * App surfaces:
- * - `workflows_enabled` AppSettings → independent agent-home `config.toml`
- * - Soft-fail name discovery
- * - Soft-fail **headless smoke/run** via short `grok -p` that must call the
- *   `workflow` tool by registered name (Settings result panel; no visual editor)
- *
- * Docs honesty: author via `/create-workflow`; interactive full runs via
- * `/workflow <name>` or the `/workflows` dashboard — App does not invent a
- * visual workflow graph editor.
+ * Grok Build discovers JavaScript workflows under the trusted project root
+ * and $GROK_HOME. Settings checks metadata locally. Runs start in a session.
+ * Earlier hosts use Rhai scripts and a headless workflow tool.
  */
 
-/** Top-level config.toml key. */
+/** Legacy top-level config.toml key. */
 export const WORKFLOWS_ENABLED_CONFIG_KEY = "workflows_enabled";
 
 /** Relative dir under GROK home / project `.grok`. */
@@ -42,7 +28,7 @@ export type WorkflowDefLike = {
 
 /**
  * Normalize the enable toggle.
- * null / undefined → false (App + CLI-aligned opt-in default).
+ * null / undefined → false for the legacy opt-in setting.
  */
 export function normalizeWorkflowsEnabled(
   raw: boolean | null | undefined,
@@ -90,7 +76,7 @@ function joinPath(...parts: string[]): string {
 }
 
 /**
- * Absolute directories where workflow `.rhai` files are discovered.
+ * Fallback discovery directories when the host hasn't supplied its resolved paths.
  * `projectPath` is the workbench project root (not GROK_HOME).
  */
 export function resolveWorkflowDirs(
@@ -111,20 +97,47 @@ export function resolveWorkflowDirs(
   return { user, project, skillDoc };
 }
 
+const JS_RE = /\.js$/i;
 const RHAI_RE = /\.rhai$/i;
+const JS_RESERVED_NAMES = new Set([
+  "readme",
+  "deep-research",
+  "workflow",
+  "workflows",
+  "create-workflow",
+  "migrate-workflow",
+  "list",
+  "runs",
+  "stop",
+  "resume",
+]);
+
+/** JavaScript module stems must match the command and front matter exactly. */
+export function isValidJavascriptWorkflowName(name: string): boolean {
+  return (
+    name.length <= 64 &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) &&
+    !JS_RESERVED_NAMES.has(name) &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name)
+  );
+}
 
 /**
- * Definition name = file stem (`review-changes.rhai` → `review-changes`).
- * Rejects empty, dotfiles, README.
+ * Keep legacy names intact for migration. Never normalize a discovered
+ * filename into a different command.
  */
 export function workflowNameFromFileName(
   fileName: string | null | undefined,
 ): string | null {
   const base = (fileName ?? "").trim().replace(/^.*[/\\]/, "");
   if (!base || base.startsWith(".")) return null;
+  if (JS_RE.test(base)) {
+    const stem = base.replace(JS_RE, "");
+    return isValidJavascriptWorkflowName(stem) ? stem : null;
+  }
   if (!RHAI_RE.test(base)) return null;
   const stem = base.replace(RHAI_RE, "").trim();
-  if (!stem || stem.toLowerCase() === "readme") return null;
+  if (!isValidWorkflowName(stem) || stem.toLowerCase() === "readme") return null;
   return stem;
 }
 
@@ -137,18 +150,7 @@ export function isWorkflowDefinitionFileName(
 
 /** Collect workflow names from bare file basenames in a directory listing. */
 export function workflowNamesFromFileList(fileNames: string[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const f of fileNames) {
-    const name = workflowNameFromFileName(f);
-    if (!name) continue;
-    const key = name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(name);
-  }
-  out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-  return out;
+  return collectWorkflowDefs({ userFiles: fileNames }).map((row) => row.name);
 }
 
 function scopeRank(scope: WorkflowScope): number {
@@ -166,9 +168,10 @@ function scopeRank(scope: WorkflowScope): number {
 
 /**
  * Merge project + user (+ optional agent-home) workflow file lists into
- * de-duplicated defs. Same name: project > user > agent_home.
+ * de-duplicated defs. Project > user > agent_home, then JS before Rhai.
  */
 export function collectWorkflowDefs(input: {
+  javascript?: boolean;
   userFiles?: string[];
   projectFiles?: string[];
   agentHomeFiles?: string[];
@@ -185,6 +188,7 @@ export function collectWorkflowDefs(input: {
     if (!files?.length) return;
     const base = (dir ?? "").replace(/[/\\]+$/g, "");
     for (const f of files) {
+      if (input.javascript === false && !RHAI_RE.test(f)) continue;
       const name = workflowNameFromFileName(f);
       if (!name) continue;
       const fileBase = f.replace(/^.*[/\\]/, "");
@@ -201,7 +205,10 @@ export function collectWorkflowDefs(input: {
   rows.sort((a, b) => {
     const r = scopeRank(a.scope) - scopeRank(b.scope);
     if (r !== 0) return r;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    return (
+      a.name.toLowerCase().localeCompare(b.name.toLowerCase()) ||
+      Number(JS_RE.test(b.path)) - Number(JS_RE.test(a.path))
+    );
   });
 
   const seen = new Set<string>();
@@ -242,10 +249,10 @@ export function formatDiscoveredWorkflowNames(
   return `${head} (+${names.length - max})`;
 }
 
-// ── Run (headless workflow tool) ───────────────────────────────────────────
+// ── Local validation and legacy runs ──────────────────────────────────────
 
 /** Settings / host run modes. */
-export type WorkflowRunMode = "validate" | "launch";
+export type WorkflowRunMode = "metadata" | "validate" | "launch";
 
 /**
  * Host soft-fail reason codes for `workflows_run`.
@@ -254,6 +261,8 @@ export type WorkflowRunMode = "validate" | "launch";
 export type WorkflowRunReason =
   | "ok"
   | "invalid_name"
+  | "invalid_metadata"
+  | "session_required"
   | "cli_missing"
   | "timeout"
   | "spawn_failed"
@@ -261,9 +270,12 @@ export type WorkflowRunReason =
   | "nonzero_exit"
   | "soft_fail";
 
+export type WorkflowInvokePath = "local_metadata" | "headless_workflow_tool";
+
 export type WorkflowRunResultLike = {
   ok: boolean;
   reason: string;
+  invokePath?: WorkflowInvokePath | null;
   workflowName?: string | null;
   mode?: WorkflowRunMode | string | null;
   log?: string | null;
@@ -320,7 +332,7 @@ export function formatWorkflowRunElapsed(ms: number | null | undefined): string 
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
-/** Soft cap on workflow definition names accepted for run. */
+/** Legacy command names can be longer than new JavaScript module stems. */
 export const WORKFLOW_NAME_MAX_LEN = 96;
 
 const WORKFLOW_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -338,18 +350,18 @@ export function isValidWorkflowName(
   return WORKFLOW_NAME_RE.test(n);
 }
 
-/** Normalize mode; unknown / empty → `validate` (safest Settings path). */
+/** Preserve explicit local checks and the legacy default for omitted modes. */
 export function normalizeWorkflowRunMode(
   raw: string | null | undefined,
 ): WorkflowRunMode {
   const m = (raw ?? "").trim().toLowerCase();
+  if (m === "metadata") return "metadata";
   if (m === "launch" || m === "run" || m === "start") return "launch";
   return "validate";
 }
 
 /**
- * Headless prompt that forces a single `workflow` tool call.
- * There is no `grok workflow` CLI subcommand — this is the safest App path.
+ * Legacy CLI only. JavaScript workflows use a session command.
  */
 export function buildWorkflowRunPrompt(
   name: string,
@@ -357,6 +369,7 @@ export function buildWorkflowRunPrompt(
 ): string {
   const safe = (name ?? "").trim();
   const m = normalizeWorkflowRunMode(mode);
+  if (m === "metadata") return "";
   if (m === "launch") {
     return [
       "Call the workflow tool exactly once with these parameters, then stop:",
@@ -411,11 +424,13 @@ export function prepareWorkflowRunLogForDisplay(
 /** Map host reason → stable UI key segment (after `settings.workflows.run.reason.`). */
 export function workflowRunReasonKey(
   reason: string | null | undefined,
-): string {
+): WorkflowRunReason {
   const r = (reason ?? "").trim().toLowerCase() || "soft_fail";
   switch (r) {
     case "ok":
     case "invalid_name":
+    case "invalid_metadata":
+    case "session_required":
     case "cli_missing":
     case "timeout":
     case "spawn_failed":
@@ -538,6 +553,7 @@ export function resolveWorkflowRunHonestyNote(input: {
   busy: boolean;
   ok?: boolean | null;
   reason?: string | null;
+  invokePath?: WorkflowInvokePath | null;
   hasLog?: boolean | null;
   /** App `session_data_mode`: shared never rewrites `~/.grok`. */
   sessionDataMode?: string | null;
@@ -547,7 +563,12 @@ export function resolveWorkflowRunHonestyNote(input: {
   }
   const reason = workflowRunReasonKey(input.reason);
   const ok = input.ok === true || reason === "ok";
-  if (ok) {
+  if (
+    ok ||
+    input.invokePath === "local_metadata" ||
+    reason === "invalid_metadata" ||
+    reason === "session_required"
+  ) {
     return { kind: "none", messageKey: null };
   }
   const hasLog = !!input.hasLog;

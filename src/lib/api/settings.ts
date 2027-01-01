@@ -179,8 +179,7 @@ export interface AppSettings {
   autoWakeEnabled?: boolean;
   /**
    * Enable Grok Build workflows (`workflows_enabled` in agent-home config).
-   * Default false. Independent mode writes the top-level key; soft-respawns.
-   * No in-app runner — scripts run via CLI / Rhai `workflow` tool.
+   * Default on. Only independent mode supports editing this preference.
    */
   workflowsEnabled?: boolean;
   useLeader?: boolean;

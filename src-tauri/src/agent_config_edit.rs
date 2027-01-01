@@ -203,9 +203,7 @@ pub fn require_agent_home_config_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 // Pure TOML helpers — shared write layer.
-pub use crate::agent_home_config::{
-    parse_toml_bool, parse_toml_scalar, set_table_key, set_top_level_assignment,
-};
+pub use crate::agent_home_config::{parse_toml_bool, parse_toml_scalar, set_table_key};
 
 /// Extract allowlisted keys from full config text.
 ///
@@ -323,6 +321,43 @@ fn bool_lit(v: bool) -> &'static str {
     }
 }
 
+/// Publish the App-owned switches as one edit before committing the settings
+/// form. Called with the settings lock held. Only the mode transition should
+/// copy unchanged values into an independent home.
+pub(crate) fn sync_runtime_preferences(
+    current: &store::AppSettings,
+    next: &store::AppSettings,
+) -> Result<(), String> {
+    if normalize_mode(&next.session_data_mode) == "shared" {
+        return Ok(());
+    }
+    let entering = normalize_mode(&current.session_data_mode) == "shared";
+    let changed = |old, new| (entering || old != new).then_some(new);
+    let patch = AgentConfigEditPatch {
+        subagents_enabled: changed(current.subagents_enabled, next.subagents_enabled),
+        memory_enabled: changed(current.experimental_memory, next.experimental_memory),
+        workflows_enabled: changed(current.workflows_enabled, next.workflows_enabled),
+        auto_wake_enabled: changed(current.auto_wake_enabled, next.auto_wake_enabled),
+        two_pass_compaction_enabled: changed(
+            current.two_pass_compaction_enabled,
+            next.two_pass_compaction_enabled,
+        ),
+        ..Default::default()
+    };
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let path = crate::agent_home_config::resolve_writable_config_path(&next.session_data_mode)?;
+    crate::agent_home_config::edit_config_file(&path, |existing| {
+        let updated = apply_patch_to_toml(existing, &patch)?;
+        // Refuse a conflicting custom layout (e.g. an inline table) instead
+        // of leaving an unreadable file for the next agent.
+        toml::from_str::<toml::Table>(&updated).map_err(|_| "invalid agent configuration")?;
+        Ok(updated)
+    })?;
+    Ok(())
+}
+
 /// Apply an allowlisted patch onto TOML text (pure).
 ///
 /// Write policy:
@@ -342,30 +377,19 @@ pub fn apply_patch_to_toml(text: &str, patch: &AgentConfigEditPatch) -> Result<S
         next = set_table_key(&next, "ui", "yolo", bool_lit(yolo), false);
     }
     if let Some(en) = patch.subagents_enabled {
-        next = set_table_key(&next, "subagents", "enabled", bool_lit(en), false);
+        next = crate::agent_subagents::set_subagents_enabled_in_toml(&next, en);
     }
     if let Some(en) = patch.memory_enabled {
-        next = set_table_key(&next, "memory", "enabled", bool_lit(en), false);
+        next = crate::agent_memory::set_memory_enabled_in_toml(&next, en);
     }
     if let Some(en) = patch.workflows_enabled {
-        // Nested (CLI user-guide) + top-level alias (App agent-home helpers).
-        next = set_table_key(&next, "workflows", "enabled", bool_lit(en), false);
-        next = set_top_level_assignment(&next, "workflows_enabled", bool_lit(en));
+        next = crate::agent_workflows::set_workflows_enabled_in_toml(&next, en);
     }
     if let Some(en) = patch.auto_wake_enabled {
-        // Top-level App convention; also nested features alias for catalog readers.
-        next = set_top_level_assignment(&next, "auto_wake_enabled", bool_lit(en));
-        next = set_table_key(&next, "features", "auto_wake", bool_lit(en), false);
+        next = crate::agent_auto_wake::set_auto_wake_in_toml(&next, en);
     }
     if let Some(en) = patch.two_pass_compaction_enabled {
-        next = set_table_key(
-            &next,
-            "features",
-            "two_pass_compaction",
-            bool_lit(en),
-            false,
-        );
-        next = set_top_level_assignment(&next, "two_pass_compaction_enabled", bool_lit(en));
+        next = crate::agent_two_pass_compaction::set_two_pass_compaction_in_toml(&next, en);
     }
     if let Some(en) = patch.lsp_tools_enabled {
         next = set_table_key(&next, "features", "lsp_tools", bool_lit(en), false);
@@ -628,6 +652,9 @@ pub fn save_agent_config_edit(
     if selected_policy.is_some()
         || patch.subagents_enabled.is_some()
         || patch.memory_enabled.is_some()
+        || patch.workflows_enabled.is_some()
+        || patch.auto_wake_enabled.is_some()
+        || patch.two_pass_compaction_enabled.is_some()
     {
         store::update_settings(|s| {
             if let Some(policy) = selected_policy {
@@ -638,6 +665,15 @@ pub fn save_agent_config_edit(
             }
             if let Some(en) = patch.memory_enabled {
                 s.experimental_memory = en;
+            }
+            if let Some(en) = patch.workflows_enabled {
+                s.workflows_enabled = en;
+            }
+            if let Some(en) = patch.auto_wake_enabled {
+                s.auto_wake_enabled = en;
+            }
+            if let Some(en) = patch.two_pass_compaction_enabled {
+                s.two_pass_compaction_enabled = en;
             }
         })?;
     }
@@ -905,6 +941,20 @@ two_pass_compaction = true
                 || disk.contains("two_pass_compaction_enabled = true")
         );
         assert!(!disk.contains("[REDACTED]"));
+
+        // Older clients can still send the former advanced controls. A
+        // subsequent launch must use the same values as the saved profile.
+        save_agent_config_edit(&AgentConfigEditPatch {
+            workflows_enabled: Some(false),
+            auto_wake_enabled: Some(true),
+            two_pass_compaction_enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let persisted = store::load_settings();
+        assert!(!persisted.workflows_enabled);
+        assert!(persisted.auto_wake_enabled);
+        assert!(persisted.two_pass_compaction_enabled);
 
         let toggle = |enabled| {
             save_agent_config_edit(&AgentConfigEditPatch {

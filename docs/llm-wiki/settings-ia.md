@@ -64,6 +64,14 @@ Agent / 贡献者维护设置 UI 时**必读**。目标：层次清晰、可搜�
 
 常规 → Agent 中的配置文件和 Agents JSON 编辑器分别折叠。摘要仅显示文件名、子代理数量或编辑状态。搜索 `--agent-profile` 或 `--agents` 会展开对应编辑器，搜索高亮消失后仍可继续编辑。键盘聚焦标题后按回车或空格切换。路径编辑在失焦时提交，JSON 须点击「应用」并通过校验，折叠时保留草稿。
 
+子代理、实验记忆、自动唤醒、两遍压缩和代码索引各自在常规 → Agent 保留一个入口。代码索引面板对自定义过滤条件保持只读。高级配置编辑器沿用 `settings-anchor-configTomlEdit`，保留脱敏预览和工作流跳转，仅提交用户改动的权限、YOLO、LSP 工具和远程获取选项。共享模式下高级配置只读。
+
+工作流保留在运行时 → 诊断的 `settings-anchor-workflows`。共享模式显示 Grok Build 的配置来源，独立模式可更改开关。两种模式都可发现、检查和运行工作流。搜索旧字段名（如 `workflows_enabled`、`auto_wake`、`two_pass_compaction_enabled`）会直接跳到对应设置。
+
+Grok Build 2.x 或未知版本默认创建 [JavaScript 工作流](https://docs.grok.com/build/features/workflows)。只扫描受信任项目和当前生效的 `GROK_HOME`。工作区是仓库子目录时，仓库根目录也要在信任范围内。项目优先，同目录优先显示同名的 `.js`。旧版 0.x 和 1.x 保留 Rhai 的创建和运行方式。
+
+「检查文件头」只读模块声明。它不加载脚本、不启动模型，也不保证脚本可以运行。点击「放入会话」只填写 `/workflow <name>`，已有草稿时可复制命令。用户发送后，任务和审批归当前会话。旧版运行记录仅列出从设置页启动的任务。
+
 1. 用户输入 → `searchSettingsEntries` 同时匹配当前语言和英文。完整名称或 ID、完整别名、名称片段、关键字或 ID 片段、说明文字依次排序，同一档保留登记顺序。比如输入“子代理”回车跳到开关，输入“子代理定义”回车打开 JSON 编辑器。
 2. 左栏筛 section + 展示命中列表（路径：`扩展 · MCP`）。
 3. 点击命中 → `section + tab` + `scrollIntoView(anchorId)` + 短暂 `is-search-hit`。

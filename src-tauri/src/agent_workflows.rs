@@ -1,28 +1,17 @@
-//! Grok Build workflows (`workflows_enabled`) — agent-home config sync +
-//! discovery + soft-fail headless run.
-//!
-//! Config key (top-level, independent agent-home only):
-//! - `workflows_enabled` (bool)
-//!
-//! Workflows are Rhai orchestration scripts run by the Grok Build **`workflow`
-//! tool** (agent tool). There is **no** top-level `grok workflow` CLI
-//! subcommand (probed against Grok Build 0.2.117). Scripts live under
-//! `~/.grok/workflows/*.rhai` and project `.grok/workflows/*.rhai`.
-//!
-//! App surfaces:
-//! - enable toggle → independent agent-home `config.toml`
-//! - read-only discovery of definition names
-//! - soft-fail **headless** invoke via short `grok -p` that must call the
-//!   `workflow` tool by registered name (`validate_only` smoke by default)
-//!
-//! No visual workflow editor. Shared mode never rewrites `~/.grok/config.toml`.
+//! Grok Build workflows. 2.x JavaScript modules run in the user's session.
+//! Only legacy 0.x/1.x Rhai definitions use the headless workflow tool.
+//! Shared mode never rewrites ~/.grok/config.toml.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+mod files;
+mod javascript;
+
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::agent_home_config::{set_top_level_bool, update_config_toml_if_independent};
+use crate::agent_home_config::{
+    set_table_bool, set_top_level_bool, update_config_toml_if_independent,
+};
 use serde::Serialize;
 
 use crate::cli_probe;
@@ -40,7 +29,8 @@ pub fn normalize_enabled(raw: bool) -> bool {
 
 /// Upsert `workflows_enabled` into a TOML-ish text blob.
 pub fn set_workflows_enabled_in_toml(text: &str, enabled: bool) -> String {
-    set_top_level_bool(text, CONFIG_KEY, enabled)
+    let next = set_top_level_bool(text, CONFIG_KEY, enabled);
+    set_table_bool(&next, "workflows", "enabled", enabled)
 }
 
 /// Write the config key into App agent-home (independent GROK_HOME only).
@@ -62,54 +52,17 @@ pub fn sync_workflows_to_agent_profile(
     Ok(())
 }
 
-/// Definition name = file stem (`review-changes.rhai` → `review-changes`).
 pub fn workflow_name_from_file_name(file_name: &str) -> Option<String> {
-    let base = file_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(file_name)
-        .trim();
-    if base.is_empty() || base.starts_with('.') {
-        return None;
+    let base = file_name.rsplit(['/', '\\']).next()?;
+    let (stem, extension) = base.rsplit_once('.')?;
+    if extension.eq_ignore_ascii_case("js") {
+        return javascript::is_valid_name(stem).then(|| stem.to_string());
     }
-    let lower = base.to_ascii_lowercase();
-    if !lower.ends_with(".rhai") {
-        return None;
-    }
-    let stem = &base[..base.len() - ".rhai".len()];
-    let stem = stem.trim();
-    if stem.is_empty() || stem.eq_ignore_ascii_case("readme") {
-        return None;
-    }
-    Some(stem.to_string())
-}
-
-fn scan_workflow_dir(dir: &Path, scope: &str) -> Vec<WorkflowDef> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = match path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(workflow_name_from_file_name)
-        {
-            Some(n) => n,
-            None => continue,
-        };
-        out.push(WorkflowDef {
-            name,
-            path: path.to_string_lossy().to_string(),
-            scope: scope.to_string(),
-        });
-    }
-    out
+    (extension.eq_ignore_ascii_case("rhai")
+        && !stem.eq_ignore_ascii_case("readme")
+        && stem == stem.trim()
+        && is_valid_workflow_name(stem))
+    .then(|| stem.to_string())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -117,101 +70,28 @@ fn scan_workflow_dir(dir: &Path, scope: &str) -> Vec<WorkflowDef> {
 pub struct WorkflowDef {
     pub name: String,
     pub path: String,
-    /// `project` | `user` | `agent_home`
     pub scope: String,
 }
 
-fn sort_workflows(mut items: Vec<WorkflowDef>) -> Vec<WorkflowDef> {
-    items.sort_by(|a, b| {
-        let sa = scope_rank(&a.scope);
-        let sb = scope_rank(&b.scope);
-        sa.cmp(&sb).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
-    });
-    items
-}
-
-fn scope_rank(scope: &str) -> u8 {
-    match scope {
-        "project" => 0,
-        "user" => 1,
-        "agent_home" => 2,
-        _ => 9,
+impl WorkflowDef {
+    fn javascript(&self) -> bool {
+        Path::new(&self.path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("js"))
     }
 }
 
-/// Read-only soft-fail discovery of workflow `.rhai` names.
-///
-/// Scans (in order, de-dup by name case-insensitive, project wins):
-/// - `<project>/.grok/workflows`
-/// - `~/.grok/workflows`
-/// - independent agent-home `workflows/` when different from `~/.grok`
-pub fn discover_workflows(
-    project_path: Option<&str>,
-    session_data_mode: &str,
-) -> DiscoverWorkflowsResult {
-    let home = crate::process_util::user_home();
-    let user_dir = home.join(".grok").join("workflows");
-    let project_dir = project_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|p| PathBuf::from(p).join(".grok").join("workflows"));
-
-    let active_home = crate::paths::resolve_agent_grok_home(session_data_mode);
-    let agent_home_dir = active_home.join("workflows");
-
-    let mut items = Vec::new();
-    if let Some(ref dir) = project_dir {
-        items.extend(scan_workflow_dir(dir, "project"));
-    }
-    items.extend(scan_workflow_dir(&user_dir, "user"));
-    if agent_home_dir != user_dir {
-        for w in scan_workflow_dir(&agent_home_dir, "agent_home") {
-            if !items.iter().any(|e| e.name.eq_ignore_ascii_case(&w.name)) {
-                items.push(w);
-            }
-        }
-    }
-
-    // De-dupe: project > user > agent_home (keep first after sort).
-    items = sort_workflows(items);
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|w| {
-        let key = w.name.to_ascii_lowercase();
-        if seen.contains(&key) {
-            false
-        } else {
-            seen.insert(key);
-            true
-        }
-    });
-
-    DiscoverWorkflowsResult {
-        workflows: items,
-        user_dir: user_dir.to_string_lossy().to_string(),
-        project_dir: project_dir.map(|p| p.to_string_lossy().to_string()),
-        agent_home_dir: if agent_home_dir != user_dir {
-            Some(agent_home_dir.to_string_lossy().to_string())
-        } else {
-            None
-        },
-        create_workflow_skill: home
-            .join(".grok")
-            .join("bundled")
-            .join("skills")
-            .join("create-workflow")
-            .join("SKILL.md")
-            .to_string_lossy()
-            .to_string(),
-    }
+pub fn discover_workflows(project_path: Option<&str>) -> DiscoverWorkflowsResult {
+    let settings = store::load_settings();
+    let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
+    files::Folders::resolve(project_path, &settings.session_data_mode)
+        .list(files::uses_javascript(probe.version.as_deref()))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverWorkflowsResult {
+    pub javascript: bool,
     pub workflows: Vec<WorkflowDef>,
     pub user_dir: String,
     pub project_dir: Option<String>,
@@ -238,7 +118,7 @@ pub const WORKFLOW_NAME_MAX_LEN: usize = 96;
 pub struct WorkflowRunResult {
     pub ok: bool,
     /// `ok` | `invalid_name` | `cli_missing` | `timeout` | `spawn_failed` |
-    /// `empty` | `nonzero_exit` | `soft_fail`
+    /// `empty` | `nonzero_exit` | `soft_fail` | `invalid_metadata` | `session_required`
     pub reason: String,
     pub workflow_name: String,
     /// `validate` | `launch`
@@ -249,7 +129,7 @@ pub struct WorkflowRunResult {
     pub duration_ms: u64,
     pub cli_path: Option<String>,
     pub cli_version: Option<String>,
-    /// Honesty note: no top-level `grok workflow` subcommand; headless path used.
+    /// `local_metadata` or legacy `headless_workflow_tool`.
     pub invoke_path: String,
 }
 
@@ -376,82 +256,22 @@ pub struct WorkflowCreateResult {
     pub overwritten: bool,
 }
 
-/// Resolve writable workflows directory for create scope.
-///
-/// - `user` → `~/.grok/workflows` (matches discovery + create-workflow skill)
-/// - `project` → `{project}/.grok/workflows`
-fn resolve_create_workflows_dir(
-    scope: &str,
-    project_path: Option<&str>,
-) -> Result<(PathBuf, String), String> {
-    let scope = scope.trim().to_ascii_lowercase();
-    match scope.as_str() {
-        "user" | "" => {
-            let home = crate::process_util::user_home();
-            Ok((home.join(".grok").join("workflows"), "user".into()))
-        }
-        "project" => {
-            let proj = project_path
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "project path required for project scope".to_string())?;
-            if proj.contains('\0') {
-                return Err("invalid project path".into());
-            }
-            let root = PathBuf::from(proj);
-            if root
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err("invalid project path".into());
-            }
-            Ok((root.join(".grok").join("workflows"), "project".into()))
-        }
-        other => Err(format!("unknown workflow scope: {other}")),
-    }
-}
-
-/// Create `{name}.rhai` under the scoped workflows dir. Path-scoped only.
-/// Rejects overwrite unless `force` is true. Soft soft-fail via Result.
 pub fn create_workflow_template(
     name: &str,
     scope: &str,
     project_path: Option<&str>,
     force: bool,
+    expected_path: Option<&str>,
 ) -> Result<WorkflowCreateResult, String> {
-    let stem = sanitize_workflow_name(name)?;
-    let (dir, scope_label) = resolve_create_workflows_dir(scope, project_path)?;
-    let path = dir.join(format!("{stem}.rhai"));
-
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("path not allowed: traversal".into());
-    }
-    if path.parent() != Some(dir.as_path()) {
-        return Err("path not allowed: outside workflows directory".into());
-    }
-
-    let exists = path.is_file();
-    if exists && !force {
-        return Err(format!(
-            "workflow already exists: {} (pass force to overwrite)",
-            path.display()
-        ));
-    }
-
-    fs::create_dir_all(&dir).map_err(|e| format!("could not create workflows dir: {e}"))?;
-    let body = default_workflow_template(&stem)?;
-    fs::write(&path, body.as_bytes()).map_err(|e| format!("could not write workflow file: {e}"))?;
-
-    Ok(WorkflowCreateResult {
-        name: stem,
-        path: path.display().to_string(),
-        scope: scope_label,
-        created: !exists,
-        overwritten: exists && force,
-    })
+    let settings = store::load_settings();
+    let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
+    files::Folders::resolve(project_path, &settings.session_data_mode).create(
+        name,
+        scope,
+        files::uses_javascript(probe.version.as_deref()),
+        force,
+        expected_path,
+    )
 }
 
 /// Normalize run mode; unknown → `validate` (safest Settings path).
@@ -583,14 +403,7 @@ fn wait_thread<T: Send + 'static>(
 /// Tauri event for progressive workflow headless output (Settings live log).
 pub const WORKFLOW_RUN_PROGRESS_EVENT: &str = "workflows://run-progress";
 
-/// Soft-fail headless invoke of a registered workflow by name.
-///
-/// Probe note: Grok Build has no `workflow` subcommand; the App uses short
-/// headless `grok -p` and asks the agent to call the `workflow` tool once.
-/// Default mode is `validate` (`validate_only: true` smoke). Never panics.
-///
-/// When `app` is provided, emits line-level progress on
-/// [`WORKFLOW_RUN_PROGRESS_EVENT`] so Settings can show a live log.
+/// Check JavaScript metadata locally or invoke a legacy Rhai workflow by name.
 #[allow(dead_code)]
 pub fn run_workflow(
     name: &str,
@@ -639,6 +452,48 @@ fn emit_workflow_progress(
     );
 }
 
+fn local_workflow_result(
+    name: &str,
+    mode: &str,
+    definition: Option<&WorkflowDef>,
+    started: Instant,
+) -> WorkflowRunResult {
+    let reason = if mode == "launch" {
+        "session_required"
+    } else if definition
+        .is_some_and(|d| d.javascript() && javascript::valid_metadata(Path::new(&d.path), name))
+    {
+        "ok"
+    } else {
+        "invalid_metadata"
+    };
+    WorkflowRunResult {
+        ok: reason == "ok",
+        reason: reason.into(),
+        workflow_name: name.into(),
+        mode: mode.into(),
+        log: None,
+        truncated: false,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cli_path: None,
+        cli_version: None,
+        invoke_path: "local_metadata".into(),
+    }
+}
+
+/// A local check stays local even if Settings is stale and the CLI was
+/// downgraded. Do not even probe a CLI binary for an explicit metadata request.
+fn legacy_cli(
+    mode: Option<&str>,
+    probe: impl FnOnce() -> cli_probe::CliProbeResult,
+) -> Option<cli_probe::CliProbeResult> {
+    if mode.is_some_and(|s| s.trim().eq_ignore_ascii_case("metadata")) {
+        return None;
+    }
+    let cli = probe();
+    (!files::uses_javascript(cli.version.as_deref())).then_some(cli)
+}
+
 fn run_workflow_inner(
     app: Option<&tauri::AppHandle>,
     name: &str,
@@ -650,7 +505,11 @@ fn run_workflow_inner(
     let mode_s = normalize_run_mode(mode.unwrap_or("validate"));
     let name_trim = name.trim();
 
+    let metadata_only = mode.is_some_and(|s| s.trim().eq_ignore_ascii_case("metadata"));
     if !is_valid_workflow_name(name_trim) {
+        if metadata_only {
+            return local_workflow_result(name_trim, mode_s, None, started);
+        }
         return run_soft_fail(
             "invalid_name",
             name_trim,
@@ -664,7 +523,22 @@ fn run_workflow_inner(
     }
 
     let settings = store::load_settings();
-    let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
+    let folders = files::Folders::resolve(project_path, &settings.session_data_mode);
+    // If the supplied project is no longer trusted, discovery still shows
+    // user modules. Allow their local checks without running a CLI elsewhere.
+    let legacy = if project_path.is_some_and(|p| !p.trim().is_empty()) && folders.project.is_none()
+    {
+        None
+    } else {
+        legacy_cli(mode, || {
+            cli_probe::probe_cli(settings.manual_cli_path.as_deref())
+        })
+    };
+    let defs = folders.definitions(legacy.is_none());
+    let definition = defs.iter().find(|d| d.name == name_trim);
+    let Some(probe) = legacy.filter(|_| definition.is_some()) else {
+        return local_workflow_result(name_trim, mode_s, definition, started);
+    };
     if !probe.found {
         return run_soft_fail(
             "cli_missing",
@@ -698,12 +572,7 @@ fn run_workflow_inner(
     let args = workflow_run_args(&prompt, mode_s);
     let timeout = Duration::from_millis(clamp_timeout_ms(timeout_ms, mode_s));
 
-    let cwd = project_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+    let cwd = folders.project.unwrap_or_else(std::env::temp_dir);
 
     emit_workflow_progress(
         app,
@@ -720,7 +589,7 @@ fn run_workflow_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process_util::apply_cli_env_std(&mut cmd);
-    let grok_home = crate::paths::resolve_agent_grok_home(&settings.session_data_mode);
+    let grok_home = folders.home;
     let _ = std::fs::create_dir_all(&grok_home);
     cmd.env("GROK_HOME", &grok_home);
     if settings.session_data_mode != "shared" {
@@ -1003,21 +872,25 @@ mod tests {
 
     #[test]
     fn create_workflow_template_project_idempotent() {
-        let tmp = std::env::temp_dir().join(format!("grok-wf-create-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let r1 = create_workflow_template("demo-wf", "project", Some(tmp.to_str().unwrap()), false)
+        let tmp = tempfile::tempdir().unwrap();
+        let folders = files::Folders {
+            home: tmp.path().join("home"),
+            project: Some(tmp.path().to_path_buf()),
+        };
+        let r1 = folders
+            .create("demo-wf", "project", false, false, None)
             .unwrap();
         assert!(r1.created);
         assert!(!r1.overwritten);
         assert!(Path::new(&r1.path).is_file());
-        let err =
-            create_workflow_template("demo-wf", "project", Some(tmp.to_str().unwrap()), false);
-        assert!(err.is_err());
-        let r2 = create_workflow_template("demo-wf", "project", Some(tmp.to_str().unwrap()), true)
+        assert!(r1.path.ends_with(".rhai"));
+        assert!(folders
+            .create("demo-wf", "project", false, false, None)
+            .is_err());
+        let r2 = folders
+            .create("demo-wf", "project", false, true, Some(&r1.path))
             .unwrap();
         assert!(r2.overwritten);
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1045,6 +918,17 @@ mod tests {
         assert!(a.contains(&"4".into()));
         let b = workflow_run_args("hello", "launch");
         assert!(b.contains(&"8".into()));
+    }
+
+    #[test]
+    fn explicit_metadata_cannot_fall_back_to_a_legacy_cli() {
+        for request in ["metadata", " Metadata "] {
+            assert!(legacy_cli(Some(request), || panic!("local check probed CLI")).is_none());
+            let bad_name = run_workflow("../escape", None, Some(request), None);
+            assert_eq!(bad_name.invoke_path, "local_metadata");
+            assert_eq!(bad_name.reason, "invalid_metadata");
+            assert_eq!(bad_name.mode, "validate");
+        }
     }
 
     #[test]

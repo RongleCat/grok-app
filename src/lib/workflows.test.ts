@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { workflowsCreate, workflowsList, workflowsRun } from "./api/agents";
+import { invoke } from "./api/host";
 import {
   WORKFLOWS_ENABLED_CONFIG_KEY,
   WORKFLOW_RUN_LOG_MAX_CHARS,
@@ -9,6 +11,7 @@ import {
   formatWorkflowRunElapsed,
   formatWorkflowRunStatusLine,
   grokHomeFromUserHome,
+  isValidJavascriptWorkflowName,
   isValidWorkflowName,
   isWorkflowDefinitionFileName,
   isWorkflowRunOk,
@@ -29,6 +32,8 @@ import {
   workflowsEnabledEqual,
 } from "./workflows";
 
+vi.mock("./api/host", () => ({ invoke: vi.fn() }));
+
 describe("normalizeWorkflowsEnabled", () => {
   it("defaults off", () => {
     expect(normalizeWorkflowsEnabled(undefined)).toBe(false);
@@ -45,7 +50,14 @@ describe("normalizeWorkflowsEnabled", () => {
 });
 
 describe("file name filters", () => {
-  it("accepts .rhai only", () => {
+  it("discovers JavaScript by its exact stem and keeps legacy .rhai files", () => {
+    expect(isWorkflowDefinitionFileName("review-changes.js")).toBe(true);
+    expect(workflowNameFromFileName("C:\\repo\\workflows\\issue-42.js")).toBe("issue-42");
+    expect(workflowNameFromFileName("Review_Changes.js")).toBeNull();
+    expect(workflowNameFromFileName("try--again.js")).toBeNull();
+    expect(workflowNameFromFileName("deep-research.js")).toBeNull();
+    expect(workflowNameFromFileName("review.js.map")).toBeNull();
+    expect(workflowNameFromFileName("review with spaces.rhai")).toBeNull();
     expect(isWorkflowDefinitionFileName("review-changes.rhai")).toBe(true);
     expect(isWorkflowDefinitionFileName("Foo.RHAI")).toBe(true);
     expect(isWorkflowDefinitionFileName("notes.md")).toBe(false);
@@ -74,6 +86,8 @@ describe("file name filters", () => {
         ".x.rhai",
       ]),
     ).toEqual(["a", "b"]);
+    expect(workflowNamesFromFileList(["REVIEW.rhai", "review.js", "a.js"]))
+      .toEqual(["a", "review"]);
   });
 });
 
@@ -93,6 +107,29 @@ describe("paths", () => {
 });
 
 describe("collectWorkflowDefs", () => {
+  it("prefers JS within each scope in either listing order", () => {
+    for (const files of [["REVIEW.rhai", "review.js"], ["review.js", "REVIEW.rhai"]]) {
+      const rows = collectWorkflowDefs({
+        userDir: "C:\\agent-home\\workflows",
+        userFiles: files,
+      });
+      expect(rows).toEqual([{
+        name: "review",
+        scope: "user",
+        path: "C:\\agent-home\\workflows\\review.js",
+      }]);
+      expect(collectWorkflowDefs({ userFiles: files, javascript: false }))
+        .toEqual([{ name: "REVIEW", scope: "user", path: "REVIEW.rhai" }]);
+    }
+  });
+
+  it("keeps a project workflow ahead of a JS file in the user scope", () => {
+    expect(collectWorkflowDefs({
+      projectFiles: ["review.rhai"],
+      userFiles: ["review.js"],
+    })).toEqual([{ name: "review", path: "review.rhai", scope: "project" }]);
+  });
+
   it("prefers project over user on name clash", () => {
     const rows = collectWorkflowDefs({
       projectFiles: ["review.rhai"],
@@ -127,6 +164,28 @@ describe("display helpers", () => {
 });
 
 describe("workflow run helpers", () => {
+  it("keeps legacy command names distinct from canonical JS names", () => {
+    expect(isValidJavascriptWorkflowName("123-abc")).toBe(true);
+    expect(isValidJavascriptWorkflowName("9".repeat(64))).toBe(true);
+    for (const name of ["Foo_Bar1", "abc-", "one--two", "9".repeat(65)]) {
+      expect(isValidJavascriptWorkflowName(name)).toBe(false);
+      expect(isValidWorkflowName(name)).toBe(true);
+    }
+  });
+
+  it("keeps metadata errors instead of reporting a missing headless log", () => {
+    for (const reason of ["invalid_metadata", "session_required"]) {
+      expect(workflowRunReasonKey(reason)).toBe(reason);
+      expect(resolveWorkflowRunHonestyNote({
+        busy: false, ok: false, reason, sessionDataMode: "shared",
+      }).kind).toBe("none");
+    }
+    expect(resolveWorkflowRunHonestyNote({
+      busy: false, ok: false, reason: "invalid_name",
+      invokePath: "local_metadata", sessionDataMode: "shared",
+    }).kind).toBe("none");
+  });
+
   it("validates names", () => {
     expect(isValidWorkflowName("review-changes")).toBe(true);
     expect(isValidWorkflowName("Foo_Bar1")).toBe(true);
@@ -138,6 +197,8 @@ describe("workflow run helpers", () => {
   });
 
   it("normalizes run mode", () => {
+    expect(normalizeWorkflowRunMode("metadata")).toBe("metadata");
+    expect(buildWorkflowRunPrompt("review", "metadata")).toBe("");
     expect(normalizeWorkflowRunMode(undefined)).toBe("validate");
     expect(normalizeWorkflowRunMode("validate")).toBe("validate");
     expect(normalizeWorkflowRunMode("launch")).toBe("launch");
@@ -208,6 +269,46 @@ describe("workflow run helpers", () => {
     expect(log).toContain("[stderr] warn");
     expect(formatWorkflowRunElapsed(1500)).toBe("1s");
     expect(formatWorkflowRunElapsed(65_000)).toBe("1m 05s");
+  });
+});
+
+describe("workflow host protocol", () => {
+  it("forwards the host generation, previewed destination and local check mode", async () => {
+    const host = vi.mocked(invoke);
+    const discovery = {
+      workflows: [], javascript: true,
+      userDir: "/alternate/workflows", projectDir: "/repo/.grok/workflows",
+    };
+    host.mockResolvedValueOnce(discovery);
+    expect(await workflowsList("/repo/src")).toEqual(discovery);
+    await workflowsCreate({
+      name: "review", scope: "project", projectPath: "/repo/src",
+      expectedPath: "/repo/.grok/workflows/review.js",
+    });
+    expect(host).toHaveBeenLastCalledWith("workflows_create", {
+      name: "review", scope: "project", projectPath: "/repo/src",
+      force: false, expectedPath: "/repo/.grok/workflows/review.js",
+    });
+    const result = {
+      ok: false, reason: "invalid_metadata", workflowName: "review",
+      mode: "metadata", invokePath: "local_metadata",
+    };
+    host.mockResolvedValueOnce(result);
+    expect(await workflowsRun({ name: "review", mode: "metadata" })).toEqual(result);
+    expect(host).toHaveBeenLastCalledWith("workflows_run", {
+      name: "review", mode: "metadata", projectPath: null, timeoutMs: null,
+    });
+  });
+
+  it("preserves legacy validate and launch requests", async () => {
+    await workflowsRun({ name: "Review_1" });
+    expect(invoke).toHaveBeenLastCalledWith("workflows_run", {
+      name: "Review_1", mode: "validate", projectPath: null, timeoutMs: null,
+    });
+    await workflowsRun({ name: "Review_1", mode: "launch", timeoutMs: 1000 });
+    expect(invoke).toHaveBeenLastCalledWith("workflows_run", {
+      name: "Review_1", mode: "launch", projectPath: null, timeoutMs: 1000,
+    });
   });
 });
 

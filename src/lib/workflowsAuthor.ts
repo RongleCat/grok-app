@@ -1,18 +1,18 @@
 /**
  * Workflows author experience — pure helpers (template scaffold + run history).
  *
- * App surfaces: Settings list/create-from-template/smoke-run only.
- * Full authoring remains the create-workflow skill (`/create-workflow`).
- * No visual graph editor.
+ * Settings previews the host's template and resolved directory. New JavaScript
+ * workflows run in a session. History here belongs to legacy headless runs.
  */
 
+import javascriptTemplate from "../../src-tauri/src/agent_workflows/template.js.txt?raw";
 import {
   CREATE_WORKFLOW_SKILL_SEGMENTS,
   WORKFLOW_NAME_MAX_LEN,
   grokHomeFromUserHome,
+  isValidJavascriptWorkflowName,
   isValidWorkflowName,
   prepareWorkflowRunLogForDisplay,
-  resolveWorkflowDirs,
   type WorkflowRunMode,
   type WorkflowScope,
 } from "./workflows";
@@ -21,16 +21,28 @@ import {
 
 /**
  * Sanitize a raw name into a safe workflow filename stem.
- * Allows alnum, dash, underscore; normalizes spaces/junk; returns null when invalid.
+ * Match the host's canonical JavaScript spelling and retain 0.x/1.x Rhai names.
  */
 export function sanitizeWorkflowName(
   raw: string | null | undefined,
+  javascript = true,
 ): string | null {
   let s = (raw ?? "").trim();
   if (!s) return null;
 
   // Refuse path-like input before normalizing (never turn `../evil` into `evil`).
   if (s.includes("..") || s.includes("/") || s.includes("\\")) return null;
+
+  if (javascript) {
+    // Reject non-ASCII letters before case folding to avoid aliases such as K → k.
+    if (/[^A-Za-z0-9\s._-]/.test(s)) return null;
+    const stem = s
+      .replace(/\.(?:js|rhai)$/i, "")
+      .toLowerCase()
+      .replace(/[\s._-]+/g, "-")
+      .replace(/^-|-$/g, "");
+    return isValidJavascriptWorkflowName(stem) ? stem : null;
+  }
 
   // Strip extension if the user typed `foo.rhai`.
   s = s.replace(/\.rhai$/i, "").trim();
@@ -47,15 +59,14 @@ export function sanitizeWorkflowName(
   return s;
 }
 
-/**
- * Minimal valid-ish Rhai scaffold with pure-literal `let meta`.
- * Honest comments: full authoring is the create-workflow skill; App lists/runs only.
- * Keep short — not a fake multi-agent pipeline.
- */
-export function defaultWorkflowTemplate(name: string): string {
+/** Match the template written by the host, including the leading JS metadata. */
+export function defaultWorkflowTemplate(name: string, javascript = true): string {
   const safe =
-    sanitizeWorkflowName(name) ??
-    (isValidWorkflowName(name) ? name.trim() : "my-workflow");
+    sanitizeWorkflowName(name, javascript) ??
+    (!javascript && isValidWorkflowName(name) ? name.trim() : "my-workflow");
+  if (javascript) {
+    return javascriptTemplate.replace("__WORKFLOW_NAME__", safe);
+  }
   return [
     `// Workflow scaffold: ${safe}`,
     `// Full authoring: create-workflow skill (/create-workflow) or edit this .rhai.`,
@@ -102,8 +113,7 @@ export type PlanCreateWorkflowResult = {
 
 function joinDirFile(dir: string, fileName: string): string {
   const base = dir.replace(/[/\\]+$/g, "");
-  if (!base) return fileName;
-  const sep = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
   return `${base}${sep}${fileName}`;
 }
 
@@ -115,6 +125,9 @@ function joinDirFile(dir: string, fileName: string): string {
 export function planCreateWorkflow(opts: {
   name: string;
   scope: WorkflowCreateScope | string;
+  javascript?: boolean;
+  userDir?: string | null;
+  projectDir?: string | null;
   projectPath?: string | null;
   userHome?: string | null;
   /** When false, plan still returns paths but marks hostOnly (browser preview). */
@@ -125,7 +138,8 @@ export function planCreateWorkflow(opts: {
     .toLowerCase();
   const scope: WorkflowCreateScope =
     scopeRaw === "project" ? "project" : "user";
-  const name = sanitizeWorkflowName(opts.name);
+  const javascript = opts.javascript !== false;
+  const name = sanitizeWorkflowName(opts.name, javascript);
   const isDesktop = opts.isDesktop !== false;
 
   if (!name) {
@@ -141,58 +155,34 @@ export function planCreateWorkflow(opts: {
     };
   }
 
-  const fileName = `${name}.rhai`;
-
-  if (scope === "project") {
-    const proj = (opts.projectPath ?? "").trim().replace(/[/\\]+$/g, "");
-    if (!proj) {
-      return {
-        ok: false,
-        reason: "no_project",
-        name,
-        scope,
-        dir: null,
-        path: null,
-        fileName,
-        hostOnly: !isDesktop,
-      };
-    }
-    const dir = joinDirFile(joinDirFile(proj, ".grok"), "workflows");
-    return {
-      ok: isDesktop,
-      reason: isDesktop ? "ok" : "host_only",
-      name,
-      scope,
-      dir,
-      path: joinDirFile(dir, fileName),
-      fileName,
-      hostOnly: !isDesktop,
-    };
+  const fileName = `${name}.${javascript ? "js" : "rhai"}`;
+  // The host knows the active GROK_HOME and repository root. The workbench
+  // may be in a nested folder or using an independent home.
+  const resolved = scope === "project" ? opts.projectDir : opts.userDir;
+  let dir = resolved?.trim().replace(/[/\\]+$/g, "");
+  if (!dir) {
+    const root = (scope === "project" ? opts.projectPath : opts.userHome)?.trim();
+    if (root) dir = joinDirFile(joinDirFile(root, ".grok"), "workflows");
   }
-
-  // user scope
-  const home = (opts.userHome ?? "").trim().replace(/[/\\]+$/g, "");
-  if (!home) {
-    // Without a home path we cannot plan an absolute write target.
+  if (!dir) {
     return {
       ok: false,
-      reason: "host_only",
+      reason: scope === "project" ? "no_project" : "host_only",
       name,
       scope,
       dir: null,
       path: null,
       fileName,
-      hostOnly: true,
+      hostOnly: scope === "user" || !isDesktop,
     };
   }
-  const dirs = resolveWorkflowDirs(home, null);
   return {
     ok: isDesktop,
     reason: isDesktop ? "ok" : "host_only",
     name,
     scope,
-    dir: dirs.user,
-    path: joinDirFile(dirs.user, fileName),
+    dir,
+    path: joinDirFile(dir, fileName),
     fileName,
     hostOnly: !isDesktop,
   };

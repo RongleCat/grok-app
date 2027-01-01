@@ -138,6 +138,29 @@ describe("settingsCatalog", () => {
     expect(find("后台等待")).toContain("settings-anchor-backgroundWait");
   });
 
+  it("routes former advanced keys to their single editable setting", () => {
+    for (const [query, id] of [
+      ["workflows_enabled", "runtime.workflows"],
+      ["[workflows] enabled", "runtime.workflows"],
+      ["工作流", "runtime.workflows"],
+      ["auto_wake", "general.autoWake"],
+      ["auto_wake_enabled", "general.autoWake"],
+      ["自動喚醒", "general.autoWake"],
+      ["two_pass_compaction_enabled", "general.twoPassCompaction"],
+      ["two_pass_compaction", "general.twoPassCompaction"],
+      ["两遍压缩", "general.twoPassCompaction"],
+      ["[subagents] enabled", "general.subagents"],
+      ["[memory] enabled", "general.experimentalMemory"],
+      ["features.codebase_indexing", "general.codebaseIndexing"],
+    ] as const) {
+      const entries = searchSettingsEntries(query, createT("zh"), createT("en")).map(({ entry }) => entry);
+      expect(entries[0]?.id, query).toBe(id);
+      expect(entries.some(e => e.id === "general.configTomlEdit"), query).toBe(false);
+    }
+    const [advanced] = searchSettingsEntries("general.configTomlEdit", createT("en"));
+    expect(advanced?.entry.anchorId).toBe("settings-anchor-configTomlEdit");
+  });
+
   it("puts the named setting before related help text when pressing Enter", () => {
     for (const [query, id] of [
       ["子代理", "general.subagents"],

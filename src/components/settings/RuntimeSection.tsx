@@ -21,7 +21,7 @@ import { CliRepairPanel } from "@/components/CliRepairPanel";
 import { CostRollupPanel } from "@/components/CostRollupPanel";
 import { StreamingMessagesJsonPanel } from "@/components/StreamingMessagesJsonPanel";
 import { StreamingAcpNdjsonPanel } from "@/components/StreamingAcpNdjsonPanel";
-import { WorkflowsDiscoveryBlock } from "@/components/WorkflowsSettingsBlock";
+import { WorkflowSettingsRow } from "./WorkflowSettingsRow";
 import { resolvePartialStreamBanner } from "@/lib/partialStreamHonesty";
 import {
   isValidProxyUrl,
@@ -83,7 +83,6 @@ export function RuntimeSection() {
     onProxyNoProxy,
     onProxyUrl,
     onStreamStallSeconds,
-    onWorkflowsEnabled,
     prHubHighlightPr,
     projectPath,
     proxyMode,
@@ -93,12 +92,10 @@ export function RuntimeSection() {
     sandboxProfile,
     sectionNav,
     setSectionTab,
-    sessionDataMode,
     showSettingsToast,
     streamStallSeconds,
     t,
     useLeader,
-    workflowsEnabled,
   } = s;
 
   return (
@@ -653,44 +650,7 @@ export function RuntimeSection() {
             )}
             {activeTab === "tools" && (
               <>
-                {onWorkflowsEnabled ? (
-                  <div
-                    className={
-                      "settings-card" +
-                      rowHighlight("settings-anchor-workflows")
-                    }
-                    id="settings-anchor-workflows"
-                  >
-                    <div className="settings-row">
-                      <div className="settings-row__text">
-                        <div className="settings-row__label">
-                          {t("settings.workflows")}
-                        </div>
-                        <div className="settings-row__desc">
-                          {t("settings.workflowsDesc")}
-                        </div>
-                      </div>
-                      <UiCheck
-                        checked={!!workflowsEnabled}
-                        onChange={() => onWorkflowsEnabled(!workflowsEnabled)}
-                        ariaLabel={t("settings.workflows")}
-                      />
-                    </div>
-                    <div className="settings-row settings-row--stack">
-                      <div className="settings-row__text">
-                        <div className="settings-row__desc">
-                          {t("settings.workflowsHonesty")}
-                        </div>
-                      </div>
-                      <WorkflowsDiscoveryBlock
-                        locale={resolveLocale(locale)}
-                        projectPath={projectPath}
-                        sessionDataMode={sessionDataMode}
-                        showToast={showSettingsToast}
-                      />
-                    </div>
-                  </div>
-                ) : null}
+                <WorkflowSettingsRow />
                 <div
                   className={"settings-card" + rowHighlight("settings-anchor-doctor")}
                   id="settings-anchor-doctor"

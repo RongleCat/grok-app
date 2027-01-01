@@ -115,33 +115,19 @@ pub struct PersonaDefDto {
 
 // from PR #77
 
-/// Read-only soft-fail list of discovered Grok Build workflow scripts
-/// (`~/.grok/workflows` + project `.grok/workflows` + independent agent-home).
-/// Never invents runners; empty dirs return an empty list.
+/// Discover modules at the trusted project root and in the active GROK_HOME.
 #[tauri::command]
 pub async fn workflows_list(
     project_path: Option<String>,
 ) -> Result<crate::agent_workflows::DiscoverWorkflowsResult, String> {
-    let project = project_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-    let mode = store::load_settings_async().await.session_data_mode.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::agent_workflows::discover_workflows(project.as_deref(), &mode)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::agent_workflows::discover_workflows(project_path.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?;
-    Ok(result)
+    .map_err(|e| e.to_string())
 }
 
-/// Soft-fail headless run of a discovered Grok Build workflow by name.
-///
-/// There is no top-level `grok workflow` CLI subcommand; the host spawns a
-/// short `grok -p` that must call the agent `workflow` tool. Default mode is
-/// `validate` (`validate_only: true` smoke). Returns structured ok / reason /
-/// redacted truncated log — never panics on CLI missing / timeout.
+/// Metadata checks stay local. Only 0.x/1.x Rhai scripts run headlessly.
 #[tauri::command]
 pub async fn workflows_run(
     app: tauri::AppHandle,
@@ -173,14 +159,14 @@ pub async fn workflows_run(
     .map_err(|e| format!("workflows_run: {e}"))
 }
 
-/// Create a minimal `.rhai` workflow template under user or project scope.
-/// Path-scoped write; refuses overwrite unless `force`. Soft-fail via Result.
+/// Create a workflow template. Overwrite confirmation binds the destination path.
 #[tauri::command]
 pub async fn workflows_create(
     name: String,
     scope: Option<String>,
     project_path: Option<String>,
     force: Option<bool>,
+    expected_path: Option<String>,
 ) -> Result<crate::agent_workflows::WorkflowCreateResult, String> {
     let scope = scope.unwrap_or_else(|| "user".into());
     let force = force.unwrap_or(false);
@@ -190,6 +176,7 @@ pub async fn workflows_create(
             &scope,
             project_path.as_deref(),
             force,
+            expected_path.as_deref(),
         )
     })
     .await

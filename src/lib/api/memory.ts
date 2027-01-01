@@ -485,13 +485,7 @@ export type AgentConfigEditSnapshot = {
 export type AgentConfigEditPatch = {
   permissionMode?: string | null;
   yolo?: boolean | null;
-  subagentsEnabled?: boolean | null;
-  memoryEnabled?: boolean | null;
-  workflowsEnabled?: boolean | null;
-  autoWakeEnabled?: boolean | null;
-  twoPassCompactionEnabled?: boolean | null;
   lspToolsEnabled?: boolean | null;
-  codebaseIndexing?: boolean | null;
   remoteFetch?: boolean | null;
 };
 
@@ -505,13 +499,7 @@ export async function agentConfigEditSet(
   return invoke<AgentConfigEditSnapshot>("agent_config_edit_set", {
     permissionMode: patch.permissionMode ?? null,
     yolo: patch.yolo ?? null,
-    subagentsEnabled: patch.subagentsEnabled ?? null,
-    memoryEnabled: patch.memoryEnabled ?? null,
-    workflowsEnabled: patch.workflowsEnabled ?? null,
-    autoWakeEnabled: patch.autoWakeEnabled ?? null,
-    twoPassCompactionEnabled: patch.twoPassCompactionEnabled ?? null,
     lspToolsEnabled: patch.lspToolsEnabled ?? null,
-    codebaseIndexing: patch.codebaseIndexing ?? null,
     remoteFetch: patch.remoteFetch ?? null,
   });
 }

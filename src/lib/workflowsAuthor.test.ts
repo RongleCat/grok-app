@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   WORKFLOW_RUN_HISTORY_MAX,
   clearWorkflowRunHistory,
@@ -30,11 +30,33 @@ function memStorage(seed?: string): WorkflowRunHistoryStorage {
 }
 
 describe("sanitizeWorkflowName", () => {
-  it("accepts alnum dash underscore", () => {
+  it("canonicalizes JavaScript names, including pasted extensions", () => {
     expect(sanitizeWorkflowName("review-changes")).toBe("review-changes");
-    expect(sanitizeWorkflowName("Foo_Bar1")).toBe("Foo_Bar1");
+    expect(sanitizeWorkflowName("Foo_Bar1")).toBe("foo-bar1");
+    expect(sanitizeWorkflowName(" --My..Task.js")).toBeNull();
+    expect(sanitizeWorkflowName(" --My. _--Task___99.JS ")).toBe("my-task-99");
     expect(sanitizeWorkflowName("  my workflow  ")).toBe("my-workflow");
     expect(sanitizeWorkflowName("find.flaky.rhai")).toBe("find-flaky");
+    expect(sanitizeWorkflowName("a".repeat(64) + ".js")).toBe("a".repeat(64));
+    expect(sanitizeWorkflowName("a".repeat(65))).toBeNull();
+  });
+
+  it("keeps legacy case, underscores and longer Rhai stems", () => {
+    expect(sanitizeWorkflowName("Foo_Bar1", false)).toBe("Foo_Bar1");
+    expect(sanitizeWorkflowName("find.flaky.rhai", false)).toBe("find-flaky");
+    expect(sanitizeWorkflowName("A".repeat(96), false)).toBe("A".repeat(96));
+    expect(sanitizeWorkflowName("A".repeat(97), false)).toBeNull();
+    expect(sanitizeWorkflowName("../evil", false)).toBeNull();
+    expect(sanitizeWorkflowName("README", false)).toBeNull();
+  });
+
+  it.each([
+    "review/changes", "review\\changes", "C:review", "abc!", "aK", "审查",
+    "README.js", "Deep Research", "workflow", "workflows", "create_workflow",
+    "migrate-workflow", "list", "runs", "stop", "resume", "CON", "PRN",
+    "aux.js", "nul", "com1", "LPT9.rhai",
+  ])("rejects an unsafe or reserved JS name %s", (name) => {
+    expect(sanitizeWorkflowName(name)).toBeNull();
   });
 
   it("rejects empty, path junk, reserved", () => {
@@ -47,8 +69,33 @@ describe("sanitizeWorkflowName", () => {
 });
 
 describe("defaultWorkflowTemplate", () => {
-  it("emits pure-literal meta and honest comments", () => {
-    const body = defaultWorkflowTemplate("review-changes");
+  it("emits a loadable JS module with metadata, one read-only agent and failure reporting", async () => {
+    const body = defaultWorkflowTemplate("Review_Changes.js");
+    expect(body).toMatch(/^\/\*\*\n \* ---\n \* name: review-changes\n \* description: .+\n \* phase: Inspect -- .+\n \* ---\n \*\//);
+    const agent = vi.fn().mockReturnValueOnce({
+      wait: async () => ({ status: "completed", text: "index.ts" }),
+    }).mockReturnValueOnce({
+      wait: async () => ({ status: "failed", text: "no files" }),
+    });
+    vi.stubGlobal("host", { agent });
+    try {
+      const url = `data:text/javascript,${encodeURIComponent(body)}`;
+      const { default: run } = await import(/* @vite-ignore */ url);
+      expect(agent).not.toHaveBeenCalled();
+      expect(await run(null)).toBe("index.ts");
+      expect(agent).toHaveBeenCalledWith(expect.stringContaining("main entry point"), {
+        label: "Inspect/reader", readonly: true,
+      });
+      expect(await run({ query: "README" })).toContain("failed");
+      expect(agent).toHaveBeenLastCalledWith(expect.stringContaining("README"), expect.anything());
+      expect(agent).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("emits the old pure-literal Rhai scaffold only on request", () => {
+    const body = defaultWorkflowTemplate("review-changes", false);
     expect(body).toContain('name: "review-changes"');
     expect(body).toMatch(/let meta = #\{/);
     expect(body).toContain("create-workflow");
@@ -60,8 +107,37 @@ describe("defaultWorkflowTemplate", () => {
 });
 
 describe("planCreateWorkflow", () => {
-  it("plans user path", () => {
+  it("uses the host's active home and repository root before fallback paths", () => {
+    const opts = {
+      name: "Review Changes", userHome: "/Users/me", projectPath: "/repo/packages/app",
+      userDir: "D:\\Grok Data\\workflows\\", projectDir: "/repo/.grok/workflows/",
+    };
+    expect(planCreateWorkflow({ ...opts, scope: "user" })).toMatchObject({
+      ok: true, path: "D:\\Grok Data\\workflows\\review-changes.js",
+      fileName: "review-changes.js", name: "review-changes",
+    });
+    expect(planCreateWorkflow({ ...opts, scope: "project" }).path).toBe(
+      "/repo/.grok/workflows/review-changes.js",
+    );
+    expect(planCreateWorkflow({ name: "Read", scope: "user", userDir: "/active/workflows" }).path)
+      .toBe("/active/workflows/read.js");
+  });
+
+  it("uses JS when no explicit legacy generation is present", () => {
+    expect(planCreateWorkflow({
+      scope: "user", userHome: "/Users/me", name: "Review_1.rhai",
+    }).path).toBe("/Users/me/.grok/workflows/review-1.js");
+    expect(planCreateWorkflow({
+      scope: "project", projectPath: "/repo/app", name: "Review_1.js",
+    }).path).toBe("/repo/app/.grok/workflows/review-1.js");
+    expect(planCreateWorkflow({
+      scope: "project", projectPath: "\\\\server\\repo", name: "Review",
+    }).path).toBe("\\\\server\\repo\\.grok\\workflows\\review.js");
+  });
+
+  it("plans legacy user path", () => {
     const p = planCreateWorkflow({
+      javascript: false,
       name: "review-changes",
       scope: "user",
       userHome: "/Users/me",
@@ -72,8 +148,9 @@ describe("planCreateWorkflow", () => {
     expect(p.dir).toBe("/Users/me/.grok/workflows");
   });
 
-  it("plans project path", () => {
+  it("plans legacy project path", () => {
     const p = planCreateWorkflow({
+      javascript: false,
       name: "find-flaky",
       scope: "project",
       projectPath: "/repo/app",
@@ -96,6 +173,7 @@ describe("planCreateWorkflow", () => {
       planCreateWorkflow({ name: "a", scope: "user", userHome: "" }).reason,
     ).toBe("host_only");
     const browser = planCreateWorkflow({
+      javascript: false,
       name: "a",
       scope: "user",
       userHome: "/h",

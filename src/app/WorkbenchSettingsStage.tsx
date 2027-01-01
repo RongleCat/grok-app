@@ -89,13 +89,25 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
     outputMotionEnabled, setOutputMotionEnabled,
   } = p;
 
-  // Profile blur and JSON Apply can arrive in the same click. Each write must
-  // read the preceding write's settings, while its own editor receives errors.
+  // A profile blur and toggle can arrive together. Read the last committed
+  // settings for each change and only update the checkbox after acceptance.
   const agentWrites = useRef(Promise.resolve());
-  const saveAgentSetting = (key: "agentProfilePath" | "agentsJson", value: string) => {
+  const saveAgentSetting = (
+    key: "agentProfilePath" | "agentsJson" | "workflowsEnabled" | "autoWakeEnabled" |
+      "twoPassCompactionEnabled" | "subagentsEnabled" | "experimentalMemory",
+    value: string | boolean,
+  ) => {
     const write = agentWrites.current.then(async () => {
       const settings = await api.settingsGet();
-      await api.settingsSet({ ...settings, [key]: value.trim() });
+      if (key === "workflowsEnabled" && normalizeSessionDataMode(settings.sessionDataMode) !== "independent") {
+        throw new Error("workflows require independent settings");
+      }
+      const saved = await api.settingsSet({
+        ...settings, [key]: typeof value === "string" ? value.trim() : value,
+      });
+      if (typeof value === "boolean" && saved[key] !== value) {
+        throw new Error("agent setting was not applied");
+      }
     });
     agentWrites.current = write.catch(() => {});
     return write;
@@ -421,12 +433,9 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           onAgentsJsonCommit={(v) => saveAgentSetting("agentsJson", v)}
           agentCatalog={agentCatalog}
           experimentalMemory={experimentalMemory}
-          onExperimentalMemory={(v) => {
-          setExperimentalMemory(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, experimentalMemory: v }),
-          );
-          }}
+          onExperimentalMemory={(v) =>
+            saveAgentSetting("experimentalMemory", v).then(() => setExperimentalMemory(v))
+          }
           compactionMode={compactionMode}
           onCompactionMode={(v) => {
           const next = normalizeCompactionMode(v);
@@ -452,12 +461,9 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           );
           }}
           twoPassCompactionEnabled={twoPassCompactionEnabled}
-          onTwoPassCompactionEnabled={(v) => {
-          setTwoPassCompactionEnabled(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, twoPassCompactionEnabled: v }),
-          );
-          }}
+          onTwoPassCompactionEnabled={(v) =>
+            saveAgentSetting("twoPassCompactionEnabled", v).then(() => setTwoPassCompactionEnabled(v))
+          }
           voiceId={voiceId}
           onVoiceId={(v) => {
           const next = (v || "eve").trim() || "eve";
@@ -521,12 +527,9 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           );
           }}
           subagentsEnabled={subagentsEnabled}
-          onSubagentsEnabled={(v) => {
-          setSubagentsEnabled(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, subagentsEnabled: v }),
-          );
-          }}
+          onSubagentsEnabled={(v) =>
+            saveAgentSetting("subagentsEnabled", v).then(() => setSubagentsEnabled(v))
+          }
           subagentWorktreeSnapshotEnabled={subagentWorktreeSnapshotEnabled}
           onSubagentWorktreeSnapshotEnabled={(v) => {
           setSubagentWorktreeSnapshotEnabled(v);
@@ -535,19 +538,13 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           );
           }}
           autoWakeEnabled={autoWakeEnabled}
-          onAutoWakeEnabled={(v) => {
-          setAutoWakeEnabled(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, autoWakeEnabled: v }),
-          );
-          }}
+          onAutoWakeEnabled={(v) =>
+            saveAgentSetting("autoWakeEnabled", v).then(() => setAutoWakeEnabled(v))
+          }
           workflowsEnabled={workflowsEnabled}
-          onWorkflowsEnabled={(v) => {
-          setWorkflowsEnabled(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, workflowsEnabled: v }),
-          );
-          }}
+          onWorkflowsEnabled={(v) =>
+            saveAgentSetting("workflowsEnabled", v).then(() => setWorkflowsEnabled(v))
+          }
           planEnabled={planEnabled}
           onPlanEnabled={(v) => {
           setPlanEnabled(v);

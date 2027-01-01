@@ -1,0 +1,18 @@
+/**
+ * ---
+ * name: __WORKFLOW_NAME__
+ * description: Find the relevant project files and summarize how they work.
+ * phase: Inspect -- Read the project and cite the relevant files
+ * ---
+ */
+
+export default async function inspectProject(args) {
+  const topic = typeof args?.query === "string" && args.query.trim()
+    ? args.query.trim()
+    : "the main entry point";
+  const result = await host.agent(
+    `Read the project files about ${topic}. Summarize what you found with file paths. If nothing matches, say so.`,
+    { label: "Inspect/reader", readonly: true },
+  ).wait();
+  return result.status === "completed" ? result.text : `Reader ${result.status}: ${result.text}`;
+}

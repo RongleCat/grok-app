@@ -1,10 +1,11 @@
 /**
  * Settings → Runtime → Tools: workflows discovery + template create +
  * soft-fail headless run + local recent-run history.
- * No visual workflow editor; author via create-workflow skill / edit `.rhai`.
+ * New CLIs run JavaScript in a session. Older CLIs use the legacy headless tool.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { WorkflowFileActions } from "./settings/WorkflowFileActions";
 import * as api from "@/lib/api";
 import { createT, intlLocale, type Locale, type MessageKey } from "@/i18n";
 import { GlassModal } from "@/components/GlassModal";
@@ -12,7 +13,6 @@ import { Select } from "@/components/Select";
 import {
   WORKFLOW_RUN_PROGRESS_EVENT,
   appendWorkflowRunLiveLog,
-  formatDiscoveredWorkflowNames,
   formatWorkflowRunElapsed,
   formatWorkflowRunStatusLine,
   isValidWorkflowName,
@@ -47,6 +47,8 @@ import {
 const RUN_REASON_KEYS: Record<string, MessageKey> = {
   ok: "settings.workflows.run.reason.ok",
   invalid_name: "settings.workflows.run.reason.invalid_name",
+  invalid_metadata: "settings.workflows.headerInvalid",
+  session_required: "settings.workflows.sessionRequired",
   cli_missing: "settings.workflows.run.reason.cli_missing",
   timeout: "settings.workflows.run.reason.timeout",
   spawn_failed: "settings.workflows.run.reason.spawn_failed",
@@ -67,6 +69,7 @@ export type WorkflowsDiscoveryBlockProps = {
   projectPath?: string | null;
   /** App session data mode — shared never rewrites `~/.grok`. */
   sessionDataMode?: string | null;
+  onBack?: () => void;
   showToast?: (msg: string, ms?: number) => void;
 };
 
@@ -103,13 +106,17 @@ export function WorkflowsDiscoveryBlock({
   locale,
   projectPath,
   sessionDataMode,
+  onBack,
   showToast,
 }: WorkflowsDiscoveryBlockProps) {
   const t = createT(locale);
   const [loading, setLoading] = useState(false);
   const [workflows, setWorkflows] = useState<WorkflowDefLike[]>([]);
   const [skillPath, setSkillPath] = useState<string | null>(null);
-  const [userDir, setUserDir] = useState<string | null>(null);
+  const [discovery, setDiscovery] = useState<Awaited<ReturnType<typeof api.workflowsList>> | null>(null);
+  const userDir = discovery?.userDir?.trim();
+  const javascript = discovery?.javascript !== false;
+  const scan = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [runState, setRunState] = useState<RunState | null>(null);
 
@@ -122,6 +129,7 @@ export function WorkflowsDiscoveryBlock({
   const [overwriteTarget, setOverwriteTarget] = useState<{
     name: string;
     scope: WorkflowCreateScope;
+    expectedPath: string;
   } | null>(null);
 
   // Recent runs
@@ -139,10 +147,12 @@ export function WorkflowsDiscoveryBlock({
       setError(null);
       return;
     }
+    const ticket = ++scan.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.workflowsList(projectPath);
+      if (ticket !== scan.current) return;
       const rows: WorkflowDefLike[] = (res.workflows ?? []).map((w) => ({
         name: w.name,
         path: w.path,
@@ -150,18 +160,21 @@ export function WorkflowsDiscoveryBlock({
       }));
       setWorkflows(rows);
       setSkillPath(res.createWorkflowSkill?.trim() || null);
-      setUserDir(res.userDir?.trim() || null);
+      setDiscovery(res);
     } catch (e) {
-      // Soft-fail: discovery is optional honesty, never block settings.
+      if (ticket !== scan.current) return;
+      setDiscovery(null);
+      setSkillPath(null);
       setWorkflows([]);
       setError(String(e ?? "workflows_list failed"));
     } finally {
-      setLoading(false);
+      if (ticket === scan.current) setLoading(false);
     }
   }, [projectPath]);
 
   useEffect(() => {
     void refresh();
+    return () => { scan.current += 1; };
   }, [refresh]);
 
   useEffect(() => {
@@ -179,7 +192,6 @@ export function WorkflowsDiscoveryBlock({
     };
   }, []);
 
-  const summary = formatDiscoveredWorkflowNames(workflows);
   const scopeLabels: Partial<Record<WorkflowScope, string>> = {
     project: t("settings.workflows.scope.project"),
     user: t("settings.workflows.scope.user"),
@@ -209,30 +221,22 @@ export function WorkflowsDiscoveryBlock({
     [history, historyFilter],
   );
 
-  const namePreview = sanitizeWorkflowName(createName);
-  // `userDir` from host is already `…/.grok/workflows`; plan user scope via
-  // parent of that dir as GROK home (`…/.grok` → user home for resolveWorkflowDirs).
-  const plannedUserHome = (() => {
-    if (!userDir) return null;
-    const trimmed = userDir.replace(/[/\\]+$/g, "");
-    // strip `/workflows` then `/.grok` → user home
-    const withoutWf = trimmed.replace(/[/\\]workflows$/i, "");
-    const withoutGrok = withoutWf.replace(/[/\\]\.grok$/i, "");
-    return withoutGrok || null;
-  })();
+  const canCreateInProject = !!projectPath?.trim() && !!discovery?.projectDir;
   const createPlan = planCreateWorkflow({
     name: createName,
     scope: createScope,
-    projectPath,
-    userHome: plannedUserHome,
+    projectPath: canCreateInProject ? projectPath : null,
+    userDir,
+    projectDir: discovery?.projectDir,
+    javascript,
     isDesktop: api.isTauri(),
   });
 
   const canSubmitCreate =
-    !!namePreview &&
+    !!createPlan.path && !loading && !!discovery &&
     !createBusy &&
     api.isTauri() &&
-    (createScope !== "project" || !!projectPath?.trim());
+    (createScope !== "project" || canCreateInProject);
 
   const openSkill = async () => {
     if (!skillPath) {
@@ -415,13 +419,15 @@ export function WorkflowsDiscoveryBlock({
     name: string;
     scope: WorkflowCreateScope;
     force?: boolean;
+    expectedPath?: string;
   }) => {
     if (!api.isTauri()) {
       setCreateError(t("settings.workflows.create.desktopOnly"));
       return;
     }
-    const stem = sanitizeWorkflowName(opts.name);
-    if (!stem) {
+    const stem = sanitizeWorkflowName(opts.name, javascript);
+    const expectedPath = opts.expectedPath ?? createPlan.path;
+    if (!stem || !expectedPath || expectedPath !== createPlan.path) {
       setCreateError(t("settings.workflows.create.nameInvalid"));
       return;
     }
@@ -437,6 +443,7 @@ export function WorkflowsDiscoveryBlock({
         scope: opts.scope,
         projectPath,
         force: opts.force ?? false,
+        expectedPath,
       });
       setCreateOpen(false);
       setOverwriteTarget(null);
@@ -452,14 +459,17 @@ export function WorkflowsDiscoveryBlock({
         void openInEditor(res.path);
       }
     } catch (e) {
-      const msg = String(e || "");
-      if (/already exists/i.test(msg) && !opts.force) {
-        setOverwriteTarget({ name: stem, scope: opts.scope });
+      if (opts.force) setOverwriteTarget(null);
+      const msg = e instanceof Error ? e.message : String(e || "");
+      if (/^workflow already exists/i.test(msg) && !opts.force) {
+        setOverwriteTarget({ name: stem, scope: opts.scope, expectedPath });
         setCreateError(null);
-      } else if (/invalid|reserved|path|required/i.test(msg)) {
+      } else if (/^(invalid|reserved) workflow name/i.test(msg)) {
         setCreateError(t("settings.workflows.create.nameInvalid"));
       } else {
-        setCreateError(msg || t("settings.workflows.create.error"));
+        setCreateError(t(/name conflict/i.test(msg)
+          ? "ext.skills.feedback.kind.alreadyExists"
+          : "settings.workflows.create.error"));
       }
     } finally {
       setCreateBusy(false);
@@ -541,32 +551,28 @@ export function WorkflowsDiscoveryBlock({
 
   return (
     <div className="settings-workflows-discovery">
-      <div className="settings-row__hint">
-        {loading
-          ? t("settings.workflows.scanning")
-          : summary
-            ? t("settings.workflows.discovered", { names: summary })
-            : listEmpty
-              ? t(
-                  EMPTY_LIST_KEYS[listEmpty.key] ??
-                    "settings.workflows.noneFound",
-                )
-              : t("settings.workflows.noneFound")}
-        {error ? ` · ${t("settings.workflows.scanSoftFail")}` : null}
-      </div>
+      {(loading || !workflows.length) && (
+        <div className="settings-row__hint" role="status">
+          {loading
+            ? t("settings.workflows.scanning")
+            : t(EMPTY_LIST_KEYS[listEmpty?.key ?? "no_workflows"] ?? "settings.workflows.noneFound")}
+        </div>
+      )}
       <div className="settings-row__hint settings-workflows-run-hint">
-        {t("settings.workflows.runHonesty")}
+        {t(javascript ? "settings.workflows.jsHint" : "settings.workflows.runHonesty")}
       </div>
-      <div className="settings-row__hint settings-workflows-run-hint">
-        {t("settings.workflows.authorHint")}
-      </div>
+      {!workflows.length && !loading && (
+        <div className="settings-row__hint settings-workflows-run-hint">
+          {t("settings.workflows.authorHint")}
+        </div>
+      )}
 
-      {workflows.length > 0 ? (
+      {workflows.length > 0 && !loading ? (
         <ul
           className="settings-workflows-list"
           aria-label={t("settings.workflows")}
         >
-          {workflows.slice(0, 24).map((w) => {
+          {workflows.map((w) => {
             const runningThis = anyBusy && runState?.name === w.name;
             return (
               <li key={`${w.scope}:${w.path}`}>
@@ -574,7 +580,7 @@ export function WorkflowsDiscoveryBlock({
                   <button
                     type="button"
                     className="btn btn--ghost btn--sm"
-                    title={w.path}
+                    title={t("settings.workflows.revealTitle") + "\n" + w.path}
                     onClick={() => void revealPath(w.path)}
                   >
                     {w.name}
@@ -588,42 +594,46 @@ export function WorkflowsDiscoveryBlock({
                       type="button"
                       className="btn btn--ghost btn--sm"
                       disabled={anyBusy}
-                      title={t("settings.workflows.revealTitle")}
-                      onClick={() => void revealPath(w.path)}
-                    >
-                      {t("settings.workflows.reveal")}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
-                      disabled={anyBusy}
                       title={t("settings.workflows.openEditorTitle")}
                       onClick={() => void openInEditor(w.path)}
                     >
                       {t("settings.workflows.openEditor")}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
-                      disabled={anyBusy || !isValidWorkflowName(w.name)}
-                      title={t("settings.workflows.run.smokeTitle")}
-                      onClick={() => void runWorkflow(w.name, "validate")}
-                    >
-                      {runningThis && runState?.mode === "validate"
-                        ? t("settings.workflows.run.running")
-                        : t("settings.workflows.run.smoke")}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
-                      disabled={anyBusy || !isValidWorkflowName(w.name)}
-                      title={t("settings.workflows.run.launchTitle")}
-                      onClick={() => void runWorkflow(w.name, "launch")}
-                    >
-                      {runningThis && runState?.mode === "launch"
-                        ? t("settings.workflows.run.running")
-                        : t("settings.workflows.run.launch")}
-                    </button>
+                    {javascript || /\.js$/i.test(w.path) ? (
+                      <WorkflowFileActions
+                        workflow={w}
+                        projectPath={canCreateInProject ? projectPath : null}
+                        locale={locale}
+                        disabled={anyBusy || loading}
+                        onBack={onBack}
+                        showToast={showToast}
+                      />
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          disabled={anyBusy || !isValidWorkflowName(w.name)}
+                          title={t("settings.workflows.run.smokeTitle")}
+                          onClick={() => void runWorkflow(w.name, "validate")}
+                        >
+                          {runningThis && runState?.mode === "validate"
+                            ? t("settings.workflows.run.running")
+                            : t("settings.workflows.run.smoke")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          disabled={anyBusy || !isValidWorkflowName(w.name)}
+                          title={t("settings.workflows.run.launchTitle")}
+                          onClick={() => void runWorkflow(w.name, "launch")}
+                        >
+                          {runningThis && runState?.mode === "launch"
+                            ? t("settings.workflows.run.running")
+                            : t("settings.workflows.run.launch")}
+                        </button>
+                      </>
+                    )}
                   </span>
                 </div>
               </li>
@@ -741,7 +751,7 @@ export function WorkflowsDiscoveryBlock({
       ) : null}
 
       {/* Recent runs */}
-      <div className="settings-workflows-history">
+      {(!javascript || history.length > 0) && <div className="settings-workflows-history">
         <button
           type="button"
           className="btn btn--ghost btn--sm settings-workflows-history__toggle"
@@ -851,11 +861,9 @@ export function WorkflowsDiscoveryBlock({
             )}
           </div>
         ) : null}
-      </div>
+      </div>}
 
-      <div
-        className="settings-row__actions"
-      >
+      <div className="settings-row__actions">
         <button
           type="button"
           className="btn btn--ghost settings-row__action"
@@ -863,7 +871,7 @@ export function WorkflowsDiscoveryBlock({
             setCreateError(null);
             setCreateOpen(true);
           }}
-          disabled={anyBusy || !api.isTauri()}
+          disabled={anyBusy || loading || !discovery || !api.isTauri()}
         >
           {t("settings.workflows.create")}
         </button>
@@ -953,10 +961,10 @@ export function WorkflowsDiscoveryBlock({
               disabled={createBusy}
               autoFocus
             />
-            {namePreview && namePreview !== createName.trim() ? (
+            {createPlan.fileName ? (
               <span className="ext-field-hint">
                 {t("settings.workflows.create.namePreview", {
-                  name: namePreview,
+                  name: createPlan.fileName,
                 })}
               </span>
             ) : null}
@@ -979,13 +987,13 @@ export function WorkflowsDiscoveryBlock({
                 {
                   value: "project",
                   label: t("settings.workflows.scope.project"),
-                  disabled: !projectPath?.trim(),
+                  disabled: !canCreateInProject,
                 },
               ]}
             />
-            {!projectPath?.trim() ? (
+            {!canCreateInProject ? (
               <span className="ext-field-hint">
-                {t("settings.workflows.create.needProjectHint")}
+                {t("dashboard.dispatch.noProject")}
               </span>
             ) : null}
           </label>
@@ -1035,6 +1043,7 @@ export function WorkflowsDiscoveryBlock({
                 void runCreate({
                   name: overwriteTarget.name,
                   scope: overwriteTarget.scope,
+                  expectedPath: overwriteTarget.expectedPath,
                   force: true,
                 });
               }}
@@ -1051,6 +1060,7 @@ export function WorkflowsDiscoveryBlock({
             name: overwriteTarget?.name ?? "",
           })}
         </p>
+        <p className="ext-field-hint">{overwriteTarget?.expectedPath}</p>
       </GlassModal>
 
       {/* Clear history confirm */}

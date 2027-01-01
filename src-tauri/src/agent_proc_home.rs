@@ -88,7 +88,9 @@ fn populate(
     custom_route: bool,
     official_auth: Option<&Path>,
 ) -> Result<(), String> {
-    for name in SHARED_DIR_NAMES {
+    // Make the first workflow created later visible to this live process.
+    // Unlike session data, workflows need no extra sandbox write grant.
+    for name in SHARED_DIR_NAMES.iter().copied().chain(["workflows"]) {
         let path = canonical.join(name);
         if !path.exists() {
             fs::create_dir_all(&path).map_err(|e| format!("create {name}: {e}"))?;
@@ -811,6 +813,10 @@ mod tests {
                     .display()
                     .to_string()
             ));
+            let workflows = canonical.join("workflows");
+            fs::write(workflows.join("late.js"), "export default async () => 1").unwrap();
+            assert!(sealed.join("workflows/late.js").is_file());
+            assert!(!text.contains(&workflows.canonicalize().unwrap().display().to_string()));
             assert!(!canonical.join("sandbox.toml").exists());
 
             #[cfg(unix)]
