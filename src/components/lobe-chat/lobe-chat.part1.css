@@ -551,6 +551,22 @@ html[data-msg-actions="hover"]
   opacity: 0.85;
 }
 
+.lobe-chat-long-reply > .btn {
+  margin-block-start: 6px;
+  margin-inline-end: 6px;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.lobe-chat-long-reply__tail {
+  margin-top: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  user-select: text;
+}
+
 .lobe-chat-reply-length__edit {
   color: var(--text-primary);
   font-weight: 500;

@@ -12,6 +12,7 @@ import { FilePathCard } from "@/components/FilePathCard";
 import { revealInOsLabel } from "@/lib/appPlatform";
 import {
   getCachedSpillPath,
+  longAssistantEnding,
   resolveSpillPath,
   safeSpillFileStem,
   spillCacheKey,
@@ -42,6 +43,10 @@ export function LongAssistantSpillNote({
 }) {
   const tr = useMemo(() => createT(locale), [locale]);
   const settledText = streaming ? null : fullText;
+  const ending = useMemo(
+    () => settledText && !expanded ? longAssistantEnding(settledText) : "",
+    [settledText, expanded],
+  );
   const request = useMemo(() => {
     if (!settledText?.trim()) return null;
     const key = spillCacheKey(messageId ?? "", settledText);
@@ -133,6 +138,7 @@ export function LongAssistantSpillNote({
         <button
           type="button"
           className="btn btn--ghost"
+          aria-expanded={!!expanded}
           onClick={onToggleExpanded}
         >
           {expanded ? tr("chat.longReplyCollapse") : tr("chat.longReplyShowFull")}
@@ -167,6 +173,11 @@ export function LongAssistantSpillNote({
           {tr("chat.longReplyDownload")}
         </button>
       ) : null}
+      {ending && (
+        <div className="lobe-chat-long-reply__tail" data-testid="long-assistant-ending" dir="auto">
+          {ending}
+        </div>
+      )}
     </div>
   );
 }

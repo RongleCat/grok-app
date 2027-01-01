@@ -6,6 +6,7 @@ import {
   getCachedSpillPath,
   hugePlainTextFileName,
   hugePlainTextToFile,
+  longAssistantEnding,
   previewLongAssistant,
   safeSpillFileStem,
   resolveSpillPath,
@@ -59,6 +60,38 @@ describe("longAssistantSpill", () => {
     const preview = previewLongAssistant(src);
     expect(preview.length).toBeLessThanOrEqual(LONG_ASSISTANT_PREVIEW_CHARS + 1);
     expect(preview.length).toBeLessThan(LONG_ASSISTANT_SPILL_CHARS);
+  });
+
+  it("avoids splitting a UTF-16 pair at the head of the preview", () => {
+    expect(previewLongAssistant("甲乙🎉后文", 3)).toBe("甲乙\n");
+  });
+
+  describe("plain-text ending", () => {
+    const log = "Round 1 build log\r\n\r\n```text\r\n" + "构建中\r\n".repeat(20_000);
+    it("keeps only the short conclusion after a huge fenced log", () => {
+      expect(longAssistantEnding(log + "```\r\n\r\nRound 1 ready\r\n   \n")).toBe("Round 1 ready");
+      expect(longAssistantEnding(log + "~~~\n完成\n\n下一步")).toBe("完成\n\n下一步");
+      expect(longAssistantEnding("尚未通过\n" + log + "```\n通过")).toBe("通过");
+      expect(longAssistantEnding("甲".repeat(799) + "🎉" + "\n".repeat(9000))).toBe("🎉");
+    });
+    it("does not duplicate the opening, a closed code block or a whitespace-only ending", () => {
+      expect(longAssistantEnding("简短回复")).toBe("");
+      expect(longAssistantEnding("重复".repeat(5000))).toBe("");
+      expect(longAssistantEnding(log + "```\n  ")).toBe("");
+      expect(longAssistantEnding(log + "```\nRound 1 build log")).toBe("");
+      expect(longAssistantEnding("首段" + "\n ".repeat(9000))).toBe("");
+    });
+    it("keeps at most four lines and avoids partial earlier lines", () => {
+      expect(longAssistantEnding(log + "a\nb\nc\nd\ne")).toBe("b\nc\nd\ne");
+      expect(longAssistantEnding(log + "大".repeat(9000) + "\n✓ 通过")).toBe("✓ 通过");
+    });
+    it("keeps joined emoji intact when a single line needs clipping", () => {
+      const family = "👨‍👩‍👧‍👦";
+      const ending = longAssistantEnding(log + family.repeat(200) + " 完成🎉");
+      expect(ending.length).toBeLessThanOrEqual(350);
+      expect(ending.startsWith("…" + family)).toBe(true);
+      expect(ending.replaceAll(family, "")).toBe("… 完成🎉");
+    });
   });
 
   it("utf8ToBase64 round-trips CJK", () => {

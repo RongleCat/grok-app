@@ -48,6 +48,33 @@ const props = { messageId: "id", fullText: first, locale: "en", streaming: false
 const download = createT("en")("chat.longReplyDownload");
 
 describe("LongAssistantSpillNote", () => {
+  it("shows a safe ending only in the settled, collapsed preview", async () => {
+    const finish = nextWrite();
+    const onToggleExpanded = vi.fn();
+    const lastLine = "<a href='file:///tmp'>完成🎉</a>";
+    const fullText = first + "\n```html\n" + lastLine;
+    const note = { ...props, fullText, onToggleExpanded };
+    const view = render(<LongAssistantSpillNote {...note} streaming />);
+    expect(screen.queryByTestId("long-assistant-ending")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    view.rerender(<LongAssistantSpillNote {...note} />);
+    await finish("reply.txt");
+    const ending = screen.getByTestId("long-assistant-ending");
+    expect(ending.textContent).toBe(lastLine);
+    expect(ending.childElementCount).toBe(0);
+    expect(screen.getByTestId("file").compareDocumentPosition(ending) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(onToggleExpanded).toHaveBeenCalledOnce();
+    view.rerender(<LongAssistantSpillNote {...note} expanded />);
+    expect(screen.getByRole("button", { expanded: true })).toBeTruthy();
+    expect(screen.queryByTestId("long-assistant-ending")).toBeNull();
+    view.rerender(<LongAssistantSpillNote {...note} />);
+    expect(screen.getByTestId("long-assistant-ending").textContent).toBe(lastLine);
+    view.rerender(<LongAssistantSpillNote {...note} streaming />);
+    expect(screen.queryByTestId("long-assistant-ending")).toBeNull();
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it("hides the old file immediately on a same-length edit and saves the exact new reply", async () => {
     const finishFirst = nextWrite();
     const finishSecond = nextWrite();
@@ -117,11 +144,15 @@ describe("LongAssistantSpillNote", () => {
 
   it("keeps download available after a failed write and retries on remount", async () => {
     save.mockRejectedValueOnce(new Error("failed")).mockResolvedValueOnce({ path: "retry.txt" });
-    const view = render(<LongAssistantSpillNote {...props} />);
+    const note = { ...props, fullText: first + "\n完成🎉", onToggleExpanded: vi.fn() };
+    const view = render(<LongAssistantSpillNote {...note} />);
     await act(async () => {});
     expect(screen.getByText(download)).toBeTruthy();
+    expect(screen.getByTestId("long-assistant-ending").textContent).toBe("完成🎉");
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(note.onToggleExpanded).toHaveBeenCalledOnce();
     view.unmount();
-    render(<LongAssistantSpillNote {...props} />);
+    render(<LongAssistantSpillNote {...note} />);
     expect((await screen.findByTestId("file")).textContent).toBe("retry.txt");
     expect(save).toHaveBeenCalledTimes(2);
   });

@@ -348,6 +348,14 @@ Only the debug viewport feature in a disposable home records transfer
 counts, revision flags and read latency. A cold open can supply the first
 verified revision even if a follow-up request arrives before repair ends.
 
+For long output, use `--large-output --turns 100 --inspect-transcript`.
+Each reply is a streamed build log of about 100 KiB. The check verifies
+the entire journal and samples the last line in the viewport. Windows keeps
+large replies folded to bound the Markdown tree. After streaming finishes,
+a short plain-text ending appears below the file card. Check for the saved
+attachment, collapsed state and visible ending without expanding the reply.
+The last ten turns must continue with incremental repair past 8 MiB.
+
 The recovery check verifies the private profile and the browser child of
 its own desktop process before simulating each of two browser exits. In
 a fresh profile it can dismiss the optional product tour using its visible

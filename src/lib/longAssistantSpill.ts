@@ -62,8 +62,44 @@ export function previewLongAssistant(
   if (src.length <= max) return src;
   const slice = src.slice(0, max);
   const nl = slice.lastIndexOf("\n");
-  const cut = nl >= Math.floor(max * 0.6) ? nl : max;
+  let cut = nl >= Math.floor(max * 0.6) ? nl : max;
+  if (/[\uD800-\uDBFF]/.test(src.charAt(cut - 1))) cut--;
   return src.slice(0, cut).trimEnd() + "\n";
+}
+
+/** A bounded plain-text ending below the file card, never another Markdown
+ * parse. Look only at the suffix: a very long fenced log may end with just
+ * one line of useful prose, or with the closing fence and no conclusion. */
+export function longAssistantEnding(src: string): string {
+  const limit = 350;
+  const text = src.trimEnd();
+  const head = previewLongAssistant(src).trimEnd();
+  if (text.length <= head.length) return "";
+  const suffix = text.slice(Math.max(head.length, text.length - limit * 2));
+  const lines = suffix.split(/\r\n?|\n/).slice(-4);
+  let first = lines.length;
+  while (first && !/^\s*(?:`{3,}|~{3,})/.test(lines[first - 1])) first--;
+  let ending = lines.slice(first).join("\n").trim();
+  if (!ending) return "";
+  // Prefer whole lines. If even the last line is huge, keep its last
+  // graphemes (including joined emoji) without segmenting the full reply.
+  let prefix = "";
+  if (ending.length > limit) {
+    const offset = ending.length - limit;
+    const newline = ending.indexOf("\n", offset);
+    if (newline >= 0) {
+      ending = ending.slice(newline + 1).trimStart();
+    } else {
+      const grapheme = new Intl.Segmenter().segment(ending).containing(offset);
+      ending = ending.slice(grapheme ? grapheme.index + grapheme.segment.length : offset + 1);
+      prefix = "…";
+    }
+  }
+  // A short conclusion like “通过” can also occur inside “尚未通过”.
+  const repeated = prefix
+    ? head.includes(ending)
+    : `\n${head.replace(/\r\n?/g, "\n")}\n`.includes(`\n${ending}\n`);
+  return repeated ? "" : prefix + ending;
 }
 
 // Exact text equality, including edits in the middle of a reply. Build this
