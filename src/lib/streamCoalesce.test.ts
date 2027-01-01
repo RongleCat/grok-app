@@ -272,6 +272,8 @@ describe("streamCoalesce", () => {
     expect(toolEventNeedsImmediateFlush("running")).toBe(false);
     expect(toolEventNeedsImmediateFlush("completed")).toBe(true);
     expect(toolEventNeedsImmediateFlush("failed")).toBe(true);
+    expect(toolEventNeedsImmediateFlush("denied")).toBe(true);
+    expect(toolEventNeedsImmediateFlush("rejected")).toBe(true);
     expect(toolEventNeedsImmediateFlush("error")).toBe(true);
     expect(toolEventNeedsImmediateFlush("cancelled")).toBe(true);
   });

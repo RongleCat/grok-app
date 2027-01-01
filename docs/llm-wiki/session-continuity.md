@@ -567,6 +567,13 @@ App history still shows full prior bubbles; the banner signals that **agent cont
 
 ## Agent activity visibility (timeline + honesty)
 
+The app scopes live and saved tool IDs to the owning prompt UUID. ACP and
+approval requests keep the original provider ID. A denial, error or cancellation
+takes precedence over a delayed success for that call. Review follows the same
+decision. When a terminal event goes missing, journal repair updates the row
+and inline segment together only if the same prompt still exists. An older
+turn cannot replace the newer turn's patch for the same path.
+
 Presentation rules (non-intrusive, audited 2026-07; timeline 2026-07-26):
 
 1. **True timeline (while streaming)**: each tool is a `segments` entry (`kind: "tool"`) on the current-turn **assistant**, inserted when `applyToolEvent` fires. UI renders **thought → tool → content** in stream order inside the assistant bubble — not a bottom dump.

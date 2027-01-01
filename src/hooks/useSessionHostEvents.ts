@@ -15,7 +15,7 @@ import type { Project, SessionRow } from "@/lib/app/sidebarModels";
 import type { SessionLiveMap } from "@/lib/sessionLiveStore";
 import type { SessionPlanState } from "@/lib/planSession";
 import type { StopLatchState } from "@/lib/stopLatch";
-import type { SessionFileChange } from "@/lib/sessionChanges";
+import type { SessionChangeEvent, SessionFileChange } from "@/lib/sessionChanges";
 import type { ResourceOpenTarget } from "@/components/resource-viewer/types";
 import type { ReliabilityStallSignal } from "@/lib/reliabilityCenter";
 import type { ProviderRetryStatus } from "@/lib/providerRetryStatusStore";
@@ -49,6 +49,7 @@ import {
   settleStreamingOnHostReady,
   type AskUserPayload,
   type ChatMessage,
+  type MessageToolSegment,
   type GeneratedImagePayload,
   type PermissionPayload,
   type SessionSnapshot,
@@ -460,6 +461,17 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           c.connectingBySessionRef.current.has(id) &&
           !shouldHoldReadyAfterUserStop(c.stopLatchRef.current, id);
 
+        const updateChanges = (sid: string, events: SessionChangeEvent[], transcript: ChatMessage[]) => {
+          if (!events.length) return;
+          c.setSessionChangesById((prev) => {
+            const current = prev[sid] ?? [];
+            const next = events.reduce(
+              (list, event) => mergeSessionChange(list, event, transcript), current,
+            );
+            return next === current ? prev : { ...prev, [sid]: next };
+          });
+        };
+
         const { schedule: scheduleJournalRehydrate, dispose: disposeJournalPoll } =
           createSessionJournalPoll({
             isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid &&
@@ -484,10 +496,11 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 : cached;
               // Empty cache → journal is sole source (openSession may race-write).
               // Non-empty → lift longer journal tails into this session only.
+              const repaired: MessageToolSegment[] = [];
               let next =
                 base.length === 0
                   ? woven
-                  : upgradeMessagesFromJournal(base, woven);
+                  : upgradeMessagesFromJournal(base, woven, repaired);
               // Lift may have filled the queued pending from disk. Settle
               // again so a complete body is frozen and replay cannot append.
               if (clearStreaming) {
@@ -496,6 +509,11 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               c.messagesBySessionRef.current.set(sid, next);
               // patchSession / setMessages both honor session ownership.
               c.patchSessionMessages(sid, () => next);
+              updateChanges(sid, repaired.map((tool) => ({
+                toolCallId: tool.toolCallId, title: tool.title, kind: tool.toolKind,
+                path: tool.path, input: tool.input, updatedAt: tool.completedAt ?? tool.createdAt,
+                status: tool.isError ? "failed" : tool.status,
+              })), next);
               sessionTranscriptStore.confirmJournalSnapshot(sid, next, woven);
               // Journal often holds the full `grok-automation` fence after a
               // truncated stream. Apply must run post-rehydrate for the
@@ -911,11 +929,20 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             else bySid.set(sid, [p]);
           }
           for (const [sid, list] of bySid) {
+            // Only events accepted by the transcript can drive Review or timers.
+            // A queued completion can arrive after a refusal or a rewind.
+            const accepted: HostToolEvent[] = [];
+            let transcript: ChatMessage[] = [];
             c.patchSessionMessages(sid, (prev) => {
               let next = prev;
               for (const p of list) {
-                next = applyToolEvent(next, p);
+                const updated = applyToolEvent(next, p);
+                if (updated === next) continue;
+                accepted.push(p);
+                next = updated;
               }
+              if (!accepted.length) return prev;
+              transcript = next;
               c.setLiveMap((lm) => {
                 let m = projectLiveToolFromMessages(lm, sid, next);
                 m = markSawToolActivity(m, sid);
@@ -923,29 +950,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               });
               return next;
             });
-            c.setSessionChangesById((prev) => {
-              let listChanges = prev[sid] ?? [];
-              let changed = false;
-              for (const p of list) {
-                const next = mergeSessionChange(listChanges, {
-                  toolCallId: p.toolCallId,
-                  title: p.title,
-                  kind: p.kind,
-                  status: p.status,
-                  path: p.path,
-                  input: p.input,
-                  detail: p.detail,
-                  before: p.before,
-                  after: p.after,
-                });
-                if (next !== listChanges) {
-                  listChanges = next;
-                  changed = true;
-                }
-              }
-              if (!changed) return prev;
-              return { ...prev, [sid]: listChanges };
-            });
+            if (!accepted.length) continue;
+            updateChanges(sid, accepted, transcript);
             c.startTurnClock(sid);
             if (sid === c.viewingSessionIdRef.current) {
               // Tool activity counts as progress — clear stall banner (I06).
@@ -953,7 +959,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // #544: CLI rejects Host optionId → turn cancels mid-tool with no
               // turn_error. Surface as local error deck so users see why work
               // stopped after ~1s (not a silent Ready).
-              for (const p of list) {
+              for (const p of accepted) {
                 const st = (p.status || "").toLowerCase();
                 if (st !== "failed" && st !== "error") continue;
                 const blob = `${p.detail || ""}\n${p.title || ""}`.toLowerCase();

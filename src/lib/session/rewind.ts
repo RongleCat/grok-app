@@ -3,7 +3,9 @@ import {
   parseAttachmentsFromContent,
 } from "../attachments";
 import { localPathIdentity } from "../pathNormalize";
-import type { ChatMessage, MessageSegment, SessionState } from "./types";
+import type { ChatMessage, MessageSegment, MessageToolSegment, SessionState } from "./types";
+import { repairJournalTools } from "./toolJournalRepair";
+import { toolTurnId } from "./toolIdentity";
 import { isInjectedPromptMarker, isTurnPromptMessage, lastUserRowIndex } from "./types";
 import {
   buildSegmentsFromLegacy,
@@ -575,11 +577,14 @@ export function canLiftJournalLastTurn(
 export function upgradeMessagesFromJournal(
   ui: ChatMessage[],
   journal: ChatMessage[],
+  repairedTools?: MessageToolSegment[],
 ): ChatMessage[] {
   if (!ui.length || !journal.length) return ui;
   const jById = new Map(journal.map((m) => [m.id, m] as const));
   let changed = false;
   const next = ui.map((m) => {
+    // Scoped tools settle as a row and an inline segment together below.
+    if (m.role === "tool" && toolTurnId(m.toolCallId ?? m.id)) return m;
     const j = jById.get(m.id);
     if (!j) return m;
 
@@ -744,7 +749,7 @@ export function upgradeMessagesFromJournal(
     }
   }
 
-  return changed ? next : ui;
+  return repairJournalTools(changed ? next : ui, journal, repairedTools);
 }
 
 /**

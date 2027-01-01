@@ -130,6 +130,23 @@ describe("EMPTY_SESSION_FILE_CHANGES", () => {
 });
 
 describe("mergeSessionChange", () => {
+  it("keeps the newer patch when an earlier write in the same turn is repaired", () => {
+    const turn = "ad725f6a-a3fc-49dd-9b57-aea20212d4eb";
+    const ids = ["first", "second"].map((name) => name + "::turn:" + turn);
+    const messages: ChatMessage[] = [{ role: "user", id: turn, content: "edit twice" }];
+    for (const toolCallId of ids) messages.push({
+      id: "tool-" + toolCallId, toolCallId, role: "tool", content: "edit",
+    });
+    const write = { status: "completed", kind: "write", path: "a.txt" };
+    const latest = mergeSessionChange([], { ...write, toolCallId: ids[1], after: "new" });
+    const pending = mergeSessionChange(latest, {
+      ...write, status: "pending", toolCallId: ids[0], after: "old",
+    });
+    const repaired = mergeSessionChange(pending, { ...write, toolCallId: ids[0] }, messages);
+    expect(repaired).toEqual(latest);
+    expect(mergeSessionChange(repaired, { ...write, toolCallId: ids[0] }, messages)).toBe(repaired);
+  });
+
   it("keeps proposed text private until the sparse ACP completion tick", () => {
     const pending = mergeSessionChange([], {
       toolCallId: "w1", kind: "write", path: "C:\\repo\\test.txt",

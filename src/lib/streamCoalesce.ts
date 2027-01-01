@@ -7,6 +7,8 @@
  * without delaying turn-end honesty (`done` / phase boundaries stay immediate).
  */
 
+import { isTerminalToolStatus } from "./session/toolIdentity";
+
 export type CoalesceStreamChunk = {
   sessionId?: string | null;
   messageId?: string | null;
@@ -296,13 +298,5 @@ export class TimedBatchQueue<T> {
 
 /** Terminal tool statuses that must not wait in the tool batch buffer. */
 export function toolEventNeedsImmediateFlush(status?: string | null): boolean {
-  const s = (status ?? "").toLowerCase();
-  return (
-    s === "completed" ||
-    s === "failed" ||
-    s === "error" ||
-    s === "cancelled" ||
-    s === "canceled" ||
-    s === "done"
-  );
+  return isTerminalToolStatus(status) || status?.trim().toLowerCase() === "done";
 }

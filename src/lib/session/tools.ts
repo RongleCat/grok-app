@@ -1,5 +1,5 @@
 import { mergeFleetHint, withChildDuration } from "./fleetHint";
-import { toolTurnId } from "./toolIdentity";
+import { correctsToolSuccess, isHostPromptId, isNegativeToolStatus, isTerminalToolStatus, toolTurnId } from "./toolIdentity";
 import { currentTurnHasEndMarker } from "../endOfTurn";
 import { bashArgFromToolTitle, inferKindFromToolCallId } from "../toolDisplay";
 import {
@@ -210,6 +210,7 @@ export function upsertToolInSegments(
   }
   if (si >= 0) {
     const prev = next[si] as MessageToolSegment;
+    const corrects = correctsToolSuccess(prev.status, tool.status);
     // Never wipe a good title with empty/generic.
     const title =
       (tool.title && !isGenericToolLabel(tool.title) ? tool.title : "") ||
@@ -224,13 +225,13 @@ export function upsertToolInSegments(
       // Keep the first stable host id so React keys stay put.
       toolCallId: prev.toolCallId || tool.toolCallId,
       title,
-      detail,
+      detail: corrects ? tool.detail : detail,
       path: tool.path || prev.path,
       // Status-only ticks must not wipe a known call argument.
       input: tool.input || prev.input,
       // Same for stdout: sparse ticks omit output; after #1029 the standalone
       // row may also have cleared toolOutput once woven — never erase segment.
-      output: (tool.output || "").trim() ? tool.output : prev.output,
+      output: corrects || (tool.output || "").trim() ? tool.output : prev.output,
       meta: tool.meta || prev.meta,
       toolKind: tool.toolKind || prev.toolKind,
       fleetHint: mergeFleetHint(prev.fleetHint, tool.fleetHint),
@@ -309,7 +310,7 @@ export function toolCallIdOf(m: ChatMessage): string {
   return m.id;
 }
 
-function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null {
+export function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null {
   if (!isToolStepMessage(row)) return null;
   const tcid = toolCallIdOf(row);
   if (!tcid) return null;
@@ -880,7 +881,7 @@ export function applyToolEvent(
 ): ChatMessage[] {
   const tcid = (payload.toolCallId || "").trim();
   if (!tcid) return messages;
-  const status = (payload.status || "in_progress").toLowerCase();
+  const status = payload.status?.trim().toLowerCase() || "in_progress";
   const running =
     status === "in_progress" ||
     status === "pending" ||
@@ -891,18 +892,22 @@ export function applyToolEvent(
   let id = `tool-${tcid}`;
   let idx = -1;
   let boundary = -1;
+  let latestPrompt: string | undefined;
   let steer = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const row = messages[i]!;
     const match = row.role === "tool" && (row.id === id || row.toolCallId === tcid);
     const prompt = row.role === "user" && row.marker !== "interjection";
+    if (prompt) latestPrompt ??= row.id;
     if (row.role === "user" && row.marker === "interjection") steer = i;
     if ((match && (turn || boundary < 0)) || (turn && prompt && row.id === turn)) {
       // An update belongs to the fragment that started the tool, including
       // when a mid-turn steer has already opened another assistant bubble.
       const end = match && steer >= 0 ? steer : boundary;
       if (end >= 0) {
-        const updated = applyToolEvent(messages.slice(0, end), payload);
+        const prefix = messages.slice(0, end);
+        const updated = applyToolEvent(prefix, payload);
+        if (updated === prefix) return messages;
         return [...updated, ...messages.slice(end)];
       }
       if (!match) break;
@@ -923,11 +928,23 @@ export function applyToolEvent(
     }
   }
   const prev = idx >= 0 ? messages[idx]! : null;
+  // A rewound prompt is gone. Do not attach its late results to an unrelated
+  // UUID. Optimistic local sends and unloaded background chats have no UUID yet.
+  if (turn && !prev && boundary >= 0 && latestPrompt && isHostPromptId(latestPrompt)) {
+    return messages;
+  }
+  if (prev) {
+    const prior = prev.toolStatus ?? (prev.content.startsWith("tool_step|")
+      ? prev.content.split("|", 2)[1] : undefined);
+    if ((prev.isError || isNegativeToolStatus(prior)) && !isNegativeToolStatus(status)) return messages;
+    if (running && isTerminalToolStatus(prior)) return messages;
+  }
   const title = resolveToolDisplayTitle(payload, prev?.content);
   const parentId = (payload.parentId || "").trim() || undefined;
   const hostFam = hostToolFamilyKey(tcid, payload.kind, title);
   // Prefer longer detail (stream accumulation) over short status chips.
-  const prevDetail = (prev?.toolDetail || "").trim();
+  const corrects = correctsToolSuccess(prev?.toolStatus, status);
+  const prevDetail = corrects ? "" : (prev?.toolDetail || "").trim();
   const nextDetail = (payload.detail || "").trim();
   const statusy =
     /^(done|ok|failed|unavailable|识别完成|识别失败|搜索完成|搜索失败|working…|正在识别…|正在搜索…)$/i.test(
@@ -960,7 +977,7 @@ export function applyToolEvent(
     (payload.input || "").trim() || prev?.toolInput || undefined;
   // Tool output arrives on the terminal tick; never let a later sparse tick
   // erase it, and prefer the longer body when the host streams in chunks.
-  const prevOutput = (prev?.toolOutput || "").trim();
+  const prevOutput = corrects ? "" : (prev?.toolOutput || "").trim();
   const nextOutput = (payload.output || "").trim();
   const mergedRawOutput =
     (nextOutput.length >= prevOutput.length ? nextOutput : prevOutput) ||
@@ -1078,7 +1095,6 @@ export function applyToolEvent(
       toolDetail: mergedDetail,
       toolPath: toolPath || prev!.toolPath,
       toolInput: toolInput || prev!.toolInput,
-      toolOutput: toolOutput || prev!.toolOutput,
       toolMeta: toolMeta || prev!.toolMeta,
       toolKind: toolKind || prev!.toolKind,
       toolParentId: parentId || prev!.toolParentId,

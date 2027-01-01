@@ -16,6 +16,45 @@ function turn(id: string): ChatMessage[] {
 }
 
 describe("tool identities across user turns", () => {
+  it("drops a late result after rewind, while accepting a pending local or unloaded prompt", () => {
+    const event = { toolCallId: one, kind: "write", path: "old.txt", status: "completed" };
+    const remaining = turn(second);
+    expect(applyToolEvent(remaining, event)).toBe(remaining);
+    expect(applyToolEvent([], event)).toHaveLength(1);
+    expect(applyToolEvent([...remaining, ...turn("u-123")], event)).toHaveLength(5);
+  });
+
+  it.each(["denied", "failed", "rejected", "cancelled", "canceled", "error"])(
+    "keeps %s authoritative when a longer late success arrives in another turn",
+    (status) => {
+      const event = { toolCallId: one, kind: "write", path: "test.txt" };
+      const failed = applyToolEvent(turn(first), { ...event, status });
+      const messages = [...failed, ...turn(second)];
+      for (const late of ["completed", "in_progress"]) {
+        expect(applyToolEvent(messages, { ...event, status: late, output: "saved" })).toBe(messages);
+      }
+      expect(sessionChangesFromMessages(messages)).toEqual([]);
+    },
+  );
+
+  it("keeps a completed call settled on late progress", () => {
+    const event = { toolCallId: one, kind: "write", path: "test.txt" };
+    const done = applyToolEvent(turn(first), { ...event, status: "completed" });
+    expect(applyToolEvent(done, { ...event, status: "running" })).toBe(done);
+  });
+
+  it("drops stale success text from the row and inline output on a definitive refusal", () => {
+    const event = { toolCallId: one, kind: "write", path: "test.txt" };
+    const done = applyToolEvent(turn(first), {
+      ...event, status: "completed", output: "pretend success", detail: "saved successfully",
+    });
+    const refused = applyToolEvent(done, { ...event, status: "denied", detail: "no" });
+    expect(refused[2]).toMatchObject({ toolStatus: "denied", toolDetail: "no", toolOutput: undefined });
+    expect(refused[1]?.segments?.find((s) => s.kind === "tool")).toMatchObject({
+      status: "denied", detail: "no", output: undefined,
+    });
+  });
+
   it.each([[one, two], ["call_3", "call_3"]])("keeps completed and refused writes separate (%s)", (a, b) => {
     const old = applyToolEvent(turn(first), {
       toolCallId: a, kind: "write", status: "completed", path: "A.txt", output: "A saved",

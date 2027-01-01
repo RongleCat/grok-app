@@ -11,6 +11,7 @@ import { backgroundFleetEvents, pushFleetEvent } from "@/lib/backgroundTasksStor
 import { subagentStore } from "@/lib/subagentStore";
 import { MAX_IDLE_JOURNALS, sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import { pollSessionJournal } from "@/lib/api";
+import { completedSessionChanges, type SessionFileChange } from "@/lib/sessionChanges";
 import { useSessionHostEvents, type SessionHostEventsCtx } from "./useSessionHostEvents";
 
 const listeners = new Map<string, (payload: unknown) => void>();
@@ -90,6 +91,70 @@ const pending: ChatMessage[] = [
   { id: "u-1", role: "user", content: "hello" },
   { id: "a-pending-1", role: "assistant", content: "", streaming: true },
 ];
+
+it("keeps Review and live tools consistent on a late refusal, journal repair and rewind", async () => {
+  vi.useFakeTimers();
+  const store = sessionTranscriptStore;
+  const first = "ad725f6a-a3fc-49dd-9b57-aea20212d4eb";
+  const second = "687e4ac3-a229-460f-a22b-f809088dc29e";
+  const prompt = (id: string): ChatMessage[] => [
+    { id, role: "user", content: "write" },
+    { id: "a-" + id, role: "assistant", content: "ok" },
+  ];
+  store.setViewingSessionId("chat");
+  store.setMessages(prompt(first));
+  let changes: Record<string, SessionFileChange[]> = {};
+  const clock = vi.fn();
+  const host: Partial<SessionHostEventsCtx> = {
+    viewingSessionIdRef: { current: "chat" },
+    messagesBySessionRef: { current: store.getBySessionMap() },
+    patchSessionMessages: store.patchSession.bind(store),
+    sendInFlightBySessionRef: { current: new Set() },
+    liveHostRef: { current: IDLE_SNAPSHOT }, liveMapRef: { current: {} },
+    isSecondaryWindowRef: { current: false }, secondaryFocusSessionIdRef: { current: null },
+    startTurnClock: clock, setLiveMap: vi.fn(), setStreamStall: vi.fn(), setLiveHost: vi.fn(),
+    setSessionChangesById: (fn) => { changes = typeof fn === "function" ? fn(changes) : fn; },
+    tryApplyAutomationFromSession: vi.fn(),
+  };
+  renderHook(() => useSessionHostEvents(host as SessionHostEventsCtx));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const send = (turn: string, status: string) =>
+    act(() => listeners.get("session://tool")!({
+      sessionId: "chat", toolCallId: "w::turn:" + turn, kind: "write", status, path: "file.txt", after: turn,
+    }));
+  const visible = () => completedSessionChanges(changes.chat ?? []);
+  send(first, "completed");
+  store.setMessages([...store.getCached("chat")!, ...prompt(second)]);
+  send(second, "completed");
+  expect(visible()[0]?.after).toBe(second);
+  send(first, "completed");
+  expect(visible()[0]?.after).toBe(second);
+  send(second, "denied");
+  expect(visible()).toMatchObject([{ toolCallId: "w::turn:" + first }]);
+  clock.mockClear();
+  send(second, "completed");
+  expect(store.getCached("chat")?.at(-1)?.toolStatus).toBe("denied");
+  store.setMessages(prompt(first));
+  send(second, "completed");
+  expect(store.getCached("chat")).toEqual(prompt(first));
+  expect(clock).not.toHaveBeenCalled();
+  expect(visible()).toMatchObject([{ toolCallId: "w::turn:" + first }]);
+
+  // Lose the last live refusal. The persisted result must revoke the patch.
+  send(first, "completed");
+  vi.mocked(pollSessionJournal).mockResolvedValueOnce({
+    revision: "repair", messages: [
+      ...prompt(first),
+      { id: "tool-w::turn:" + first, role: "tool", marker: "tool_step", isError: true,
+        content: "tool_step|denied|write|Write\ninput:file.txt" },
+    ],
+  });
+  await act(async () => {
+    listeners.get("session://journal_reconciled")!({ sessionId: "chat" });
+    await vi.advanceTimersByTimeAsync(500);
+  });
+  expect(visible()).toEqual([]);
+});
 
 function setup(channel: string, connectingId = "chat") {
   const started = Date.now();

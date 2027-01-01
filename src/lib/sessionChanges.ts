@@ -5,6 +5,8 @@
 
 import type { ChatMessage, MessageToolSegment, ToolEventPayload } from "@/lib/session";
 import { isToolStepMessage, parseToolStepContent } from "@/lib/session";
+import { isTerminalToolStatus, toolTurnId } from "./session/toolIdentity";
+export { isTerminalToolStatus };
 
 /** One file touched by write/edit tools in a session. */
 export interface SessionFileChange {
@@ -123,21 +125,6 @@ export function isEditToolKind(kind: string | null | undefined): boolean {
   );
 }
 
-/** True when status means the tool finished (success or fail). */
-export function isTerminalToolStatus(status: string | null | undefined): boolean {
-  const s = (status || "").trim().toLowerCase();
-  return (
-    s === "completed" ||
-    s === "complete" ||
-    s === "denied" ||
-    s === "rejected" ||
-    s === "failed" ||
-    s === "error" ||
-    s === "cancelled" ||
-    s === "canceled"
-  );
-}
-
 export function editCompleted(status: string): boolean {
   return /^completed?$/i.test(status.trim());
 }
@@ -201,9 +188,30 @@ export function resolveSessionChangePath(event: {
   return normalizePath(candidate);
 }
 
+/** A delayed result can belong to an earlier tool on this path. Compare by
+ * journal position, keeping arrival order for unknown or unscoped calls. */
+function precedesEdit(rows: ChatMessage[], incoming: string, current: string): boolean {
+  const turn = toolTurnId(incoming);
+  const other = toolTurnId(current);
+  if (!turn || !other || incoming === current) return false;
+  let sawCurrent = false;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.role === "tool") {
+      if (row.toolCallId === incoming) return sawCurrent;
+      if (row.toolCallId === current) sawCurrent = true;
+    } else if (row.role === "user") {
+      if (row.id === turn) return sawCurrent && turn !== other;
+      if (row.id === other) sawCurrent = true;
+    }
+  }
+  return false;
+}
+
 export function mergeSessionChange(
   list: SessionFileChange[],
   event: SessionChangeEvent,
+  transcript?: ChatMessage[],
 ): SessionFileChange[] {
   const status = (event.status || "in_progress").trim().toLowerCase();
   const toolCallId = (event.toolCallId || "").trim() || undefined;
@@ -237,7 +245,13 @@ export function mergeSessionChange(
   const completed = editCompleted(status);
   let latest = confirmed;
   if (isTerminalToolStatus(status) && !completed) {
-    if (!proposal) return list;
+    if (toolCallId && toolTurnId(toolCallId) && sameResult && confirmed) {
+      // A late refusal can invalidate an earlier success for this exact call.
+      // Recover an older edit from the transcript only on that rare correction.
+      latest = transcript && sessionChangesFromMessages(transcript).find(
+        (c) => c.path === path && c.toolCallId !== toolCallId,
+      );
+    } else if (!proposal) return list;
   } else {
     if (!completed && sameResult && confirmed && !proposal) return list;
     const snapshot: SessionFileChange = {
@@ -251,8 +265,12 @@ export function mergeSessionChange(
       after: event.after ?? prior?.after,
       title: (event.title || "").trim() || prior?.title,
     };
-    if (completed) latest = snapshot;
-    else pending.unshift(snapshot);
+    if (completed) {
+      const older = transcript && toolCallId && confirmed?.toolCallId &&
+        precedesEdit(transcript, toolCallId, confirmed.toolCallId);
+      if (older && !proposal) return list;
+      if (!older) latest = snapshot;
+    } else pending.unshift(snapshot);
   }
   // One row per path. Keep other in-flight calls available for a status-only
   // update, without retaining a recursive chain of earlier edits.
