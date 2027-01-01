@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::journal_throttle::JournalWriteThrottle;
 use crate::permission::{PermissionPolicy, SessionAllowCache};
 use crate::session_fsm::{SessionFsm, SessionState};
-use crate::store::SessionMeta;
+use crate::store::{self, ChatMessageStored, SessionMeta};
 
 use super::*;
 
@@ -125,6 +125,120 @@ fn streaming_session(now: Instant, mut patch: impl FnMut(&mut LiveSession)) -> L
     };
     patch(&mut s);
     s
+}
+
+fn journal_prompt(id: &str, marker: Option<&str>) -> ChatMessageStored {
+    ChatMessageStored {
+        id: id.into(),
+        role: "user".into(),
+        content: id.into(),
+        thought: None,
+        created_at: chrono::Utc::now(),
+        is_error: false,
+        attachments: None,
+        marker: marker.map(str::to_owned),
+    }
+}
+
+#[test]
+fn queued_stream_and_terminal_rows_cannot_restore_a_rewound_turn() {
+    use crate::error::{AgentError, AgentErrorCode};
+    with_temp_app_home(|| {
+        let mut s = streaming_session(Instant::now(), |s| s.stream_buf = "partial".into());
+        let id = s.app_session_id.clone();
+        store::replace_messages(&id, &[journal_prompt("turn-1", None)]).unwrap();
+        let flush = SessionManager::prepare_stream_journal_flush(&mut s, true, false).unwrap();
+        let cancelled =
+            SessionManager::prepare_journal_turn_cancelled(&mut s, "user_stop").unwrap();
+        // A provider can also fail before its first chunk. Capture this
+        // owner before prepare_turn_error releases the live turn markers.
+        s.stream_buf.clear();
+        let error = SessionManager::prepare_turn_error(
+            &mut s,
+            &AgentError::new(AgentErrorCode::NetworkProvider, "offline"),
+            &mut Vec::new(),
+        );
+        assert!(error.stream_flush.is_none() && s.active_turn_id.is_none());
+
+        // Simulate a rewind between prepare and commit, including a retry
+        // using the same prompt text under a new id.
+        store::replace_messages(&id, &[]).unwrap();
+        SessionManager::commit_stream_journal_flush(flush);
+        assert!(store::load_messages(&id).is_empty());
+        let mut retry = journal_prompt("retry", None);
+        retry.content = "turn-1".into();
+        store::append_message(&id, retry).unwrap();
+        SessionManager::commit_turn_boundary_persist(None, cancelled);
+        SessionManager::commit_turn_boundary_persist(None, error);
+        let rows = store::load_messages(&id);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "retry");
+    });
+}
+
+#[test]
+fn queued_stream_stays_inside_its_prompt_across_interjections_and_later_turns() {
+    with_temp_app_home(|| {
+        let mut s = streaming_session(Instant::now(), |s| s.stream_buf = "partial".into());
+        let id = s.app_session_id.clone();
+        store::replace_messages(
+            &id,
+            &[
+                journal_prompt("turn-1", Some("auto_wake")),
+                journal_prompt("steer", Some("interjection")),
+            ],
+        )
+        .unwrap();
+        let partial = SessionManager::prepare_stream_journal_flush(&mut s, true, false).unwrap();
+        s.stream_buf = "complete".into();
+        let mut complete =
+            SessionManager::prepare_stream_journal_flush(&mut s, true, false).unwrap();
+        complete.message.created_at = partial.message.created_at + chrono::Duration::seconds(1);
+        store::append_message(&id, journal_prompt("turn-2", None)).unwrap();
+        SessionManager::commit_stream_journal_flush(complete);
+        SessionManager::commit_stream_journal_flush(partial);
+
+        // A reused message id in a different turn cannot overwrite its prior owner.
+        s.active_turn_id = Some("turn-2".into());
+        s.stream_buf = "wrong turn".into();
+        let mut collision =
+            SessionManager::prepare_stream_journal_flush(&mut s, true, false).unwrap();
+        collision.message.created_at += chrono::Duration::seconds(5);
+        SessionManager::commit_stream_journal_flush(collision);
+        let rows = store::load_messages(&id);
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["turn-1", "steer", "msg-1", "turn-2"]
+        );
+        assert_eq!(rows[2].content, "complete");
+
+        // Repair the old turn on disk, but never signal the live UI to
+        // clear approvals for turn-2 with turn-1's error.
+        let terminal =
+            SessionManager::turn_error_row("old-error".into(), "NETWORK_PROVIDER", "offline");
+        assert!(!store::append_turn_message(&id, Some("turn-1"), terminal).unwrap());
+        let rows = store::load_messages(&id);
+        assert_eq!(rows[3].id, "old-error");
+        assert_eq!(rows[4].id, "turn-2");
+    });
+}
+
+#[test]
+fn stream_without_an_owner_preserves_legacy_upserts_without_a_prompt() {
+    with_temp_app_home(|| {
+        let mut s = streaming_session(Instant::now(), |s| {
+            s.active_turn_id = None;
+            s.stream_buf = "partial".into();
+        });
+        SessionManager::maybe_flush_stream_journal(&mut s, true, false);
+        s.stream_buf = "complete".into();
+        let boundary = SessionManager::prepare_journal_turn_cancelled(&mut s, "user_stop").unwrap();
+        SessionManager::commit_turn_boundary_persist(None, boundary);
+        let rows = store::load_messages(&s.app_session_id);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].content, "complete");
+        assert_eq!(rows[1].marker.as_deref(), Some("turn_cancelled"));
+    });
 }
 
 #[test]

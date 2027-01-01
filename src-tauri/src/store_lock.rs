@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::thread;
@@ -128,22 +129,26 @@ pub fn with_exclusive_lock<T>(
     body()
 }
 
+/// Stage in the target directory and replace only after the writer succeeds.
+/// The caller holds the sidecar lock. Any buffered writer must flush explicitly
+/// before returning so a short write cannot publish a truncated document.
+pub(crate) fn write_replace(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("missing target directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("create temp: {e}"))?;
+    write(tmp.as_file_mut()).map_err(|e| format!("write temp: {e}"))?;
+    tmp.into_temp_path()
+        .persist(path)
+        .map_err(|e| format!("rename into place: {}", e.error))
+}
+
 /// Write bytes to `path` via temp file + rename (caller must hold the lock).
 pub fn write_bytes_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = {
-        let mut p = path.as_os_str().to_os_string();
-        p.push(".tmp");
-        PathBuf::from(p)
-    };
-    fs::write(&tmp, bytes).map_err(|e| format!("write temp: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename into place: {e}")
-    })?;
-    Ok(())
+    write_replace(path, |file| file.write_all(bytes))
 }
 
 /// Write bytes to `path` via temp file + rename under exclusive lock.
@@ -191,6 +196,29 @@ mod tests {
         assert!(s.contains("ok"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn partial_output_is_never_published_and_staging_files_are_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.json");
+        let _guard = lock_exclusive(&path).unwrap();
+        write_bytes_replace(&path, b"[]").unwrap();
+        let failure = write_replace(&path, |file| {
+            file.write_all(&[b'x'; 128 * 1024])?;
+            assert_eq!(fs::read(&path)?, b"[]");
+            Err(std::io::Error::other("injected failure"))
+        });
+        assert!(failure.unwrap_err().contains("injected failure"));
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        write_bytes_replace(&path, b"[1]").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"[1]");
+        let target_dir = dir.path().join("existing-dir");
+        fs::create_dir(&target_dir).unwrap();
+        assert!(write_bytes_atomic(&target_dir, b"[]").is_err());
+        assert!(target_dir.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]

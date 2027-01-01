@@ -1064,19 +1064,28 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
 /// A failed read during a transaction must never make a partial update
 /// replace an existing journal or index with an empty collection.
 fn read_for_update<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, String> {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
-            format!(
-                "invalid store data at line {}, column {}",
-                err.line(),
-                err.column()
-            )
-        }),
+    read_with_source(path).map(|(data, _)| data)
+}
+
+/// Return the exact bytes that passed validation, never a second read.
+fn read_with_source<T: for<'de> Deserialize<'de> + Default>(
+    path: &Path,
+) -> Result<(T, String), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-            Ok(T::default())
+            return Ok((T::default(), String::new()));
         }
-        Err(err) => Err(format!("read store: {err}")),
-    }
+        Err(err) => return Err(format!("read store: {err}")),
+    };
+    let data = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "invalid store data at line {}, column {}",
+            err.line(),
+            err.column()
+        )
+    })?;
+    Ok((data, raw))
 }
 
 /// Last quarantined store path (corrupt JSON recovered). Taken once by the UI.
@@ -2729,12 +2738,9 @@ pub fn load_messages(session_id: &str) -> Vec<ChatMessageStored> {
     read_json_recover(&session_dir(session_id).join("messages.json"))
 }
 
-fn write_messages_locked(path: &Path, messages: &[ChatMessageStored]) -> Result<(), String> {
-    // Compact JSON: mid-stream flushes rewrite the whole journal. Pretty
-    // indent made long chats a disk sink. `from_str` still accepts pretty files.
-    let serialized = serde_json::to_string(messages).map_err(|e| e.to_string())?;
-    crate::store_lock::write_bytes_replace(path, serialized.as_bytes())
-}
+mod journal_write;
+pub use journal_write::append_message;
+pub(crate) use journal_write::{append_turn_message, write_messages_locked};
 
 /// Merge an incoming message snapshot with the latest on-disk journal.
 ///
@@ -2854,25 +2860,6 @@ pub fn update_messages(
 pub fn replace_messages(session_id: &str, messages: &[ChatMessageStored]) -> Result<(), String> {
     let path = session_dir(session_id).join("messages.json");
     crate::store_lock::with_exclusive_lock(&path, || write_messages_locked(&path, messages))
-}
-
-pub fn append_message(session_id: &str, msg: ChatMessageStored) -> Result<(), String> {
-    let path = session_dir(session_id).join("messages.json");
-    crate::store_lock::with_exclusive_lock(&path, || {
-        let mut msgs: Vec<ChatMessageStored> = read_for_update(&path)?;
-        if let Some(slot) = msgs.iter_mut().find(|m| m.id == msg.id) {
-            // `created_at` doubles as a lightweight per-row revision.  A
-            // stale append from a delayed task must not roll back newer stream
-            // text; equal timestamps are treated as an intentional update.
-            if msg.created_at < slot.created_at {
-                return Ok(());
-            }
-            *slot = msg;
-        } else {
-            msgs.push(msg);
-        }
-        write_messages_locked(&path, &msgs)
-    })
 }
 
 /// True for a normal user prompt turn. Mid-turn interjections belong to the
@@ -6270,6 +6257,42 @@ mod tests {
             merged.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["new", "last", "other"]
         );
+    }
+
+    #[test]
+    fn journal_stream_appends_match_full_serialization_and_preserve_newer_rows() {
+        with_temp_app_home("stream-tail", |_| {
+            let id = create_session(None, None, false).unwrap().id;
+            let path = session_dir(&id).join("messages.json");
+            let mut rows = vec![
+                stored_msg("prompt", "user", "中文\n},{\"id\":\"fake\"}]", None),
+                stored_msg("reply", "assistant", &"a\nb".repeat(50_000), None),
+            ];
+            let check = |rows: &[ChatMessageStored]| {
+                assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(rows).unwrap());
+            };
+            append_message(&id, rows[0].clone()).unwrap();
+            append_message(&id, rows[1].clone()).unwrap();
+            check(&rows);
+            let mut stale = rows[1].clone();
+            stale.created_at -= chrono::Duration::seconds(1);
+            rows[1].content.push_str("tail");
+            rows[1].thought = Some("thought".into());
+            append_message(&id, rows[1].clone()).unwrap();
+            append_message(&id, stale).unwrap();
+            check(&rows);
+            // Replacing a non-final row must leave later tool and stream rows intact.
+            rows.push(stored_msg("tool", "tool", "output", Some("tool_step")));
+            append_message(&id, rows[2].clone()).unwrap();
+            rows[1].content.push('!');
+            append_message(&id, rows[1].clone()).unwrap();
+            check(&rows);
+            // Pretty-printed legacy input takes the general path.
+            fs::write(&path, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+            rows[2].content = "late tool result".into();
+            append_message(&id, rows[2].clone()).unwrap();
+            check(&rows);
+        });
     }
 
     #[test]

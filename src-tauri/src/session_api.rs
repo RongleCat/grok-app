@@ -10,6 +10,7 @@
 //!   (`set_session_worktree`); it does not create a worktree or a new project.
 //! - Read one session's turn phase (#1356).
 
+mod preview;
 mod private_file;
 mod queue;
 mod receipts;
@@ -1541,8 +1542,7 @@ pub fn session_detail(mgr: &SessionManager, id: &str) -> Result<SessionDetail, B
             .find(|project| &project.id == pid)
             .map(|project| project.name.clone())
     });
-    let (last_assistant_message, last_is_error) =
-        last_assistant_preview(&store::load_messages(&meta.id));
+    let (last_assistant_message, last_is_error) = preview::for_session(&meta.id);
     let signals = mgr.external_session_signals(&meta.id);
     let mut status = map_api_session_phase(signals.as_ref(), last_is_error);
     let mut error_code = signals.and_then(|s| s.last_error_code);

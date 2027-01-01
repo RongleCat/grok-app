@@ -156,6 +156,7 @@ pub(crate) fn resolve_turn_event_route(
 /// (`commit_stream_journal_flush`).
 pub(crate) struct PendingStreamJournalFlush {
     pub(crate) session_id: String,
+    pub(crate) turn_id: Option<String>,
     pub(crate) message: ChatMessageStored,
     pub(crate) meta: store::SessionMeta,
 }
@@ -166,6 +167,7 @@ pub(crate) struct PendingStreamJournalFlush {
 pub(crate) struct PendingTurnBoundaryPersist {
     pub(crate) stream_flush: Option<PendingStreamJournalFlush>,
     pub(crate) session_id: String,
+    pub(crate) turn_id: Option<String>,
     pub(crate) message: ChatMessageStored,
     pub(crate) meta: store::SessionMeta,
     pub(crate) emit_event: &'static str,
@@ -563,6 +565,7 @@ impl SessionManager {
         Some(PendingTurnBoundaryPersist {
             stream_flush,
             session_id: s.app_session_id.clone(),
+            turn_id: s.active_turn_id.clone(),
             message,
             meta: s.meta.clone(),
             emit_event: "session://turn_marker",
@@ -580,7 +583,7 @@ impl SessionManager {
     /// before recycle/kill (CLI upgrade, auth switch, provider route, …).
     pub(super) fn journal_hard_end_for_busy_agents(&self, app: &AppHandle, reason: &str) {
         let cancel = normalize_hard_end_reason(reason);
-        let mut ids: Vec<String> = Vec::new();
+        let mut turns = Vec::new();
         {
             let guard = self.inner.lock();
             if let Some(s) = guard.as_ref() {
@@ -591,7 +594,7 @@ impl SessionManager {
                         SessionState::Streaming | SessionState::AwaitingPermission
                     );
                 if busy {
-                    ids.push(s.app_session_id.clone());
+                    turns.push((s.app_session_id.clone(), s.active_turn_id.clone()));
                 }
             }
         }
@@ -605,19 +608,20 @@ impl SessionManager {
                         SessionState::Streaming | SessionState::AwaitingPermission
                     );
                 if busy {
-                    ids.push(s.app_session_id.clone());
+                    turns.push((s.app_session_id.clone(), s.active_turn_id.clone()));
                 }
             }
         }
-        for id in ids {
+        for (id, turn_id) in turns {
             if has_turn_end_marker_after_last_user(&id) {
                 continue;
             }
             let mid = Uuid::new_v4().to_string();
             let content = format!("turn_cancelled|{cancel}");
             let is_error = !matches!(cancel, "user_stop" | "cancelled");
-            let _ = store::append_message(
+            match store::append_turn_message(
                 &id,
+                turn_id.as_deref(),
                 ChatMessageStored {
                     id: mid.clone(),
                     role: "tool".into(),
@@ -628,7 +632,11 @@ impl SessionManager {
                     attachments: None,
                     marker: Some("turn_cancelled".into()),
                 },
-            );
+            ) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => tracing::error!(session = %id, "hard-end journal append failed: {e}"),
+            }
             let _ = app.emit(
                 "session://turn_marker",
                 serde_json::json!({
@@ -923,6 +931,7 @@ impl SessionManager {
         }
         Some(PendingStreamJournalFlush {
             session_id: s.app_session_id.clone(),
+            turn_id: s.active_turn_id.clone(),
             message,
             meta: s.meta.clone(),
         })
@@ -934,18 +943,18 @@ impl SessionManager {
     pub(super) fn commit_stream_journal_flush(pending: PendingStreamJournalFlush) {
         let PendingStreamJournalFlush {
             session_id,
+            turn_id,
             message,
             meta,
         } = pending;
-        if let Err(e) = store::append_message(&session_id, message) {
-            // Row id is stable and buffers are cumulative — the next flush
-            // retries the durable write instead of advancing past a lost
-            // assistant tail.
-            tracing::error!(
-                session = %session_id,
-                "stream journal append failed: {e}"
-            );
-            return;
+        match store::append_turn_message(&session_id, turn_id.as_deref(), message) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                // The next flush retries the entire cumulative buffer.
+                tracing::error!(session = %session_id, "stream journal append failed: {e}");
+                return;
+            }
         }
         if let Err(e) = store::touch_session(&session_id, meta.updated_at) {
             tracing::warn!(
@@ -964,11 +973,24 @@ impl SessionManager {
         if let Some(flush) = pending.stream_flush {
             Self::commit_stream_journal_flush(flush);
         }
-        if let Err(e) = store::append_message(&pending.session_id, pending.message) {
-            tracing::error!(
+        match store::append_turn_message(
+            &pending.session_id,
+            pending.turn_id.as_deref(),
+            pending.message,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A historical repair can refresh mirrors, but its turn
+                // event would clear the active chat's approval prompts.
+                if let Some(app) = app {
+                    crate::mirror::notify_sessions_changed(Some(app), "turn", &pending.session_id);
+                }
+                return;
+            }
+            Err(e) => tracing::error!(
                 session = %pending.session_id,
                 "turn-boundary journal append failed: {e}"
-            );
+            ),
         }
         if let Err(e) = store::touch_session(&pending.session_id, pending.meta.updated_at) {
             tracing::warn!(

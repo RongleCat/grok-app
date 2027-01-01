@@ -1697,6 +1697,7 @@ impl SessionManager {
         let detail = sanitize_error_detail(err.message.trim());
         let message = Self::turn_error_row(mid.clone(), code, &detail);
         let content = message.content.clone();
+        let turn_id = s.active_turn_id.clone();
         s.meta.updated_at = chrono::Utc::now();
         // Clear *all* busy markers (including deferred prompt_complete / open tools).
         // Leaving them set after fail_with left the session as Disconnected+busy,
@@ -1706,6 +1707,7 @@ impl SessionManager {
         PendingTurnBoundaryPersist {
             stream_flush,
             session_id: s.app_session_id.clone(),
+            turn_id,
             message,
             meta: s.meta.clone(),
             emit_event: "session://turn_error",

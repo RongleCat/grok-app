@@ -6,6 +6,7 @@
 use crate::store::ChatMessageStored;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::{self, Read, Seek, SeekFrom};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -30,17 +31,14 @@ pub fn poll(
     // transcript or quarantine a file on a failed background poll.
     #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
     let started = std::time::Instant::now();
-    let mut bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    // snapshot replaces the boundary comma when splicing a verified tail.
-    #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
-    let boundary = append_boundary(&bytes, append_after).is_some();
-    let result = snapshot(&mut bytes, known_revision, append_after)?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let (result, _boundary) = read_snapshot(file, known_revision, append_after)?;
     #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
     record_transfer(
         &result,
         !known_revision.is_empty(),
         append_after.is_some(),
-        boundary,
+        _boundary,
         started.elapsed().as_millis(),
     );
     Ok(result)
@@ -90,35 +88,92 @@ fn revision(len: usize, hash: Sha256) -> String {
     format!("{len}:{}", hex::encode(hash.finalize()))
 }
 
-fn append_boundary(bytes: &[u8], append_after: Option<&str>) -> Option<usize> {
-    append_after
+const SCAN_BYTES: usize = 64 * 1024;
+
+struct Scan {
+    revision: String,
+    len: usize,
+    // Keep the fixture's distinction between a possible boundary and a
+    // verified prefix. Only the latter permits skipping bytes on decode.
+    boundary: bool,
+    append_from: usize,
+}
+
+/// Verify every byte, including same-size edits, with bounded scratch space.
+/// The caller's offset is only a hint about where to fork the digest.
+fn scan(reader: &mut impl Read, append_after: Option<&str>) -> io::Result<Scan> {
+    let offset = append_after
         .and_then(|r| r.split_once(':'))
         .and_then(|(size, _)| size.parse::<usize>().ok())
         .and_then(|size| size.checked_sub(1))
-        .filter(|&end| end > 1 && bytes.get(end) == Some(&b',') && bytes[end - 1] == b'}')
+        .filter(|&end| end > 1);
+    let mut hash = Sha256::new();
+    let mut len = 0usize;
+    let mut previous = 0;
+    let mut boundary = false;
+    let mut append_from = 0;
+    let mut buffer = vec![0; SCAN_BYTES];
+    loop {
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let next = len
+            .checked_add(n)
+            .ok_or_else(|| io::Error::other("journal too large"))?;
+        let chunk = &buffer[..n];
+        if let Some(end) = offset.filter(|end| (len..next).contains(end)) {
+            let (prefix, tail) = chunk.split_at(end - len);
+            hash.update(prefix);
+            // A short read can split the closing brace and the comma.
+            boundary = prefix.last().copied().unwrap_or(previous) == b'}' && tail[0] == b',';
+            if boundary {
+                let old = revision(end + 1, hash.clone().chain_update(b"]"));
+                if append_after == Some(&old) {
+                    append_from = end;
+                }
+            }
+            hash.update(tail);
+        } else {
+            hash.update(chunk);
+        }
+        previous = chunk[n - 1];
+        len = next;
+    }
+    Ok(Scan {
+        revision: revision(len, hash),
+        len,
+        boundary,
+        append_from,
+    })
 }
 
-/// Only a caller holding the previous, fully decoded array opts into appends.
-/// Verify that *every byte* up to its closing bracket still matches, even
-/// across a same-size edit, rewind or tool result inserted into an old turn.
-/// Hash the prefix once and fork the digest at the old array boundary.
-fn snapshot(
-    bytes: &mut [u8],
+fn read_snapshot(
+    mut reader: impl Read + Seek,
     known_revision: &str,
     append_after: Option<&str>,
-) -> Result<SessionMessages, String> {
-    let boundary = append_boundary(bytes, append_after);
-    let mut hash = Sha256::new();
-    let mut start = 0;
-    if let Some(end) = boundary {
-        hash.update(&bytes[..end]);
-        let previous = revision(end + 1, hash.clone().chain_update(b"]"));
-        if append_after == Some(&previous) {
-            start = end;
+) -> Result<(SessionMessages, bool), String> {
+    let mut bytes = Vec::new();
+    let first = known_revision.is_empty() && append_after.is_none();
+    let Scan {
+        revision,
+        len,
+        boundary,
+        append_from,
+    } = if first {
+        // A cold read always needs all rows. Read once, hash once.
+        reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        Scan {
+            revision: revision(bytes.len(), Sha256::new().chain_update(&bytes)),
+            len: bytes.len(),
+            boundary: false,
+            append_from: 0,
         }
-    }
-    hash.update(&bytes[boundary.unwrap_or(0)..]);
-    let revision = revision(bytes.len(), hash);
+    } else {
+        scan(&mut reader, append_after).map_err(|e| e.to_string())?
+    };
     let mut appended_to = None;
     let messages = if known_revision == revision {
         None
@@ -127,32 +182,53 @@ fn snapshot(
         appended_to = Some(revision.clone());
         Some(vec![])
     } else {
-        if start != 0 {
+        if !first {
+            // Writers replace files atomically. Rewind this handle, never
+            // reopen the path, even when an edit requires all rows again.
+            reader
+                .seek(SeekFrom::Start(append_from as u64))
+                .map_err(|e| e.to_string())?;
+            bytes.resize(len - append_from, 0);
+            reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        }
+        if append_from != 0 {
             // The first comma after the verified array becomes the opening
             // bracket of the tail. Only mutate our private read buffer.
-            bytes[start] = b'[';
+            bytes[0] = b'[';
             appended_to = append_after.map(str::to_owned);
         }
         let rows: Vec<ChatMessageStored> =
-            serde_json::from_slice(&bytes[start..]).map_err(|e| e.to_string())?;
-        if start != 0 && rows.is_empty() {
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if append_from != 0 && rows.is_empty() {
             return Err("invalid trailing journal comma".into());
         }
         Some(rows)
     };
-    Ok(SessionMessages::Poll {
-        revision,
-        messages,
-        appended_to,
-    })
+    Ok((
+        SessionMessages::Poll {
+            revision,
+            messages,
+            appended_to,
+        },
+        boundary,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn poll_bytes(
+        bytes: &[u8],
+        known: &str,
+        after: Option<&str>,
+    ) -> Result<SessionMessages, String> {
+        read_snapshot(Cursor::new(bytes), known, after).map(|(messages, _)| messages)
+    }
 
     fn snapshot(bytes: &[u8], known: &str) -> Result<SessionMessages, String> {
-        super::snapshot(&mut bytes.to_vec(), known, None)
+        poll_bytes(bytes, known, None)
     }
 
     fn row(content: &str) -> Vec<u8> {
@@ -161,6 +237,128 @@ mod tests {
             "createdAt": "2026-12-01T00:00:00Z"
         }]))
         .unwrap()
+    }
+
+    struct Measured<'a> {
+        reader: Cursor<&'a [u8]>,
+        total: usize,
+        largest: usize,
+        seeks: Vec<SeekFrom>,
+    }
+
+    impl<'a> Measured<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                reader: Cursor::new(bytes),
+                total: 0,
+                largest: 0,
+                seeks: vec![],
+            }
+        }
+    }
+
+    impl Read for Measured<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            let n = self.reader.read(buf)?;
+            self.total += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Measured<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.seeks.push(pos);
+            self.reader.seek(pos)
+        }
+    }
+
+    #[test]
+    fn large_snapshot_reads_once_then_scans_bounded_blocks_and_only_decodes_the_tail() {
+        // Place the comma at the very start of the following block.
+        let offset = 8 * 1024 * 1024;
+        let mut disk = row(&"a".repeat(offset + 1 - row("").len()));
+        let mut first = Measured::new(&disk);
+        let (SessionMessages::Poll { revision: base, .. }, false) =
+            read_snapshot(&mut first, "", None).unwrap()
+        else {
+            panic!("missing initial history");
+        };
+        assert!(first.seeks.is_empty());
+        assert_eq!(first.total, disk.len());
+        assert_eq!(base, format!("{}:{:x}", disk.len(), Sha256::digest(&disk)));
+
+        disk[offset] = b',';
+        disk.extend_from_slice(&row("tail")[1..]);
+        let mut delta = Measured::new(&disk);
+        let (result, boundary) = read_snapshot(&mut delta, &base, Some(&base)).unwrap();
+        assert!(boundary);
+        assert_eq!(delta.seeks, [SeekFrom::Start(offset as u64)]);
+        assert_eq!(delta.total, disk.len() + disk.len() - offset);
+        assert!(delta.largest <= SCAN_BYTES);
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["appendedTo"], base);
+        assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(result["messages"][0]["content"], "tail");
+        let current = result["revision"].as_str().unwrap();
+        assert_eq!(
+            current,
+            format!("{}:{:x}", disk.len(), Sha256::digest(&disk))
+        );
+
+        let mut unchanged = Measured::new(&disk);
+        let oversized = format!("{}:{}", usize::MAX, "0".repeat(64));
+        let (result, boundary) = read_snapshot(&mut unchanged, current, Some(&oversized)).unwrap();
+        assert!(!boundary);
+        assert!(matches!(
+            result,
+            SessionMessages::Poll { messages: None, .. }
+        ));
+        assert!(unchanged.seeks.is_empty());
+        assert_eq!(unchanged.total, disk.len());
+        assert!(unchanged.largest <= SCAN_BYTES);
+    }
+
+    #[test]
+    fn edited_prefix_rewinds_the_scanned_handle_when_the_path_changes() {
+        struct Replaced {
+            file: std::fs::File,
+            path: std::path::PathBuf,
+        }
+        impl Read for Replaced {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.file.read(buf)
+            }
+        }
+        impl Seek for Replaced {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                assert_eq!(pos, SeekFrom::Start(0));
+                // Change the path between the digest and decode, leaving
+                // the open handle on the previously scanned generation.
+                std::fs::rename(&self.path, self.path.with_extension("old"))?;
+                std::fs::write(&self.path, row("another generation"))?;
+                self.file.seek(pos)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.json");
+        let old = row("old");
+        let base = revision(old.len(), Sha256::new().chain_update(&old));
+        let mut disk = row("new");
+        *disk.last_mut().unwrap() = b',';
+        disk.extend_from_slice(&row("more")[1..]);
+        std::fs::write(&path, &disk).unwrap();
+        let reader = Replaced {
+            file: std::fs::File::open(&path).unwrap(),
+            path: path.clone(),
+        };
+        let (result, boundary) = read_snapshot(reader, &base, Some(&base)).unwrap();
+        assert!(boundary); // Valid shape alone must not authorize an append.
+        assert_eq!(std::fs::read(path).unwrap(), row("another generation"));
+        assert_eq!(
+            serde_json::to_vec(&result).unwrap(),
+            serde_json::to_vec(&snapshot(&disk, "").unwrap()).unwrap(),
+        );
     }
 
     #[test]
@@ -204,18 +402,18 @@ mod tests {
         journal.push(b',');
         journal.extend_from_slice(&row("next")[1..]);
         let full = serde_json::to_value(snapshot(&journal, "").unwrap()).unwrap();
-        let append = super::snapshot(&mut journal, "", Some(base)).unwrap();
+        let append = poll_bytes(&journal, "", Some(base)).unwrap();
         let wire = serde_json::to_vec(&append).unwrap();
         assert!(wire.len() < 512);
         let delta: serde_json::Value = serde_json::from_slice(&wire).unwrap();
         assert_eq!(delta["appendedTo"], base);
         assert_eq!(delta["revision"], full["revision"]);
         assert_eq!(delta["messages"], serde_json::json!([full["messages"][1]]));
-        let replay = super::snapshot(&mut old.clone(), "", Some(base)).unwrap();
+        let replay = poll_bytes(&old, "", Some(base)).unwrap();
         let replay = serde_json::to_value(replay).unwrap();
         assert_eq!(replay["appendedTo"], base);
         assert_eq!(replay["messages"], serde_json::json!([]));
-        let same = super::snapshot(&mut old.clone(), base, Some(base)).unwrap();
+        let same = poll_bytes(&old, base, Some(base)).unwrap();
         let same = serde_json::to_value(same).unwrap();
         assert!(same.get("appendedTo").is_none() && same["messages"].is_null());
     }
@@ -236,9 +434,11 @@ mod tests {
         let mut next = rows[0].clone();
         next.id = "b".into();
         rows.push(next);
-        let mut disk = serde_json::to_vec(&rows).unwrap();
-        assert_eq!(append_boundary(&disk, Some(&base)), Some(seed.len() - 1));
-        let result = super::snapshot(&mut disk, "", Some(&base)).unwrap();
+        let disk = serde_json::to_vec(&rows).unwrap();
+        let probe = scan(&mut disk.as_slice(), Some(&base)).unwrap();
+        assert!(probe.boundary);
+        assert_eq!(probe.append_from, seed.len() - 1);
+        let result = poll_bytes(&disk, "", Some(&base)).unwrap();
         let response = serde_json::to_value(result).unwrap();
         assert_eq!(response["appendedTo"], base);
         assert_eq!(response["messages"], serde_json::json!([rows[1]]));
@@ -254,7 +454,7 @@ mod tests {
         changed.extend_from_slice(&row("more")[1..]);
         for bytes in [changed, row("new"), b"[]".to_vec(), row("a")] {
             for cursor in [base, "0:x", "1:x", "bad", "18446744073709551615:x"] {
-                let got = super::snapshot(&mut bytes.clone(), "", Some(cursor)).unwrap();
+                let got = poll_bytes(&bytes, "", Some(cursor)).unwrap();
                 let full = snapshot(&bytes, "").unwrap();
                 assert_eq!(
                     serde_json::to_string(&got).unwrap(),
@@ -265,6 +465,6 @@ mod tests {
         let mut corrupt = row("old");
         corrupt.pop();
         corrupt.extend_from_slice(b",]");
-        assert!(super::snapshot(&mut corrupt, "", Some(base)).is_err());
+        assert!(poll_bytes(&corrupt, "", Some(base)).is_err());
     }
 }
