@@ -57,6 +57,11 @@ See `docs/llm-wiki/release.md`.
 - Turning off YOLO in advanced settings restores approval checks.
 - On Windows, renderer reloads leave one recovery attempt for a browser crash.
 - Files can be dropped into a window restored from the tray after a crash.
+- Repeated prompts keep their attachments on the right message.
+- Rewinding a chat keeps late image results out of the next turn.
+- A rewind now stops if another window has changed the conversation.
+- On Windows, folded replies now show their final lines.
+- Forking a chat into another project uses the new project's folder.
 
 **中文 · 修复**
 
@@ -92,6 +97,11 @@ See `docs/llm-wiki/release.md`.
 - 在高级设置中关闭 YOLO 后，应用会恢复审批检查。
 - Windows 上多次重载页面后，浏览器崩溃时仍有一次自动恢复机会。
 - 从托盘重新打开崩溃后恢复的窗口，依然可以拖入文件。
+- 多次发送同一句话时，附件会留在对应的那条消息里。
+- 回退会话后，稍后返回的图片识别结果不会出现在新消息里。
+- 回退时如果另一个窗口改了会话，应用会保留最新记录。
+- 在 Windows 上，长回复折叠后也能看到最后几行。
+- 将会话分叉到另一个项目后，文件会写入新项目的目录。
 
 ### Changed
 
@@ -102,6 +112,7 @@ See `docs/llm-wiki/release.md`.
 - Saving one busy chat no longer holds up writes to unrelated chats.
 - Long chats can load new turns without repeatedly transferring the entire history.
 - Closing the desktop pet releases its chat previews.
+- Saving long chats and checking their status use less memory.
 
 **中文 · 优化**
 
@@ -112,6 +123,7 @@ See `docs/llm-wiki/release.md`.
 - 一个会话保存较慢时，其他会话也能同时写入。
 - 长会话收到新消息后，可以只读取新增的对话内容。
 - 关闭桌宠后会释放缓存的对话预览。
+- 保存长会话和查询会话状态时，内存占用更少。
 
 ## [0.2.54] - 2026-12-24
 

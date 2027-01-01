@@ -95,6 +95,52 @@ class RuntimeCleanupTest(unittest.TestCase):
 
 
 class LargeJournalTest(unittest.TestCase):
+    def test_second_history_has_an_independent_marker_and_ids(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            app = Path(tmp)
+            (app / "sessions/main").mkdir(parents=True)
+            index = app / "sessions_index.json"
+            index.write_text('[{"id":"main"}]', encoding="utf-8")
+            main = runtime["seed_large_history"](app, "main")
+            other, standby = runtime["seed_standby"](app)
+            self.assertEqual([r["id"] for r in json.loads(index.read_text(encoding="utf-8"))], ["main", other])
+            self.assertEqual(len(standby), 8200)
+            self.assertEqual(standby[-1]["content"], "Round 0 ready")
+            self.assertNotIn("Round 0 ready", main[-1]["content"])
+            self.assertTrue({r["id"] for r in main}.isdisjoint(r["id"] for r in standby))
+            self.assertEqual(runtime["journal_rows"](app, other), standby)
+
+    def test_switches_visit_both_views_and_require_appends_after_return(self):
+        exercise = runtime["exercise"]
+
+        def run(stall):
+            model = runtime["RuntimeModel"](Path("project"), large_output=True)
+            model.writes_match = Mock(return_value=True)
+            rows, transfers, switches = [], [], []
+            def call(path="", data=None):
+                if not path:
+                    return {"status": "idle", "lastAssistantMessage": rows[-1]["content"][:2000]}
+                n = int(data["prompt"].split("-")[-1])
+                if n > len(rows):
+                    rows.append(dict(role="assistant", content=model.build_log(n)))
+                    model.turns.append(n)
+                    transfers.append((0, 8200) if stall and switches else (1, 2))
+                return {"status": "turn_started"}
+
+            inspect = Mock()
+            with patch.dict(exercise.__globals__, session_client=lambda *_: call, inspect_transcript=inspect,
+                            journal_transfers=lambda *_: transfers, journal_rows=lambda *_: rows,
+                            completed_edits=lambda *_: ["__init__.py", "新建 文件.md"]), \
+                    patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()):
+                exercise(Mock(**{"poll.return_value": None}), None, "sid", None, model, 20,
+                         inspect_view=True, switches=switches)
+            self.assertEqual([c.args[1] for c in inspect.call_args_list], [1, 10, 0, 10, 20, 0, 20])
+            self.assertEqual([n for n, *_ in switches], [10, 20])
+
+        run(False)
+        with self.assertRaisesRegex(RuntimeError, "No incremental repair.*20"):
+            run(True)
+
     def test_build_logs_cross_replay_limit_and_only_expose_the_viewport_marker_at_the_end(self):
         model = runtime["RuntimeModel"](Path("workspace"), large_output=True)
         model.step = len(model.actions)
@@ -483,17 +529,43 @@ class DesktopRuntimeTest(unittest.TestCase):
                         [350, 1, 1, 700, 5021, 1, 0]):
             self.assertFalse(check(invalid, 350))
 
-    def summarize_browsers(self, browsers, *, expected=None, version="155", limit=None):
-        rows = ["Sample,Role,PID,PrivateBytes,FileVersion,StartUtc"]
+    def test_main_recovery_fails_even_with_a_continuous_browser(self):
+        check = runtime["check_no_webview_recovery"]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            app = Path(tmp)
+            folder = app / "logs"
+            folder.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "Missing desktop logs"):
+                check(app)
+            prefix = "2026-12-01  WARN grok_app::logging: webview_recovery: label="
+            (folder / "app.log.1").write_text(prefix + "other kind=render_process_unresponsive action=reload\n"
+                                               + prefix + "main kind=other action=log_only\n", encoding="utf-8")
+            check(app)
+            for kind in ("render_process_unresponsive", "render_process_exited", "browser_process_exited"):
+                (folder / "app.log.2").write_text(prefix + f"main kind={kind} action=reload PRIVATE\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, kind) as error:
+                    check(app)
+                self.assertNotIn("PRIVATE", str(error.exception))
+
+    def summarize_browsers(self, browsers, *, expected=None, version="155", limit=None, switches=None):
+        rows = ["Sample,Role,PID,PrivateBytes,FileVersion,StartUtc,SampleUtc"]
         for index, instances in enumerate(browsers, start=1):
             rows += [f"{index},app,1,4096,0.2.54,start", f"{index},renderer,2,4096,155,start"]
             for pid, created, mib in instances:
-                rows.append(f"{index},browser,{pid},{mib * 1048576},{version},{created}")
+                rows.append(f"{index},browser,{pid},{mib * 1048576},{version},{created},T{index}")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
             root = Path(tmp)
             (root / "grok-wv2-test.csv").write_text("\n".join(rows), encoding="utf-8-sig")
-            summarize(root, expected, browser_limit_mib=limit)
+            summarize(root, expected, browser_limit_mib=limit, switches=switches)
             return output.getvalue()
+
+    def test_sidebar_sample_compares_the_same_browser_before_after_and_idle(self):
+        samples = [[(42, "a", mib)] for mib in [80, 220, 150, 90]]
+        summary = self.summarize_browsers(samples, switches=[(10, "T1.5", "T2.5")])
+        self.assertIn("before=80.0 returned=150.0", summary)
+        self.assertIn("final idle=90.0", summary)
+        with self.assertRaisesRegex(RuntimeError, "bracketing"):
+            self.summarize_browsers(samples, switches=[(10, "T2", "T5")])
 
     def test_large_output_checks_the_peak_of_each_browser_even_if_memory_drops(self):
         samples = [[(42, "a", 80)], [(42, "a", 1024)], [(42, "a", 90)]]

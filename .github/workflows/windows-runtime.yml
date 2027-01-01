@@ -168,6 +168,16 @@ jobs:
           }
           python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 100 --large-output --inspect-transcript --disable-gpu-compositing @runtimeArgs
           if ($LASTEXITCODE -ne 0) { throw 'Large streamed output soak failed' }
+      - name: Switch between two 8200-row chats during the WebView2 155 soak
+        if: ${{ !cancelled() && matrix.suite == 'webview' && steps.fixed.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          FIXED_DIR: ${{ steps.fixed.outputs.path }}
+          FIXED_VERSION: ${{ steps.fixed.outputs.version }}
+        run: |
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 30 --switch-history --inspect-transcript --disable-gpu-compositing --fixed-webview2 "$env:FIXED_DIR" "$env:FIXED_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Sidebar history switch soak failed' }
       - name: Run Windows native and real CLI integration tests
         if: ${{ !cancelled() && matrix.suite == 'windows' && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh

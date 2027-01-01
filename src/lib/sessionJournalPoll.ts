@@ -23,21 +23,37 @@ type Replay = { id: string; revision: string } & (
   { rows: ChatMessage[]; prefix?: never } | { rows?: never; prefix: AppliedPrefix }
 );
 
+type WarmRepair = { disk: ChatMessage[]; length: number };
+
 const listeners = new Set<{
   cancel: (id: string, keepReplay: boolean) => void;
-  seed: (id: string, revision: string, rows: ChatMessage[]) => void;
+  seed: (id: string, revision: string, rows: ChatMessage[], repairedAgainst?: WarmRepair) => void;
 }>();
+
+/** Estimate only whether to request a revision on a warm open. The actual
+ * revision byte count below still decides whether to use a large cursor. */
+export function wantsJournalRevision(rows?: ChatMessage[]): boolean {
+  if (!rows?.length || rows.length > MAX_JOURNAL_ROWS) return true;
+  let chars = 0;
+  for (const row of rows) {
+    chars += row.content.length + (row.thought?.length ?? 0) + (row.toolOutput?.length ?? 0);
+    if (chars >= MAX_JOURNAL_BYTES / 4) return true;
+  }
+  return false;
+}
 
 function revisionBytes(revision: string): number {
   return Number(/^(\d+):[a-f0-9]{64}$/.exec(revision)?.[1]);
 }
 
 /** The first large post-turn read may never finish before a new turn starts.
- * Use the already painted cold read, without retaining its disk projection. */
-export function seedSessionJournalPoll(id: string, revision: string, rows: ChatMessage[]): void {
+ * Use the already painted open result, without retaining its disk projection. */
+export function seedSessionJournalPoll(
+  id: string, revision: string, rows: ChatMessage[], repairedAgainst?: WarmRepair,
+): void {
   const bytes = revisionBytes(revision);
   if (!(bytes > 0) || (bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS)) return;
-  for (const listener of listeners) listener.seed(id, revision, rows);
+  for (const listener of listeners) listener.seed(id, revision, rows, repairedAgainst);
 }
 
 /** A rewind must invalidate reads of the old tail, even for the same id. */
@@ -65,9 +81,14 @@ export function createSessionJournalPoll(opts: {
     clearTimeout(current.timer);
     current = null;
   }
-  function seed(id: string, revision: string, rows: ChatMessage[]) {
-    if (!opts.isViewing(id) || opts.projection(id) !== rows || !opts.confirmed?.(id, rows)) return;
-    const prefix = rememberAppliedPrefix(rows, rows, true);
+  function seed(id: string, revision: string, rows: ChatMessage[], repairedAgainst?: WarmRepair) {
+    if (!opts.isViewing(id) || opts.projection(id) !== rows) return;
+    // A warm projection may include richer live tools. As after a normal
+    // repair, require matching prompts and never certify it for eviction.
+    if (!repairedAgainst && !opts.confirmed?.(id, rows)) return;
+    const prefix = repairedAgainst
+      ? rememberAppliedPrefix(rows.slice(0, repairedAgainst.length), repairedAgainst.disk, false)
+      : rememberAppliedPrefix(rows, rows, true);
     if (prefix) replay = { id, revision, prefix };
   }
   const listener = { cancel, seed };

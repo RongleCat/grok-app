@@ -17,6 +17,7 @@ pub(crate) fn install(window: tauri::WebviewWindow) {
     let home = crate::paths::app_data_root();
     let request = home.join("viewport-turn");
     let result = home.join("viewport-result.json");
+    let switch_history = std::env::var("GROK_APP_TEST_SWITCH_HISTORY").as_deref() == Ok("1");
     // A replacement has the same label and home. Retire the exact old
     // worker even when no viewport measurement is currently requested.
     let (stop, stopped) = mpsc::channel();
@@ -28,6 +29,11 @@ pub(crate) fn install(window: tauri::WebviewWindow) {
     #[cfg(windows)]
     let mut probe = focus::Probe::install(&window);
     std::thread::spawn(move || {
+        // A CLI-launched test bundle can start behind the terminal on macOS.
+        // Request focus once per obscured visit. Keep the DOM visibility
+        // check so a hidden window cannot count as a successful visit.
+        #[cfg(target_os = "macos")]
+        let mut focused_turn = None;
         #[cfg(windows)]
         let recovery = std::env::var("GROK_APP_TEST_RECOVERY").as_deref() == Ok("1");
         #[cfg(windows)]
@@ -55,6 +61,14 @@ pub(crate) fn install(window: tauri::WebviewWindow) {
                 "({})({turn})",
                 include_str!("../../scripts/check-desktop-transcript.js")
             );
+            let js = if switch_history {
+                format!(
+                    "({})({js})",
+                    include_str!("../../scripts/check-desktop-history-switch.js")
+                )
+            } else {
+                js
+            };
             #[cfg(windows)]
             let js = if recovery {
                 format!(
@@ -81,6 +95,11 @@ pub(crate) fn install(window: tauri::WebviewWindow) {
             if let Ok(Some(values)) = rx.recv_timeout(Duration::from_secs(1)) {
                 if stopped.try_recv().is_ok() {
                     return;
+                }
+                #[cfg(target_os = "macos")]
+                if switch_history && values[2] == -1 && focused_turn != Some(turn) {
+                    focused_turn = Some(turn);
+                    let _ = window.set_focus();
                 }
                 // Never write page content, user text, paths or session IDs.
                 let _ = fs::write(&result, format!("{values:?}"));

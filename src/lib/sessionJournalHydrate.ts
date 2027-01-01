@@ -29,12 +29,14 @@ import { sessionJournalLooksUnchanged } from "@/lib/sessionOpenSwitch";
 import {
   ensureBusyTurnStreaming,
   preferSessionMessages,
+  upgradeMessagesFromJournal,
   weaveToolsIntoAssistantSegments,
   type ChatMessage,
   type SessionState,
 } from "@/lib/session";
+import { isHostPromptId } from "./session/toolIdentity";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
-import { seedSessionJournalPoll } from "./sessionJournalPoll";
+import { seedSessionJournalPoll, wantsJournalRevision } from "./sessionJournalPoll";
 import {
   SESSION_JOURNAL_LOAD_TIMEOUT_MS,
   isSessionJournalTimeoutError,
@@ -43,7 +45,7 @@ import {
 
 export type JournalIo = {
   isTauri: () => boolean;
-  coldSnapshot?: (id: string) => Promise<api.JournalPollResult>;
+  journalSnapshot?: (id: string) => Promise<api.JournalPollResult>;
   sessionMessages: (
     id: string,
     opts: { reconcile: boolean },
@@ -81,18 +83,18 @@ export { SESSION_JOURNAL_LOAD_TIMEOUT_MS };
 
 const defaultIo: JournalIo = {
   isTauri: () => api.isTauri(),
-  coldSnapshot: (id) => api.pollSessionJournal(id, ""),
+  journalSnapshot: (id) => api.pollSessionJournal(id, ""),
   sessionMessages: (id, opts) => api.sessionMessages(id, opts),
   sessionResolveRelativeMedia: (id, rels) =>
     api.sessionResolveRelativeMedia(id, rels),
   pathsClassify: (paths) => api.pathsClassify(paths),
 };
 
-async function readJournal(io: JournalIo, id: string, reconcile: boolean, cold: boolean) {
-  if (cold && !reconcile && io.isTauri() && io.coldSnapshot) {
+async function readJournal(io: JournalIo, id: string, reconcile: boolean, withRevision: boolean) {
+  if (withRevision && !reconcile && io.isTauri() && io.journalSnapshot) {
     // Same non-reconciling read as before, with the exact disk revision.
     // Missing or malformed files require the ordinary open/recovery path.
-    const result = await io.coldSnapshot(id).catch(() => null);
+    const result = await io.journalSnapshot(id).catch(() => null);
     if (result?.messages && result.appendedTo == null) {
       return { stored: result.messages, revision: result.revision };
     }
@@ -126,20 +128,50 @@ export function projectJournalToChat(opts: {
   cached: ChatMessage[] | undefined;
   liveState: SessionState | string | null | undefined;
 }): ChatMessage[] {
-  return projectJournal(opts).chosen;
+  return projectJournal(opts, opts.cached).chosen;
 }
 
-function projectJournal(opts: Parameters<typeof projectJournalToChat>[0]) {
+function projectJournal(opts: Parameters<typeof projectJournalToChat>[0], initial?: ChatMessage[]) {
   const mapped = mapStoredMessagesToChat(opts.stored);
-  const preferred = preferSessionMessages(opts.cached, mapped);
+  let preferred = preferSessionMessages(opts.cached, mapped);
+  let liveState = opts.liveState;
+  // A reply can finish while IPC is outstanding. The normal completed-chat
+  // preference would replace that same ID with an older disk row, then mark
+  // it streaming again using the state captured at the start of the read.
+  if (opts.cached?.length && opts.cached !== initial) {
+    const before = new Map<string, ChatMessage>();
+    for (const row of initial ?? []) {
+      if (row.role === "assistant") before.set(row.id, row);
+    }
+    const recent = new Map<string, ChatMessage>();
+    for (const row of opts.cached) {
+      if (row.role === "assistant" && before.get(row.id) !== row) recent.set(row.id, row);
+    }
+    if (recent.size) {
+      let latestChanged = false;
+      preferred = preferred.map(row => {
+        if (row.role !== "assistant") return row;
+        const live = recent.get(row.id);
+        latestChanged = !!live;
+        if (!live || live === row || live.streaming || live.isError || row.isError) return live ?? row;
+        // An advancing journal may fill a missing stream suffix. An echo
+        // of the pre-read text must not undo a shorter final correction.
+        return row.content !== before.get(row.id)?.content &&
+          row.content.length > live.content.length && row.content.startsWith(live.content)
+          ? upgradeMessagesFromJournal([live], [row])[0]!
+          : live;
+      });
+      if (latestChanged) liveState = undefined;
+    }
+  }
   // Check provenance before weaving tools, which creates new assistant rows.
   // A completed live cache often yields the exact disk rows in a new array.
   const fromDisk = preferred === mapped || (preferred.length === mapped.length &&
     preferred.every((row, index) => row === mapped[index]));
   const chosen = ensureBusyTurnStreaming(
-    weaveToolsIntoAssistantSegments(preferred), opts.liveState,
+    weaveToolsIntoAssistantSegments(preferred), liveState,
   );
-  return { chosen, fromDisk };
+  return { chosen, fromDisk, mapped };
 }
 
 /**
@@ -265,6 +297,27 @@ async function refinePaintedJournal(opts: {
   store.rememberDiskSnapshot(sessionId, latest, stripped);
 }
 
+/** A sidebar return can already be painted while its disk read is in flight.
+ * Reconcile only the completed part. A new host prompt must start exactly
+ * after the untouched cache; never cut through a stream or an interjection. */
+function repairWarmJournal(
+  initial: ChatMessage[], current: ChatMessage[] | undefined, projected: ChatMessage[], disk: ChatMessage[],
+) {
+  let end = projected.length;
+  if (current !== initial) {
+    const next = current?.[initial.length];
+    if (!next || next.role !== "user" || next.marker === "interjection" || !isHostPromptId(next.id) ||
+        !initial.every((row, i) => current?.[i] === row)) return;
+    end = projected.findIndex(row => row.id === next.id);
+    if (end <= 0) return;
+  }
+  const head = end === projected.length ? projected : projected.slice(0, end);
+  if (head.some(row => row.streaming)) return;
+  const repaired = upgradeMessagesFromJournal(head, weaveToolsIntoAssistantSegments(disk));
+  const chosen = repaired === head ? projected : repaired.concat(projected.slice(end));
+  return { chosen, prefix: { disk, length: repaired.length } };
+}
+
 export async function hydrateSessionJournal(opts: {
   sessionId: string;
   sessionScheduled: boolean;
@@ -286,7 +339,7 @@ export async function hydrateSessionJournal(opts: {
 
   try {
     const { stored, revision } = await withJournalLoadDeadline(
-      readJournal(io, sessionId, reconcile, !initial?.length),
+      readJournal(io, sessionId, reconcile, !reconcile && wantsJournalRevision(initial)),
       loadTimeoutMs,
     );
     if (!opts.stillThisOpen() || store.wasDeleted(sessionId)) {
@@ -313,11 +366,15 @@ export async function hydrateSessionJournal(opts: {
     }
 
     const cachedBeforePaint = store.getCached(sessionId);
-    const { chosen, fromDisk } = projectJournal({
+    const { chosen: projected, fromDisk, mapped } = projectJournal({
       stored,
       cached: cachedBeforePaint,
       liveState: opts.liveState,
-    });
+    }, initial);
+    const warm = revision && !fromDisk && initial?.length
+      ? repairWarmJournal(initial, cachedBeforePaint, projected, mapped)
+      : undefined;
+    const chosen = warm?.chosen ?? projected;
 
     if (
       reconcile &&
@@ -346,6 +403,7 @@ export async function hydrateSessionJournal(opts: {
     if (!reconcile) store.finishJournalLoad(sessionId);
     store.rememberDiskSnapshot(sessionId, fromDisk ? undefined : cachedBeforePaint, stripped);
     if (fromDisk && revision) seedSessionJournalPoll(sessionId, revision, stripped);
+    if (warm) seedSessionJournalPoll(sessionId, revision, stripped, warm.prefix);
 
     const refinePromise = reconcile
       ? undefined

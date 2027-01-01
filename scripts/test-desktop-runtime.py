@@ -5,6 +5,10 @@ test instance's own WebView2 tree. Never reuse existing homes, tokens or logs.
 Default: Chat Completions soak with WebView2 sampling on Windows.
 --project-writes: a two-turn Responses project reusing tool IDs, then a separate
 project awaiting approval for its first edit (#1401).
+
+macOS, after building with desktop-viewport-test:
+python3 scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app \
+    --cli "$(command -v grok)" --turns 30 --switch-history --inspect-transcript
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -290,20 +294,34 @@ hooks = false
     return env
 
 
-def seed_large_history(app, sid):
+def seed_large_history(app, sid, *, standby=False):
     """Start over both replay limits, with rows unrelated to the new CLI turn."""
+    namespace = uuid.NAMESPACE_URL if standby else uuid.NAMESPACE_DNS
     rows = []
     for i in range(4100):
         for role in ("user", "assistant"):
             text = "早先的消息" if role == "user" else "长会话历史记录" * 95
-            rows.append(dict(id=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{role}-{i}")),
+            rows.append(dict(id=str(uuid.uuid5(namespace, f"{role}-{i}")),
                              role=role, content=f"{i} {text}", thought=None,
                              createdAt="2026-12-01T00:00:00Z", isError=False))
+    if standby:
+        # Reserved marker for the sidebar-only destination. No turn is sent here.
+        rows[-1]["content"] = "Round 0 ready"
     history = app / "sessions" / sid / "messages.json"
     history.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     (app / "journal-stats").touch()
     print(f"Large history: {len(rows)} rows, {history.stat().st_size} bytes", flush=True)
     return rows
+
+
+def seed_standby(app):
+    index = app / "sessions_index.json"
+    sessions = json.loads(index.read_text(encoding="utf-8"))
+    sid = str(uuid.uuid4())
+    sessions.append(dict(sessions[0], id=sid, title="长会话验收二"))
+    index.write_text(json.dumps(sessions), encoding="utf-8")
+    (app / "sessions" / sid).mkdir()
+    return sid, seed_large_history(app, sid, standby=True)
 
 
 def journal_transfers(app):
@@ -360,6 +378,25 @@ def check_profile(app):
 def check_alive(child):
     if child.poll() is not None:
         raise RuntimeError(f"Desktop exited early ({child.returncode})")
+
+
+def check_no_webview_recovery(app):
+    # The same browser can survive a wedged renderer's reload. Check the
+    # synchronous main-window diagnostics, not arbitrary log message bodies.
+    marker = "grok_app::logging: webview_recovery: label=main "
+    files = [p for p in (app / "logs").glob("app.log.*") if p.stat().st_size]
+    if not files:
+        raise RuntimeError("Missing desktop logs for WebView2 stability check")
+    for path in files:
+        with path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                record = line.partition(marker)[2]
+                failure = re.match(r"kind=(browser_process_exited|render_process_(?:exited|unresponsive))\b",
+                                   record)
+                if failure or record.startswith(("action=recreate_done", "action=recreate_failed")):
+                    kind = failure.group(1) if failure else "recreated"
+                    raise RuntimeError(f"Unexpected main WebView2 failure: {kind}")
+    print("PASS no main WebView2 exit, hang or recovery")
 
 
 def journal_rows(app, sid):
@@ -736,14 +773,32 @@ class ConcurrentModel:
             print(f"PASS session {owner}: {count} writes, no foreign rows", flush=True)
 
 
-def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_view=False):
+def switch_history(app, turn, switches):
+    # Match the sampler's UTC clock. The desktop probe actually clicks the
+    # inactive sidebar row and verifies the destination's rendered last line.
+    def now():
+        return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    before = now()
+    inspect_transcript(app, 0, timeout=30)
+    # Let the warm-open debounce elapse even on subsequent cached visits.
+    time.sleep(.7)
+    inspect_transcript(app, turn, timeout=30)
+    switches.append((turn, before, now()))
+    print(f"PASS sidebar round trip after turn {turn}", flush=True)
+
+
+def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_view=False, switches=None):
     startup = time.monotonic()
     call = session_client(child, app, sid)
     start = time.monotonic()
     print(f"Desktop first turn submit at {start - startup:.1f}s", flush=True)
     missing = []
     inspect_turns = {1, turns // 2, model.focus_turn, turns}
-    if model.large_output:
+    if switches is not None:
+        inspect_turns.update(range(10, turns + 1, 10))
+        checkpoint = 0
+    elif model.large_output:
         inspect_turns.update((turns // 4, turns * 3 // 4, turns - 10))
     for turn in range(1, turns + 1):
         check_alive(child)
@@ -804,7 +859,14 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                 detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
                 print(f"Desktop transcript check failed on turn {turn}: {detail}", flush=True)
                 missing.append(turn)
-        if model.large_output and turn == turns - 10:
+        if switches is not None and turn % 10 == 0:
+            if missing:
+                raise RuntimeError(f"Expected the main history before switching: {missing}")
+            if not any(delta and n > 0 for delta, n, *_ in journal_transfers(app)[checkpoint:]):
+                raise RuntimeError(f"No incremental repair in the ten turns ending at {turn}")
+            switch_history(app, turn, switches)
+            checkpoint = len(journal_transfers(app))
+        elif switches is None and model.large_output and turn == turns - 10:
             size = (app / "sessions" / sid / "messages.json").stat().st_size
             if size <= 8 * 1024 * 1024:
                 raise RuntimeError("Large output did not cross the 8 MiB replay limit")
@@ -823,7 +885,8 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
         size = sum(len(r["content"].encode()) for r in rows
                    if r.get("role") == "assistant" and r["content"].strip().startswith("Round "))
         print(f"PASS {turns} streamed build logs, verified {size} reply bytes", flush=True)
-        check_large_output(app, turns, checkpoint)
+        if switches is None:
+            check_large_output(app, turns, checkpoint)
     elif model.stream:
         model.check_replies(journal_rows(app, sid))
         print(f"PASS {turns // 5} streamed Markdown replies of 16 chunks each, full journal bodies")
@@ -841,7 +904,7 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
     return missing
 
 
-def summarize(root, expected_version=None, *, browser_limit_mib=None):
+def summarize(root, expected_version=None, *, browser_limit_mib=None, switches=None):
     report = next(root.glob("grok-wv2-*.csv"), None)
     if report is None:
         raise RuntimeError("Missing WebView2 sampler report")
@@ -876,8 +939,23 @@ def summarize(root, expected_version=None, *, browser_limit_mib=None):
     if len(indices) < 2:
         raise RuntimeError("Missing live samples for browser")
     first, last = min(indices), max(indices)
-    if not any(first in series and last in series for series, _ in browsers.values()):
+    continuous = [key for key, (series, _) in browsers.items() if first in series and last in series]
+    if not continuous:
         raise RuntimeError("No single WebView2 browser process spans the run; check for recovery")
+    if switches is not None:
+        if not switches or len(continuous) != 1:
+            raise RuntimeError("Need sidebar round trips on one identifiable browser")
+        key = continuous[0]
+        timeline = [(r["SampleUtc"], int(r["PrivateBytes"]) / 1048576) for r in rows
+                    if r["Role"] == "browser" and (r["PID"], r["StartUtc"]) == key]
+        for turn, start, end in switches:
+            before = [mib for utc, mib in timeline if utc <= start]
+            after = [mib for utc, mib in timeline if utc >= end]
+            if not before or not after:
+                raise RuntimeError(f"No browser samples bracketing sidebar round trip {turn}")
+            print(f"Browser PID={key[0]} private MiB around turn {turn}: "
+                  f"before={before[-1]:.1f} returned={after[0]:.1f}")
+        print(f"Browser PID={key[0]} private MiB after final idle={timeline[-1][1]:.1f}")
 
     for role in ("app", "renderer", "GPU"):
         samples = {}
@@ -909,20 +987,24 @@ def run(args, root, policy):
     (project / "MEMORY.md").write_text("PROJECT", encoding="utf-8")
     (project / "__init__.py").write_text("BEFORE", encoding="utf-8")
     sid = str(uuid.uuid4())
+    switches = [] if args.switch_history else None
     focus_turn = focus_test_turn(os.name, args.inspect_transcript, args.stream, args.turns)
     model = (ConcurrentModel(project, sid) if args.concurrent_pairs else
              RuntimeModel(project, relative=args.project_writes, stream=args.stream, focus_turn=focus_turn,
-                          large_output=args.large_output))
+                          large_output=args.large_output or args.switch_history))
     with (responses_relay(model) if args.project_writes else HARNESS["relay"](project, model)) as server:
         env = prepare(root, app, args.cli, sid, server.server_port,
                       project=project if args.project_writes else None, policy=policy)
         if args.concurrent_pairs:
             model.seed(app)
-        if args.large_history:
+        if args.switch_history:
+            standby, standby_seed = seed_standby(app)
+            env["GROK_APP_TEST_SWITCH_HISTORY"] = "1"
+        if args.large_history or args.switch_history:
             seed = seed_large_history(app, sid)
         if args.large_output:
             (app / "journal-stats").touch()
-        if args.large_history or args.large_output:
+        if args.large_history or args.large_output or args.switch_history:
             env["GROK_APP_TEST_JOURNAL"] = "1"
         if args.fixed_webview2:
             env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = str(Path(args.fixed_webview2[0]).resolve())
@@ -940,6 +1022,8 @@ def run(args, root, policy):
             try:
                 if args.concurrent_pairs:
                     model.exercise(child, app, args.concurrent_pairs)
+                    if os.name == "nt":
+                        check_no_webview_recovery(app)
                     return
                 if os.name == "nt" and not args.project_writes:
                     script = shutil.copy(HERE / "Sample-GrokWebView2.ps1", root)
@@ -947,8 +1031,11 @@ def run(args, root, policy):
                                                 "-AppPid", str(child.pid), "-DurationSeconds", "1800",
                                                 "-IntervalSeconds", "3"], cwd=root)
                 missing = exercise(child, app, sid, project, model,
-                                   2 if args.project_writes else args.turns, policy, args.inspect_transcript)
-                if args.large_history:
+                                   2 if args.project_writes else args.turns, policy, args.inspect_transcript, switches)
+                if args.switch_history and (len(switches) != args.turns // 10 or
+                                            journal_rows(app, standby) != standby_seed):
+                    raise RuntimeError("Missing sidebar switch or changed standby history")
+                if args.large_history or args.switch_history:
                     check_large_history(app, sid, seed, args.turns)
                 if args.project_writes:
                     check_project_location(root, app)
@@ -956,6 +1043,8 @@ def run(args, root, policy):
                 check_profile(app)
                 if sampler and sampler.poll() is not None:
                     raise RuntimeError("WebView2 sampling ended before the desktop run finished")
+                if os.name == "nt":
+                    check_no_webview_recovery(app)
             finally:
                 server.shutdown()
                 stop_runtime(child)
@@ -968,9 +1057,10 @@ def run(args, root, policy):
                     if sampler.returncode:
                         raise RuntimeError("WebView2 sampler failed")
                     # Keep peak diagnostics even when a turn or journal check
-                    # failed before completion. Only the large-output soak has a limit.
+                    # failed before completion. Both large-output soaks have a limit.
                     summarize(root, args.fixed_webview2[1] if args.fixed_webview2 else None,
-                              browser_limit_mib=1024 if args.large_output else None)
+                              browser_limit_mib=1024 if model.large_output else None,
+                              switches=switches if switches else None)
         if missing:
             raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
@@ -1027,6 +1117,8 @@ if __name__ == "__main__":
                         help="Seed over 8 MiB and 8192 rows, verify on-disk history and repair transfers")
     parser.add_argument("--large-output", action="store_true",
                         help="Stream about 100 KiB of build logs per reply, verify rendering and journal repair")
+    parser.add_argument("--switch-history", action="store_true",
+                        help="Stream large replies and click between two 8200-row histories every ten turns")
     parser.add_argument("--inspect-transcript", action="store_true",
                         help="Check rendering with --features desktop-viewport-test. On Windows, "
                              "--stream and at least 10 turns also minimize and restore the test window")
@@ -1037,6 +1129,10 @@ if __name__ == "__main__":
     mode.add_argument("--project-writes", action="store_true",
                       help="Exercise Responses project writes with approval granted and pending")
     args = parser.parse_args()
+    if args.switch_history and (not args.inspect_transcript or args.turns < 20
+                                or args.turns % 10 or args.large_history or args.large_output or args.stream):
+        parser.error("--switch-history requires --inspect-transcript and a multiple of ten turns >=20, "
+                     "with no other stream/history mode")
     if args.large_history and (not args.inspect_transcript or args.turns < 8):
         parser.error("--large-history requires --inspect-transcript and at least eight turns")
     if args.large_output and (args.large_history or args.stream or not args.inspect_transcript or args.turns < 100):
