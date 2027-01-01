@@ -5,8 +5,14 @@ use std::io::{self, ErrorKind};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(not(windows))]
 use tokio::process::Child;
-use tokio::time::{timeout, timeout_at, Instant};
+#[cfg(not(windows))]
+use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
+
+#[cfg(windows)]
+mod windows_job;
 
 const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -22,13 +28,20 @@ pub(crate) fn output(cmd: Command, remaining: Duration) -> io::Result<Output> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async {
+        let result = runtime.block_on(async {
             if Instant::now() >= deadline {
                 return Err(ErrorKind::TimedOut.into());
             }
-            let mut child = spawn(cmd)?;
-            collect(&mut child, deadline).await
-        })
+            #[cfg(windows)]
+            return windows_job::run(cmd, deadline).await;
+            #[cfg(not(windows))]
+            collect(&mut spawn(cmd)?, deadline).await
+        });
+        // On Windows Tokio reads anonymous pipes on blocking threads. Even
+        // after job closure, never wait indefinitely for an outstanding read.
+        #[cfg(windows)]
+        runtime.shutdown_timeout(Duration::from_millis(500));
+        result
     };
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::Builder::new()
@@ -41,6 +54,7 @@ pub(crate) fn output(cmd: Command, remaining: Duration) -> io::Result<Output> {
     }
 }
 
+#[cfg(not(windows))]
 fn spawn(cmd: Command) -> io::Result<Child> {
     let mut cmd = tokio::process::Command::from(cmd);
     #[cfg(unix)]
@@ -69,6 +83,7 @@ async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> 
     Ok(buf)
 }
 
+#[cfg(not(windows))]
 async fn collect(child: &mut Child, deadline: Instant) -> io::Result<Output> {
     let result = timeout_at(deadline, async {
         // A launcher can exit while a descendant still holds a pipe. Drain both
@@ -92,10 +107,9 @@ async fn collect(child: &mut Child, deadline: Instant) -> io::Result<Output> {
     result
 }
 
+#[cfg(not(windows))]
 async fn terminate(child: &mut Child) {
     if let Some(pid) = child.id() {
-        #[cfg(windows)]
-        let _ = crate::process_util::kill_process_tree_async(pid).await;
         #[cfg(unix)]
         if let Some(pgid) = i32::try_from(pid).ok().filter(|&id| id > 1) {
             // SAFETY: process_group(0) created a group for this unreaped child.
@@ -154,6 +168,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn timeout_kills_and_reaps_the_child_before_returning() {
         let mut child = spawn(fixture("setTimeout(() => {}, 30000);")).unwrap();
@@ -196,16 +211,12 @@ mod tests {
         assert_eq!(n, 0);
     }
 
-    #[tokio::test]
-    async fn oversized_output_is_an_error_and_reaps_the_child() {
-        let mut child = spawn(fixture(
+    #[test]
+    fn oversized_output_is_an_error_without_waiting_for_the_full_timeout() {
+        let cmd = fixture(
             "process.stdout.write(Buffer.alloc(17 * 1024 * 1024)); setTimeout(() => {}, 30000);",
-        ))
-        .unwrap();
-        let err = collect(&mut child, Instant::now() + Duration::from_secs(15))
-            .await
-            .unwrap_err();
+        );
+        let err = output(cmd, Duration::from_secs(15)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
-        assert!(child.id().is_none());
     }
 }

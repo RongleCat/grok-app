@@ -18,12 +18,19 @@ pub(super) async fn run(
     client: &Arc<AcpClient>,
     events: Events,
     prompt: &str,
-    deadline: Duration,
+    budget: Duration,
     progress: Option<&OfficialProgressCb>,
 ) -> Result<String, String> {
     let request = async {
+        // Opening a session and applying the model consume the same budget
+        // as the prompt. Collect still owns cleanup if spawn used it all.
+        let started = tokio::time::Instant::now();
+        let remaining = || budget.saturating_sub(started.elapsed());
+        if budget.is_zero() {
+            return Err(Failure::Setup("official ACP timeout".into()));
+        }
         let (sid, _) = timeout(
-            Duration::from_secs(45),
+            remaining().min(Duration::from_secs(45)),
             client.initialize_and_open_session(None, false),
         )
         .await
@@ -32,7 +39,7 @@ pub(super) async fn run(
         if client.needs_session_effort(OFFICIAL_CATALOG_MODEL)
             && !matches!(
                 timeout(
-                    Duration::from_secs(5),
+                    remaining().min(Duration::from_secs(5)),
                     client.set_model_for(&sid, OFFICIAL_CATALOG_MODEL)
                 )
                 .await,
@@ -50,7 +57,11 @@ pub(super) async fn run(
                 tool_status: Some("in_progress".into()),
             });
         }
-        match timeout(deadline, client.prompt(prompt)).await {
+        let left = remaining();
+        if left.is_zero() {
+            return Err(Failure::Setup("official ACP timeout".into()));
+        }
+        match timeout(left, client.prompt(prompt)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(Failure::Prompt(format!(
                 "official ACP prompt: {}",
@@ -207,6 +218,18 @@ mod tests {
                 done: false,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn an_expired_budget_skips_initialization_and_still_reaps_the_client() {
+        let client = AcpClient::test_stub(true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let result = timeout(LIMIT, run(&client, rx, "unused", Duration::ZERO, None))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "official ACP timeout");
+        assert!(tx.is_closed());
+        assert!(!client.is_alive());
     }
 
     #[tokio::test]

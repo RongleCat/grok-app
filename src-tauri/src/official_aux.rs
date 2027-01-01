@@ -23,7 +23,7 @@ pub use native_media_hook_stdio::dispatch_native_media_hook;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -223,9 +223,26 @@ pub fn run_official_headless(
     max_turns: u32,
     timeout: Duration,
 ) -> Result<String, String> {
+    run_official_headless_since(prompt, max_turns, Instant::now(), timeout)
+}
+
+fn headless_timeout(timeout: Duration) -> String {
+    format!("official aux timed out after {}s", timeout.as_secs())
+}
+
+fn run_official_headless_since(
+    prompt: &str,
+    max_turns: u32,
+    started: Instant,
+    timeout: Duration,
+) -> Result<String, String> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         return Err("prompt is empty".into());
+    }
+    // Blocking-pool queue time also consumes the original ACP budget.
+    if started.elapsed() >= timeout {
+        return Err(headless_timeout(timeout));
     }
     if !official_aux_available() {
         return Err(
@@ -272,46 +289,40 @@ pub fn run_official_headless(
         prompt.len()
     );
 
-    let started = Instant::now();
-    // `Command::output()` cannot be interrupted once the child wedges. Poll a
-    // spawned child instead so the timeout actually kills the fallback and
-    // releases the caller's side-channel slot.
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("official aux spawn: {e}"))?;
-    loop {
-        if child
-            .try_wait()
-            .map_err(|e| format!("official aux wait: {e}"))?
-            .is_some()
-        {
-            break;
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "official aux timed out after {}s",
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("official aux wait: {e}"))?;
+    collect_headless_output(cmd, started, timeout)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if !output.status.success() && stdout.trim().is_empty() {
-        let preview: String = stderr.chars().take(500).collect();
-        return Err(format!("official aux failed: {preview}"));
-    }
+fn collect_headless_output(
+    cmd: Command,
+    started: Instant,
+    timeout: Duration,
+) -> Result<String, String> {
+    // Drain both pipes while the child runs. A descendant can hold either
+    // pipe open after the launcher exits, so EOF must share the deadline.
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let output = crate::cli_headless::output(cmd, remaining).map_err(|e| {
+        use std::io::ErrorKind;
+        match e.kind() {
+            ErrorKind::TimedOut => headless_timeout(timeout),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => {
+                format!("official aux spawn: {e}")
+            }
+            _ => format!("official aux wait: {e}"),
+        }
+    })?;
+
+    let stdout = String::from_utf8(output.stdout)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     if stdout.trim().is_empty() {
-        let preview: String = stderr.chars().take(500).collect();
-        return Err(format!("official aux empty: {preview}"));
+        let preview: String = String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(500)
+            .collect();
+        return Err(if output.status.success() {
+            format!("official aux empty: {preview}")
+        } else {
+            format!("official aux failed: {preview}")
+        });
     }
     Ok(stdout)
 }
@@ -352,6 +363,7 @@ pub async fn run_official_acp_job(
     timeout: Duration,
     progress: Option<OfficialProgressCb>,
 ) -> Result<String, String> {
+    let started = Instant::now();
     let prompt = prompt.trim();
     if prompt.is_empty() {
         return Err("prompt is empty".into());
@@ -363,8 +375,15 @@ pub async fn run_official_acp_job(
         );
     }
 
-    match run_official_acp_job_inner(prompt, max_turns, timeout, progress.clone()).await {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("official ACP timeout".into());
+    }
+    match run_official_acp_job_inner(prompt, max_turns, remaining, progress.clone()).await {
         Ok(text) => Ok(text),
+        // A timed-out prompt may already have run. Never start a second job
+        // with a fresh model budget when there is no time left for fallback.
+        Err(e) if started.elapsed() >= timeout => Err(e),
         Err(e) => {
             tracing::warn!(
                 target: "official_aux",
@@ -378,11 +397,11 @@ pub async fn run_official_acp_job(
                 });
             }
             let p = prompt.to_string();
-            let mt = max_turns;
-            let to = timeout;
-            tokio::task::spawn_blocking(move || run_official_headless(&p, mt, to))
-                .await
-                .map_err(|e| format!("join: {e}"))?
+            tokio::task::spawn_blocking(move || {
+                run_official_headless_since(&p, max_turns, started, timeout)
+            })
+            .await
+            .map_err(|e| format!("join: {e}"))?
         }
     }
 }
@@ -393,6 +412,7 @@ async fn run_official_acp_job_inner(
     timeout: Duration,
     progress: Option<OfficialProgressCb>,
 ) -> Result<String, String> {
+    let started = Instant::now();
     let home = ensure_official_aux_home()?;
     let settings = store::load_settings();
     let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
@@ -441,11 +461,21 @@ No repo edits. Prefer built-in tools. Keep the final answer concise and complete
         timeout
     );
 
+    if started.elapsed() >= timeout {
+        return Err("official ACP timeout".into());
+    }
     let (client, events) = AcpClient::spawn_with_home(cli_path, cwd, "independent", opts)
         .await
         .map_err(|e| format!("official ACP spawn: {}", e.message))?;
 
-    acp_job::run(&client, events, prompt, timeout, progress.as_ref()).await
+    acp_job::run(
+        &client,
+        events,
+        prompt,
+        timeout.saturating_sub(started.elapsed()),
+        progress.as_ref(),
+    )
+    .await
 }
 
 // ── Capability wrappers ─────────────────────────────────────────────────────
@@ -1961,6 +1991,64 @@ pub async fn prepare_x_search_block_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(source: &str) -> Command {
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", source]);
+        cmd
+    }
+
+    #[test]
+    fn headless_drains_both_pipes_and_keeps_nonzero_answers() {
+        let cmd = fixture(
+            "process.stdout.write('x'.repeat(524288)); process.stderr.write('y'.repeat(524288)); process.exitCode = 17;",
+        );
+        let output = collect_headless_output(cmd, Instant::now(), Duration::from_secs(15)).unwrap();
+        assert_eq!(output, "x".repeat(524288));
+        let cmd = fixture("process.stdout.write('answer\\n');");
+        assert_eq!(
+            collect_headless_output(cmd, Instant::now(), Duration::from_secs(15)).unwrap(),
+            "answer\n"
+        );
+    }
+
+    #[test]
+    fn headless_reports_empty_and_failed_with_bounded_diagnostics() {
+        for (code, reason) in [(0, "empty"), (1, "failed")] {
+            let cmd = fixture(&format!(
+                "process.stdout.write('  '); process.stderr.write('文'.repeat(600)); process.exitCode = {code};"
+            ));
+            let err =
+                collect_headless_output(cmd, Instant::now(), Duration::from_secs(15)).unwrap_err();
+            assert_eq!(err, format!("official aux {reason}: {}", "文".repeat(500)));
+        }
+    }
+
+    #[test]
+    fn headless_missing_command_is_a_spawn_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = Command::new(dir.path().join("missing-cli"));
+        let err =
+            collect_headless_output(cmd, Instant::now(), Duration::from_secs(15)).unwrap_err();
+        assert!(err.starts_with("official aux spawn:"), "{err}");
+    }
+
+    #[test]
+    fn expired_acp_budget_cannot_start_a_headless_retry() {
+        let timeout = Duration::from_secs(1);
+        let started = Instant::now() - Duration::from_secs(2);
+        // The first guard precedes credentials and profile resolution. The
+        // second also covers the timeout expiring during CLI discovery.
+        let expected = "official aux timed out after 1s";
+        assert_eq!(
+            run_official_headless_since("unused", 1, started, timeout).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            collect_headless_output(Command::new("nonexistent-cli"), started, timeout).unwrap_err(),
+            expected
+        );
+    }
 
     #[test]
     fn dispatch_rejects_unknown() {
