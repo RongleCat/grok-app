@@ -5,6 +5,9 @@ description = "Grok — desktop workbench for Grok Build CLI"
 authors = ["RongleCat"]
 edition = "2021"
 
+[features]
+desktop-viewport-test = []
+
 [lib]
 name = "grok_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

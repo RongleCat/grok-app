@@ -323,11 +323,12 @@ On Windows, `scripts/Sample-GrokWebView2.ps1` samples the test instance and WebV
 For heavier testing, add `--stream` to the soak. Every fifth reply sends a
 table and a code block in 16 delayed chunks. The final journal must contain
 each complete reply in order. The Windows workflow's `inspect_transcript`
-option combines this with `--inspect-transcript` (Node 22). It enables a
-temporary loopback debugging endpoint only on the isolated test WebView2
-process. The probe checks the first, middle and final reply in the chat
-viewport, including virtualized row counts in long chats. Use a disposable
-runner. The release build and ordinary launches do not enable this endpoint.
+option combines this with `--inspect-transcript`. For a local run, build with
+`pnpm tauri build --debug --no-bundle --ci --features desktop-viewport-test`.
+The test reads numeric counters from the main WebView for the first, middle
+and final replies, including virtualized row counts in long chats. It opens
+no debugging port. The probe requires the explicit feature, a debug build,
+the runtime test flag and a disposable app home. Release builds exclude it.
 Keep this workload separate from the shorter replies in earlier reports.
 
 ### Windows smoke matrix (before shipping freeze fixes)

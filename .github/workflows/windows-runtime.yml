@@ -56,7 +56,7 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
       - run: pnpm install --frozen-lockfile
       - name: Build desktop with embedded UI
-        run: pnpm tauri build --debug --no-bundle --ci
+        run: pnpm tauri build --debug --no-bundle --ci ${{ inputs.inspect_transcript && '--features desktop-viewport-test' || '' }}
       - name: Verify fresh CLI installation and WebView2 lifecycle
         working-directory: src-tauri
         shell: pwsh

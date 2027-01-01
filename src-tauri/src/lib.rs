@@ -83,6 +83,8 @@ mod side_browser_host;
 mod command_registry;
 
 mod commands;
+#[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+mod desktop_viewport_test;
 
 mod pet_quick;
 mod pet_window;
@@ -762,6 +764,8 @@ pub fn run() {
                     }
                 }
             }
+            #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+            desktop_viewport_test::install(window.clone());
             window_min::apply_main(window.app_handle());
 
             #[cfg(target_os = "macos")]

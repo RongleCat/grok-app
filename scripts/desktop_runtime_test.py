@@ -158,20 +158,14 @@ class ProjectWritesTest(unittest.TestCase):
 
 
 class DesktopRuntimeTest(unittest.TestCase):
-    def test_inspection_is_limited_to_the_current_test_webview_listener(self):
-        verify = runtime["verify_debug_owner"]
-        rows = [
-            {"Role": "browser", "PID": "10", "Sample": "1"},
-            {"Role": "browser", "PID": "12", "Sample": "2"},
-            {"Role": "app", "PID": "13", "Sample": "2"},
-        ]
-        line = "  TCP    127.0.0.1:51512    0.0.0.0:0    LISTENING    12"
-        verify(rows, line, 51512)
-        for bad in ("", line[:-2] + "10", line[:-2] + "13", line[:-2] + "999",
-                    line.replace("127.0.0.1", "0.0.0.0"), line.replace("51512", "51513"),
-                    line.replace("0.0.0.0:0", "127.0.0.1:51513")):
-            with self.assertRaisesRegex(RuntimeError, "ownership"):
-                verify(rows, bad, 51512)
+    def test_viewport_requires_one_visible_current_reply_and_bounded_long_chats(self):
+        check = runtime["check_viewport"]
+        self.assertTrue(check([1, 1, 1, 2, 42, 0, 0], 1))
+        self.assertTrue(check([350, 1, 1, 14, 432, 1, 0], 350))
+        for invalid in (None, [], [349, 1, 1, 14, 432, 1, 0], [350, 2, 1, 14, 432, 1, 0],
+                        [350, 1, 0, 14, 432, 1, 0], [350, 1, 1, 14, 432, 0, 0],
+                        [350, 1, 1, 700, 5021, 1, 0]):
+            self.assertFalse(check(invalid, 350))
 
     def summarize_browsers(self, browsers, *, expected=None, version="155"):
         rows = ["Sample,Role,PID,PrivateBytes,FileVersion,StartUtc"]
