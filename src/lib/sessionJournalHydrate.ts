@@ -111,12 +111,20 @@ export function projectJournalToChat(opts: {
   cached: ChatMessage[] | undefined;
   liveState: SessionState | string | null | undefined;
 }): ChatMessage[] {
-  return ensureBusyTurnStreaming(
-    weaveToolsIntoAssistantSegments(
-      preferSessionMessages(opts.cached, mapStoredMessagesToChat(opts.stored)),
-    ),
-    opts.liveState,
+  return projectJournal(opts).chosen;
+}
+
+function projectJournal(opts: Parameters<typeof projectJournalToChat>[0]) {
+  const mapped = mapStoredMessagesToChat(opts.stored);
+  const preferred = preferSessionMessages(opts.cached, mapped);
+  // Check provenance before weaving tools, which creates new assistant rows.
+  // A completed live cache often yields the exact disk rows in a new array.
+  const fromDisk = preferred === mapped || (preferred.length === mapped.length &&
+    preferred.every((row, index) => row === mapped[index]));
+  const chosen = ensureBusyTurnStreaming(
+    weaveToolsIntoAssistantSegments(preferred), opts.liveState,
   );
+  return { chosen, fromDisk };
 }
 
 /**
@@ -229,7 +237,7 @@ async function refinePaintedJournal(opts: {
   }
   if (!resolved.length && !classifyByPath && !classifyFailed) return;
   // An older classification must not recreate an evicted or rewound chat.
-  if (!stillThisOpen()) return;
+  if (!stillThisOpen() || store.wasDeleted(sessionId)) return;
   const latest = store.getCached(sessionId);
   if (!latest) return;
   const next = refineJournalAttachments(latest, {
@@ -266,10 +274,10 @@ export async function hydrateSessionJournal(opts: {
       io.sessionMessages(sessionId, { reconcile }),
       loadTimeoutMs,
     );
-    if (!opts.stillThisOpen()) {
+    if (!opts.stillThisOpen() || store.wasDeleted(sessionId)) {
       // Warm an abandoned open only if a newer send/rewind has not replaced
       // the cache during the read. Deferred reconciles always drop.
-      if (!reconcile && initial === store.getCached(sessionId)) {
+      if (!reconcile && !store.wasDeleted(sessionId) && initial === store.getCached(sessionId)) {
         try {
           const mappedEarly = mapStoredMessagesToChat(stored);
           const early = preferSessionMessages(initial, mappedEarly);
@@ -290,7 +298,7 @@ export async function hydrateSessionJournal(opts: {
     }
 
     const cachedBeforePaint = store.getCached(sessionId);
-    const chosen = projectJournalToChat({
+    const { chosen, fromDisk } = projectJournal({
       stored,
       cached: cachedBeforePaint,
       liveState: opts.liveState,
@@ -300,6 +308,10 @@ export async function hydrateSessionJournal(opts: {
       reconcile &&
       sessionJournalLooksUnchanged(store.getCached(sessionId), chosen)
     ) {
+      // The cheap no-paint test only checks ids. Certify actual rows separately.
+      if (fromDisk && cachedBeforePaint) {
+        store.confirmJournalSnapshot(sessionId, cachedBeforePaint, chosen);
+      }
       return {
         status: "applied",
         unchanged: true,
@@ -317,7 +329,7 @@ export async function hydrateSessionJournal(opts: {
     const stripped = stripAutomationFences(chosen);
     store.setMessages(stripped);
     if (!reconcile) store.finishJournalLoad(sessionId);
-    store.rememberDiskSnapshot(sessionId, cachedBeforePaint, stripped);
+    store.rememberDiskSnapshot(sessionId, fromDisk ? undefined : cachedBeforePaint, stripped);
 
     const refinePromise = reconcile
       ? undefined
@@ -363,7 +375,7 @@ export async function hydrateSessionJournal(opts: {
         usage: emptyUsage,
       };
     }
-    if (!opts.stillThisOpen()) {
+    if (!opts.stillThisOpen() || store.wasDeleted(sessionId)) {
       store.abortJournalLoad(sessionId);
       return {
         status: "aborted",

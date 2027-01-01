@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import "@/test/jsdomStubs";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConversationThread } from "@/components/lobe-chat/ConversationThread";
@@ -9,6 +9,8 @@ import { createStopLatchState } from "@/lib/stopLatch";
 import { buildBackgroundFleet } from "@/lib/backgroundFleet";
 import { backgroundFleetEvents, pushFleetEvent } from "@/lib/backgroundTasksStore";
 import { subagentStore } from "@/lib/subagentStore";
+import { MAX_IDLE_JOURNALS, sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
+import { pollSessionJournal } from "@/lib/api";
 import { useSessionHostEvents, type SessionHostEventsCtx } from "./useSessionHostEvents";
 
 const listeners = new Map<string, (payload: unknown) => void>();
@@ -16,7 +18,7 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   isTauri: () => true,
   sessionGetState: async () => IDLE_SNAPSHOT,
-  pollSessionJournal: async () => ({ messages: null, revision: "" }),
+  pollSessionJournal: vi.fn(async () => ({ messages: null, revision: "" })),
   listen: async (event: string, callback: (payload: unknown) => void) => {
     listeners.set(event, callback);
     return () => listeners.delete(event);
@@ -25,7 +27,63 @@ vi.mock("@/lib/api", async (original) => ({
 
 afterEach(() => {
   cleanup();
+  sessionTranscriptStore.resetForTests();
   vi.useRealTimers();
+});
+
+it("retires journal-confirmed live chats and drops queued events after deletion", async () => {
+  vi.useFakeTimers();
+  const store = sessionTranscriptStore;
+  const viewing = { current: null as string | null };
+  const patch = vi.fn(store.patchSession.bind(store));
+  const host: Partial<SessionHostEventsCtx> = {
+    viewingSessionIdRef: viewing,
+    messagesBySessionRef: { current: store.getBySessionMap() },
+    patchSessionMessages: patch,
+    sendInFlightBySessionRef: { current: new Set() },
+    liveHostRef: { current: IDLE_SNAPSHOT },
+    liveMapRef: { current: {} },
+    isSecondaryWindowRef: { current: false },
+    secondaryFocusSessionIdRef: { current: null },
+    clearTurnClock: vi.fn(), setLiveMap: vi.fn(), setLiveHost: vi.fn(),
+    setSessionChangesById: vi.fn(),
+    planBySessionRef: { current: new Map() },
+    clearPendingGatesRef: { current: vi.fn() },
+    tryApplyAutomationFromSession: vi.fn(),
+  };
+  const { result } = renderHook(() => useSessionHostEvents(host as SessionHostEventsCtx));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  for (let i = 0; i < MAX_IDLE_JOURNALS + 2; i++) {
+    const id = "turn" + i;
+    viewing.current = id;
+    store.setViewingSessionId(id);
+    const answer: ChatMessage = { id: "answer", role: "assistant", content: "ok" };
+    store.setMessages([pending[0]!, { ...answer, streaming: true }]);
+    vi.mocked(pollSessionJournal).mockResolvedValueOnce({
+      revision: id, messages: [{ ...pending[0]!, id: "host-user" }, answer],
+    });
+    await act(async () => {
+      listeners.get("session://journal_reconciled")!({ sessionId: id });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+  expect(patch).toHaveBeenCalledTimes(MAX_IDLE_JOURNALS + 2);
+  expect(store.getCached("turn0")).toBeUndefined();
+  const sessionId = viewing.current!;
+  const chunk = { sessionId, messageId: "missing", text: "late", kind: "assistant" };
+  act(() => {
+    listeners.get("session://subagent")!({ sessionId, subagentId: "worker", phase: "spawned" });
+    listeners.get("session://stream")!(chunk);
+    result.current(sessionId);
+    patch.mockClear();
+    listeners.get("session://stream")!({ ...chunk, done: true });
+    listeners.get("session://subagent")!({ sessionId, subagentId: "late", phase: "spawned" });
+    listeners.get("session://journal_reconciled")!({ sessionId });
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+  expect(subagentStore.list(sessionId).map((run) => run.finished)).toEqual([true]);
+  expect(patch).not.toHaveBeenCalled();
+  expect(store.getCached(sessionId)).toBeUndefined();
 });
 
 const pending: ChatMessage[] = [

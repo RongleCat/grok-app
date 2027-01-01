@@ -14,7 +14,9 @@
  */
 
 import type { ChatMessage } from "@/lib/session";
+import { isClientOptimisticId } from "@/lib/session/rewind";
 import { isSessionBusy } from "@/lib/session/types";
+import { cancelSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { sessionLiveMapStore } from "@/lib/sessionLiveMapStore";
 import { resolveTranscriptContentNotifyMs } from "@/lib/streamRenderPolicy";
 
@@ -87,6 +89,62 @@ function metaStructuralEqual(
 
 type Listener = () => void;
 
+// Shallow comparison only. Nested tool metadata is kept unless identical by
+// reference, and token reveal offsets are deliberately absent after replay.
+function sameJournalList(
+  local?: readonly (string | object)[],
+  saved?: readonly (string | object)[],
+): boolean {
+  if (local === saved) return true;
+  if ((local?.length ?? 0) !== (saved?.length ?? 0)) return false;
+  if (!local || !saved) return true;
+  return local.every((a, i) => {
+    const b = saved[i]!;
+    if (a === b) return true;
+    if (typeof a === "string" || typeof b === "string") return false;
+    return Object.keys(a).every((key) =>
+      key === "chunkEnds" || Reflect.get(a, key) === Reflect.get(b, key));
+  });
+}
+
+// Compare live fields only on a successful journal read, never on token
+// delivery. Host ids and timestamps replace optimistic user ids on disk.
+function matchesJournalRow(row: ChatMessage, disk: ChatMessage, answered: boolean): boolean {
+  if (row === disk) return true;
+  if (row.role !== disk.role || row.content !== disk.content ||
+      row.thought !== disk.thought || row.marker !== disk.marker ||
+      !!row.isError !== !!disk.isError || row.streaming || disk.streaming) return false;
+  if (row.id !== disk.id && !(answered && row.role === "user" &&
+      isClientOptimisticId(row.id) && !isClientOptimisticId(disk.id))) return false;
+  if (!sameJournalList(row.attachments, disk.attachments)) return false;
+  for (const key of Object.keys(row) as (keyof ChatMessage)[]) {
+    if (key === "createdAt" || key === "id" || key === "streaming" ||
+        key === "attachments" || key === "isError" || row[key] === disk[key]) continue;
+    if (key === "segments" || key === "thoughtPhases" || key === "leadFragments") {
+      if (!sameJournalList(row[key], disk[key])) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The host stops the session before acknowledging deletion. Briefly remember
+// recent ids for queued events, including writes through the shared Map ref.
+class TranscriptCache extends Map<string, ChatMessage[]> {
+  readonly deleted = new Set<string>();
+
+  forget(id: string): void {
+    this.delete(id);
+    this.deleted.add(id);
+    if (this.deleted.size > 512) this.deleted.delete(this.deleted.values().next().value!);
+  }
+
+  override set(id: string, rows: ChatMessage[]): this {
+    return this.deleted.has(id) ? this : super.set(id, rows);
+  }
+}
+
 class SessionTranscriptStore {
   private messages: ChatMessage[] = [];
   /**
@@ -104,7 +162,7 @@ class SessionTranscriptStore {
     journalLoading: false,
     journalHydrated: false,
   };
-  private bySession = new Map<string, ChatMessage[]>();
+  private bySession = new TranscriptCache();
   // Key by array identity: replacing a cached projection with a live turn,
   // an optimistic send or a rewind automatically removes its eligibility.
   private readonly diskSnapshots = new WeakMap<ChatMessage[], { id: string; chars: number }>();
@@ -160,6 +218,10 @@ class SessionTranscriptStore {
 
   getCached(sessionId: string): ChatMessage[] | undefined {
     return this.bySession.get(sessionId);
+  }
+
+  wasDeleted(sessionId: string | null | undefined): boolean {
+    return !!sessionId && this.bySession.deleted.has(sessionId);
   }
 
   setViewingSessionId(sessionId: string | null): void {
@@ -255,10 +317,10 @@ class SessionTranscriptStore {
       opts?.ownerSessionId !== undefined
         ? opts.ownerSessionId
         : this.getViewingSessionId();
-    if (viewing) {
-      this.bySession.set(viewing, next);
-      this.messagesOwnerSessionId = viewing;
-    }
+    // A draft also replaces the prior owner. Deleting that prior chat later
+    // must not clear a pending first message with no assigned session id.
+    this.messagesOwnerSessionId = viewing;
+    if (viewing) this.bySession.set(viewing, next);
 
     if (structural) {
       this.meta = {
@@ -317,12 +379,14 @@ class SessionTranscriptStore {
 
   /** Mark the viewing session as waiting on a cold journal read. */
   beginJournalLoad(sessionId: string): void {
+    if (this.wasDeleted(sessionId)) return;
     this.loadingSessionId = sessionId;
     this.syncJournalMeta();
   }
 
   /** Journal read finished (including a confirmed empty journal). */
   finishJournalLoad(sessionId: string): void {
+    if (this.wasDeleted(sessionId)) return;
     this.hydratedSessionIds.add(sessionId);
     if (this.loadingSessionId === sessionId) {
       this.loadingSessionId = null;
@@ -351,6 +415,7 @@ class SessionTranscriptStore {
    */
   setMessages(next: ChatMessage[] | MessagesReducer): void {
     const viewing = this.getViewingSessionId();
+    if (this.wasDeleted(viewing)) return;
     const resolved =
       typeof next === "function"
         ? (next as MessagesReducer)(
@@ -371,7 +436,7 @@ class SessionTranscriptStore {
     targetSessionId: string | null | undefined,
     reduce: MessagesReducer,
   ): void {
-    if (!targetSessionId) return;
+    if (!targetSessionId || this.wasDeleted(targetSessionId)) return;
     const base = this.baseForSession(targetSessionId);
     const next = reduce(base);
     this.bySession.set(targetSessionId, next);
@@ -384,6 +449,22 @@ class SessionTranscriptStore {
   cacheSession(sessionId: string, messages: ChatMessage[]): void {
     this.bySession.delete(sessionId);
     this.bySession.set(sessionId, messages);
+  }
+
+  /** A live turn becomes evictable only after a matching persisted replay. */
+  confirmJournalSnapshot(id: string, current: ChatMessage[], journal: ChatMessage[]): void {
+    if (this.bySession.get(id) !== current || this.diskSnapshots.get(current)?.id === id) return;
+    if (current.length !== journal.length) return;
+    // Reject stale tails before walking a long history. A repeated user prompt
+    // alone cannot prove that a newly queued send has reached the host.
+    let answered = false;
+    for (let i = current.length - 1; i >= 0; i--) {
+      const row = current[i]!;
+      if (!matchesJournalRow(row, journal[i]!, answered)) return;
+      if (row.role === "assistant") answered = true;
+      if (row.role === "user") answered = false;
+    }
+    this.rememberDiskSnapshot(id, undefined, current);
   }
 
   /** Mark only projections built entirely from a successful journal read. */
@@ -419,14 +500,16 @@ class SessionTranscriptStore {
   }
 
   deleteSession(sessionId: string): void {
-    this.bySession.delete(sessionId);
+    cancelSessionJournalPoll(sessionId);
+    this.bySession.forget(sessionId);
     this.hydratedSessionIds.delete(sessionId);
     if (this.loadingSessionId === sessionId) {
       this.loadingSessionId = null;
-      this.syncJournalMeta();
     }
     if (this.messagesOwnerSessionId === sessionId) {
-      this.messagesOwnerSessionId = null;
+      this.commitViewing([], { forceStructural: true, ownerSessionId: null });
+    } else {
+      this.syncJournalMeta();
     }
   }
 
@@ -452,6 +535,7 @@ class SessionTranscriptStore {
       journalHydrated: false,
     };
     this.bySession.clear();
+    this.bySession.deleted.clear();
     this.viewingSessionId = null;
     this.viewingIdResolver = null;
   }

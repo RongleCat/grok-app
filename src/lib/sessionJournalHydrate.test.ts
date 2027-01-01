@@ -167,6 +167,77 @@ describe("hydrateSessionJournal", () => {
     sessionLiveMapStore.resetForTests();
   });
 
+  it("bounds reopened live turns once disk supplies the whole transcript", async () => {
+    const store = sessionTranscriptStore;
+    async function open(id: string) {
+      store.setViewingSessionId(id);
+      return hydrateSessionJournal({
+        sessionId: id,
+        sessionScheduled: false,
+        stillThisOpen: () => true,
+        liveState: "idle",
+        io: ioWith([stored({ id: "prompt", role: "user", content: id }),
+          stored({ id: "reply", content: "complete" })]),
+      });
+    }
+    const live = (id: string) => [user("u-123", id), assistant("reply", "complete")];
+    store.cacheSession("edited", [...live("edited"), user("local", "not persisted")]);
+    await open("edited");
+    for (let i = 0; i < 96; i++) {
+      const id = "live" + i;
+      store.cacheSession(id, live(id));
+      await open(id);
+    }
+    expect(store.getBySessionMap().size).toBe(MAX_IDLE_JOURNALS + 2);
+    expect(store.getCached("edited")?.at(-1)?.content).toBe("not persisted");
+    expect(store.isJournalHydrated("live0")).toBe(false);
+    expect((await open("live0")).painted.map((m) => m.content)).toEqual(["live0", "complete"]);
+  });
+
+  it("a no-paint reconcile with matching ids cannot certify a same-length local edit", async () => {
+    const store = sessionTranscriptStore;
+    store.setViewingSessionId("edited");
+    const local = [user("u", "question"), assistant("a", "edit"), user("u2", "more")];
+    store.setMessages(local);
+    const result = await hydrateSessionJournal({
+      sessionId: "edited",
+      sessionScheduled: false,
+      stillThisOpen: () => true,
+      liveState: "idle",
+      reconcile: true,
+      io: ioWith([local[0]!, assistant("a", "disk"), local[2]!]),
+    });
+    expect(result.unchanged).toBe(true);
+    for (let i = 0; i <= MAX_IDLE_JOURNALS; i++) {
+      store.setViewingSessionId("other" + i);
+      const rows = [assistant("a", "history")];
+      store.setMessages(rows);
+      store.rememberDiskSnapshot("other" + i, undefined, rows);
+    }
+    expect(store.getCached("edited")).toBe(local);
+  });
+
+  it.each([true, false])("a late cold read cannot restore a deleted chat (viewing=%s)", async (viewing) => {
+    const store = sessionTranscriptStore;
+    store.setViewingSessionId("gone");
+    store.beginJournalLoad("gone");
+    const read = hydrateSessionJournal({
+      sessionId: "gone",
+      sessionScheduled: false,
+      stillThisOpen: () => viewing,
+      liveState: "idle",
+      io: ioWith([stored({ id: "a", content: "deleted" })]),
+    });
+    store.deleteSession("gone");
+    store.setViewingSessionId("other");
+    const current = [user("other", "another chat")];
+    store.setMessages(current);
+    expect((await read).status).toBe("aborted");
+    expect(store.getCached("gone")).toBeUndefined();
+    expect(store.isJournalHydrated("gone")).toBe(false);
+    expect(store.getMessages()).toBe(current);
+  });
+
   it("bounds cold disk history and reloads evicted journals without losing newer edits", async () => {
     const store = sessionTranscriptStore;
     async function open(id: string) {

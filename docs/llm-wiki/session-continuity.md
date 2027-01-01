@@ -232,9 +232,19 @@ retry window so a final disk write can still repair the visible answer.
 
 The transcript store keeps up to 16 inactive disk snapshots within a shared
 budget of 8 million UTF-16 units of message, thought and tool output text.
-Only projections built from successful journal reads qualify. Viewing,
+Only projections built from successful journal reads qualify. A completed
+live transcript can rejoin this budget after the journal confirms its
+contents. An unchanged ID list alone cannot confirm local edits. Viewing,
 loading, draft, busy and locally changed rows stay resident. Eviction clears
 the hydration flag so reopening shows the normal loading state and reads disk.
+
+Tool identity belongs to the active turn on `LiveSession`. A busy turn keeps
+its tool identities across foreground and background moves. Resolve sparse
+completion labels before applying a status that can finish the turn. Recheck
+the process, agent and turn before applying prepared output. Reset open IDs,
+heartbeat timestamps, terminal IDs and identity data together on turn reset.
+Permission checks use the original arguments. The 20,000-character limit
+applies to cached display text and tool output.
 
 On Windows, the main view requests WebView2's
 [low memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_19)

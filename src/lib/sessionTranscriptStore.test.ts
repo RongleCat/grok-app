@@ -1,5 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
-import { sessionTranscriptStore } from "./sessionTranscriptStore";
+import { MAX_IDLE_JOURNALS, sessionTranscriptStore } from "./sessionTranscriptStore";
+import { createSessionJournalPoll } from "./sessionJournalPoll";
+import { mapStoredMessagesToChat } from "./mapStoredMessages";
 import type { ChatMessage } from "./session";
 import { resolveTranscriptContentNotifyMs } from "./streamRenderPolicy";
 
@@ -13,6 +15,97 @@ const msg = (
 describe("sessionTranscriptStore", () => {
   beforeEach(() => {
     sessionTranscriptStore.resetForTests();
+  });
+
+  it("only evicts settled turns whose live fields are recoverable from disk", () => {
+    const store = sessionTranscriptStore;
+    const live = [
+      msg({ id: "u-123", role: "user", content: "prompt", attachments: [] }),
+      msg({ id: "a", role: "assistant", content: "done", thoughtPhases: undefined,
+        segments: [{ kind: "content", text: "done", chunkEnds: [1, 4] }] }),
+    ];
+    const disk = mapStoredMessagesToChat([{ ...live[0]!, id: "persisted" }, live[1]!]);
+    const protect: Record<string, Partial<ChatMessage>> = {
+      body: { content: "edit" },
+      thought: { thought: "extra" },
+      phases: { thoughtPhases: ["extra"] },
+      streaming: { streaming: true },
+      tools: { segments: [{ kind: "tool", title: "work", status: "done", toolCallId: "t" }] },
+      timeline: { segments: [{ kind: "content", text: "edit" }] },
+      attachment: { attachments: [{ path: "local", name: "file", isDir: false }] },
+      output: { toolOutput: "not saved" },
+      failed: { isError: true },
+    };
+    const confirm = (id: string, change: Partial<ChatMessage>) => {
+      const rows = [live[0]!, { ...live[1]!, ...change }];
+      store.setViewingSessionId(id);
+      store.setMessages(rows);
+      store.confirmJournalSnapshot(id, rows, disk);
+      return rows;
+    };
+    for (const [id, change] of Object.entries(protect)) confirm(id, change);
+    const pending = live.slice(0, 1);
+    store.cacheSession("pending", pending);
+    store.confirmJournalSnapshot("pending", pending, disk.slice(0, 1));
+    const stale = confirm("changed", {});
+    store.patchSession("changed", (rows) => [...rows, msg({ id: "u2", role: "user" })]);
+    store.confirmJournalSnapshot("changed", stale, disk);
+    for (let i = 0; i < MAX_IDLE_JOURNALS + 2; i++) confirm("ready" + i, {});
+    for (const id of Object.keys(protect)) expect(store.getCached(id)).toHaveLength(2);
+    expect(store.getCached("pending")).toBe(pending);
+    expect(store.getCached("changed")).toHaveLength(3);
+    expect(store.getCached("ready0")).toBeUndefined();
+  });
+
+  it("deleting the previous owner cannot clear an optimistic draft", () => {
+    const store = sessionTranscriptStore;
+    store.setViewingSessionId("old");
+    store.setMessages([msg({ id: "old", role: "user" })]);
+    store.setViewingSessionId(null);
+    const draft = [msg({ id: "u-1", role: "user", content: "new" })];
+    store.setMessages(draft);
+    store.deleteSession("old");
+    expect(store.getMessages()).toBe(draft);
+    expect(store.getMessagesOwnerSessionId()).toBeNull();
+  });
+
+  it("forgets a deleted owner, cancels in-flight repair and ignores queued writes", async () => {
+    const store = sessionTranscriptStore;
+    const rows = [msg({ id: "a", role: "assistant", content: "old" })];
+    store.setViewingIdResolver(() => "gone");
+    store.setMessages(rows);
+    store.finishJournalLoad("gone");
+    const apply = vi.fn(() => true);
+    const poll = createSessionJournalPoll({
+      isViewing: () => true,
+      projection: () => store.getCached("gone"),
+      read: async () => ({ revision: "1", messages: rows }),
+      apply,
+    });
+    try {
+      poll.schedule("gone");
+      store.deleteSession("gone");
+      const late = vi.fn(() => rows);
+      store.setMessages(late);
+      store.patchSession("gone", late);
+      store.getBySessionMap().set("gone", rows);
+      store.cacheSession("gone", rows);
+      store.finishJournalLoad("gone");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(apply).not.toHaveBeenCalled();
+      expect(late).not.toHaveBeenCalled();
+      expect(store.getMessages()).toEqual([]);
+      expect(store.getMessagesOwnerSessionId()).toBeNull();
+      expect(store.getMetaSnapshot()).toMatchObject({ length: 0, journalHydrated: false });
+      expect(store.getCached("gone")).toBeUndefined();
+      store.setViewingIdResolver(null);
+      store.setViewingSessionId("next");
+      store.setMessages(rows);
+      store.deleteSession("gone");
+      expect(store.getMessages()).toBe(rows);
+    } finally {
+      poll.dispose();
+    }
   });
 
   it("notifies content on stream growth but keeps structuralRev stable", () => {

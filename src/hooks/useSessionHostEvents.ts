@@ -2,10 +2,10 @@
  * Host session event subscriptions (session://state, stream, tools, ...).
  * Extracted from AppWorkbench (residual-appworkbench).
  */
-import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { createT } from "@/i18n";
 import type { ContextUsageState } from "@/lib/contextUsage";
-import type { MessagesReducer } from "@/lib/sessionTranscriptStore";
+import { sessionTranscriptStore, type MessagesReducer } from "@/lib/sessionTranscriptStore";
 import type { CompactPendingBefore } from "@/hooks/useCompactDialog";
 import type { GoalOrchEvent } from "@/lib/goalOrch";
 import type { StreamStallView } from "@/lib/streamStallView";
@@ -40,6 +40,7 @@ import {
   applyStreamChunk,
   applyToolEvent,
   applyTurnMarker,
+  IDLE_SNAPSHOT,
   isSessionBusy,
   isSessionLiveStreaming,
   pickRunningTurnTool,
@@ -320,6 +321,18 @@ function maybeOpenChatcutHandoffFromTool(
   }
 }
 
+function settleParentTasks(sessionId: string) {
+  subagentStore.settle(sessionId);
+  settleFleetTasks(sessionId);
+}
+
+function withoutSession<T>(state: Record<string, T>, sessionId: string): Record<string, T> {
+  if (!Object.hasOwn(state, sessionId)) return state;
+  const next = { ...state };
+  delete next[sessionId];
+  return next;
+}
+
 export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
@@ -351,7 +364,10 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
       let lastError: unknown;
       while (!cancelled) {
         try {
-          return await api.listen<T>(event, handler);
+          return await api.listen<T>(event, (payload) => {
+            const sid = (payload as { sessionId?: string } | null)?.sessionId;
+            if (!cancelled && !sessionTranscriptStore.wasDeleted(sid)) handler(payload);
+          });
         } catch (e) {
           lastError = e;
           const delayMs = Math.min(5_000, 250 * 2 ** Math.min(attempt, 4));
@@ -447,7 +463,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
 
         const { schedule: scheduleJournalRehydrate, dispose: disposeJournalPoll } =
           createSessionJournalPoll({
-            isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid,
+            isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid &&
+              !sessionTranscriptStore.wasDeleted(sid),
             projection: (sid) => c.messagesBySessionRef.current.get(sid),
             read: api.pollSessionJournal,
             isStreaming: (sid) => {
@@ -482,6 +499,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               c.messagesBySessionRef.current.set(sid, next);
               // patchSession / setMessages both honor session ownership.
               c.patchSessionMessages(sid, () => next);
+              sessionTranscriptStore.confirmJournalSnapshot(sid, next, woven);
               // Journal often holds the full `grok-automation` fence after a
               // truncated stream. Apply must run post-rehydrate for the
               // *viewed* session too (stream `done` alone is not enough).
@@ -518,7 +536,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           const requestedViewing = c.viewingSessionIdRef.current;
           const requestedOpening = c.openingSessionIdRef?.current ?? null;
           const snap = await api.sessionGetState();
-          if (!cancelled) {
+          if (!cancelled && !sessionTranscriptStore.wasDeleted(snap.sessionId)) {
           c.setLiveHost(snap);
           c.liveHostRef.current = snap;
           // Project Host live row into liveMap for sidebar busy badges.
@@ -615,11 +633,6 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           !!sessionId && !lastError &&
           (state === "connecting" || state === "ready") &&
           connectingSend(sessionId);
-
-        const settleParentTasks = (sessionId: string) => {
-          subagentStore.settle(sessionId);
-          settleFleetTasks(sessionId);
-        };
 
         track(
           listenWithRetry<SessionSnapshot>("session://state", (s) => {
@@ -895,7 +908,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           const bySid = new Map<string, HostToolEvent[]>();
           for (const p of events) {
             const sid = p.sessionId || c.viewingSessionIdRef.current;
-            if (!sid || !p.toolCallId) continue;
+            if (!sid || !p.toolCallId || sessionTranscriptStore.wasDeleted(sid)) continue;
             const list = bySid.get(sid);
             if (list) list.push(p);
             else bySid.set(sid, [p]);
@@ -968,7 +981,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
 
         // Batch high-frequency stream tokens before React setState (long turns).
         const applyStreamToUi = (chunk: StreamPayload) => {
-          if (cancelled) return;
+          if (cancelled || sessionTranscriptStore.wasDeleted(chunk.sessionId)) return;
           // Ignore empty terminal ticks that only flip done
           if (!chunk.text && !chunk.done) return;
           // Anti-replay vs late answer after early ready (see streamLateToken).
@@ -1918,4 +1931,18 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
     };
   
   }, [patchSessionMessages, tryApplyAutomationFromSession]);
+
+  // Called only after the host has stopped the agent and confirmed deletion.
+  // Use the latest bindings in case the user switched chats during the IPC.
+  return useCallback((sessionId: string) => {
+    const c = ctxRef.current;
+    sessionTranscriptStore.deleteSession(sessionId);
+    settleParentTasks(sessionId);
+    c.clearTurnClock(sessionId);
+    c.planBySessionRef.current.delete(sessionId);
+    c.clearPendingGatesRef.current(sessionId);
+    c.setSessionChangesById((prev) => withoutSession(prev, sessionId));
+    c.setLiveMap((prev) => withoutSession(prev, sessionId));
+    c.setLiveHost((prev) => prev.sessionId === sessionId ? IDLE_SNAPSHOT : prev);
+  }, []);
 }

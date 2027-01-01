@@ -3070,7 +3070,7 @@ export function AppWorkbench() {
     setMainPane("chat");
   }, [closeSettings]);
 
-  useSessionHostEvents({
+  const forgetDeletedSession = useSessionHostEvents({
     sendInFlightBySessionRef,
     connectingBySessionRef,
     patchSessionMessages,
@@ -4895,29 +4895,19 @@ export function AppWorkbench() {
             setLocalError(tr("error.needTauri"));
             return;
           }
-          const openId =
-            session.sessionId ?? viewingSessionIdRef.current ?? null;
-          const wasViewing = !!openId && rows.some((s) => s.id === openId);
-          const viewingRow = wasViewing
-            ? rows.find((s) => s.id === openId)
-            : null;
-          const deletedIds = new Set(rows.map((s) => s.id));
           for (const s of rows) {
             await api.sessionDelete(s.id);
-            messagesBySessionRef.current.delete(s.id);
-            planBySessionRef.current.delete(s.id);
-            clearPendingGates(s.id);
+            forgetDeletedSession(s.id);
+            sendQueue.dropSessions([s.id]);
+            // The user may have opened another chat while deletion was in flight.
+            if (viewingSessionIdRef.current === s.id) {
+              const proj = projectsRef.current.find((p) => p.id === s.projectId);
+              const target = proj?.trusted && !isProjectFolderMissing(proj) ? proj : null;
+              await newChat(target, { switchToChat: true });
+            }
           }
-          sendQueue.dropSessions(deletedIds);
           await refreshSessions();
           exitSessionSelectMode();
-          if (wasViewing && viewingRow) {
-            const proj = viewingRow.projectId
-              ? projects.find((p) => p.id === viewingRow.projectId) ?? null
-              : null;
-            if (proj) await newChat(proj, { switchToChat: true });
-            else await newChat(null, { switchToChat: true });
-          }
           setLocalError(null);
         } catch (e) {
           setLocalError(String(e));

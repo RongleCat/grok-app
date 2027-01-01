@@ -304,13 +304,16 @@ export function useSessionNavigation(opts: {
 
   const openSession = useCallback(
     async (s: SessionRow, project?: Project | null) => {
+      if (sessionTranscriptStore.wasDeleted(s.id)) return;
       const host = hostRef.current;
       const proj = host.catalog.resolveProject(s, project);
       host.chrome.goToChat();
       host.chrome.closePhoneDrawerIfNeeded();
 
       const leavingBeforeOpen = viewingSessionIdRef.current;
-      host.composer.stashLeaving(leavingBeforeOpen);
+      if (!sessionTranscriptStore.wasDeleted(leavingBeforeOpen)) {
+        host.composer.stashLeaving(leavingBeforeOpen);
+      }
 
       bumpViewEpoch();
       if (warmConnectTimerRef.current) {
@@ -323,6 +326,7 @@ export function useSessionNavigation(opts: {
       }
       const openGen = ++openSessionGenRef.current;
       const stillThisOpen = () =>
+        !sessionTranscriptStore.wasDeleted(s.id) &&
         shouldApplyOpenSessionResult({
           currentGen: openSessionGenRef.current,
           startedGen: openGen,
@@ -331,7 +335,7 @@ export function useSessionNavigation(opts: {
         });
 
       const leavingId = leavingBeforeOpen;
-      if (leavingId) {
+      if (leavingId && !sessionTranscriptStore.wasDeleted(leavingId)) {
         cancelSessionJournalPoll(leavingId);
         sessionTranscriptStore.cacheSession(
           leavingId,
@@ -523,7 +527,9 @@ export function useSessionNavigation(opts: {
       host.draft.startWelcomeIntro();
 
       const leavingId = viewingSessionIdRef.current;
-      host.composer.stashLeaving(leavingId);
+      if (!sessionTranscriptStore.wasDeleted(leavingId)) {
+        host.composer.stashLeaving(leavingId);
+      }
 
       host.draft.setAutomationSetup(!!opts?.automationSetup);
       if (opts?.switchToChat !== false) {
@@ -536,7 +542,7 @@ export function useSessionNavigation(opts: {
       bumpViewEpoch();
       invalidateOpenPipelines();
 
-      if (leavingId) {
+      if (leavingId && !sessionTranscriptStore.wasDeleted(leavingId)) {
         cancelSessionJournalPoll(leavingId);
         sessionTranscriptStore.cacheSession(
           leavingId,
@@ -570,6 +576,7 @@ export function useSessionNavigation(opts: {
       const prevLive = sessionShellStore.getLiveHost();
       if (
         prevLive.sessionId &&
+        !sessionTranscriptStore.wasDeleted(prevLive.sessionId) &&
         isSessionLiveStreaming(prevLive.state)
       ) {
         sessionLiveMapStore.setLiveMap((prev) =>
