@@ -136,7 +136,6 @@ impl SessionManager {
         s.meta.model_id = s.model_id.clone();
         s.meta.mode = s.product_mode.clone();
         s.meta.effort = s.effort.clone();
-        s.meta.permission_policy = Some(prefs.permission_policy.clone());
         *self.inner.lock() = Some(s);
         Ok(true)
     }

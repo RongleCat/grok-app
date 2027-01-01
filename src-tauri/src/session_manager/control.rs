@@ -7,6 +7,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 use crate::acp_client::{AcpClient, AskUserOutcome, PermissionOutcome};
+#[cfg(test)]
 use crate::permission::PermissionPolicy;
 use crate::process_limits::{normalize_idle_minutes, normalize_max_concurrent};
 use crate::session_fsm::SessionState;
@@ -21,14 +22,14 @@ fn catalog_advertises_context_window(tokens: u64) -> bool {
         .any(|model| crate::models_catalog::model_supports_context_window(model, tokens))
 }
 
-impl SessionManager {
-    #[allow(dead_code)]
-    pub fn set_permission_policy(&self, policy: PermissionPolicy) {
-        if let Some(s) = self.inner.lock().as_mut() {
-            s.policy = policy;
-        }
-    }
+pub(super) struct DetachedRespawn {
+    reason: String,
+    live: bool,
+    process_id: String,
+    acp: Arc<AcpClient>,
+}
 
+impl SessionManager {
     /// Soft-drop live agent so next send re-spawns with new spawn flags / config.
     /// Keeps `agent_session_id` so reconnect can `session/load`; if load fails,
     /// journal bootstrap still fills the gap.
@@ -173,7 +174,9 @@ impl SessionManager {
             if let Some(s) = guard.as_mut() {
                 if s.acp.is_none() {
                     (None, Some(s.app_session_id.clone()), String::new(), false)
-                } else if Self::live_session_is_busy(s) {
+                } else if Self::live_session_is_busy(s)
+                    || s.acp.as_ref().is_some_and(|c| c.has_active_subagents())
+                {
                     tracing::warn!(
                         "soft_respawn deferred: live session mid-turn sid={} state={:?} reason={}",
                         s.app_session_id,
@@ -228,73 +231,76 @@ impl SessionManager {
         false
     }
 
-    /// If a mid-turn policy/effort/proxy change queued a respawn, run it
-    /// now that the session is idle (or drop a parked process so next
-    /// connect cold-spawns with the new flags).
+    /// Locate and detach exactly the requested chat, even if the user
+    /// changed focus as its prompt finished. An idle parent can still have
+    /// a child requesting permission. Leave its reload pending until safe.
+    pub(super) fn take_pending_respawn(&self, id: &str) -> Option<DetachedRespawn> {
+        let _handoff = self.focus_handoff.write();
+        let reason = self.pending_soft_respawn.lock().get(id).cloned()?;
+        let busy = |s: &LiveSession| {
+            Self::live_session_is_busy(s)
+                || s.acp.as_ref().is_some_and(|c| c.has_active_subagents())
+        };
+        {
+            let mut live = self.inner.lock();
+            if let Some(s) = live.as_mut().filter(|s| s.app_session_id == id) {
+                if busy(s) {
+                    return None;
+                }
+                self.pending_soft_respawn.lock().remove(id);
+                let acp = s.acp.take()?;
+                s.needs_history_bootstrap = false;
+                s.fsm.soft_disconnect();
+                return Some(DetachedRespawn {
+                    reason,
+                    live: true,
+                    process_id: std::mem::take(&mut s.process_id),
+                    acp,
+                });
+            }
+        }
+        {
+            let mut background = self.background.lock();
+            if background.get(id).is_some_and(busy) {
+                return None;
+            }
+            if let Some(s) = background.remove(id) {
+                self.pending_soft_respawn.lock().remove(id);
+                return Some(DetachedRespawn {
+                    reason,
+                    live: false,
+                    process_id: s.process_id,
+                    acp: s.acp?,
+                });
+            }
+        }
+        let mut parked = self.parked.lock();
+        if parked.get(id).is_some_and(|p| p.acp.has_active_subagents()) {
+            return None;
+        }
+        self.pending_soft_respawn.lock().remove(id);
+        let p = parked.remove(id)?;
+        Some(DetachedRespawn {
+            reason,
+            live: false,
+            process_id: p.process_id,
+            acp: p.acp,
+        })
+    }
+
     pub async fn flush_pending_soft_respawn(&self, app: &AppHandle, session_id: &str) {
-        let reason = { self.pending_soft_respawn.lock().remove(session_id) };
-        let Some(reason) = reason else {
+        let Some(detached) = self.take_pending_respawn(session_id) else {
             return;
         };
-        let busy = self
-            .with_session_mut(session_id, |s| Self::live_session_is_busy(s))
-            .unwrap_or(false);
-        if busy {
-            self.pending_soft_respawn
-                .lock()
-                .insert(session_id.to_string(), reason);
-            return;
+        if !self.has_other_process_tenant(&detached.process_id, session_id) {
+            Self::kill_acp_bounded(&detached.acp).await;
         }
-        if self.is_live_session(session_id) {
-            self.soft_respawn_with_reason(app, &reason).await;
-            return;
-        }
-        // A background session can be idle after its turn completed. Pending
-        // respawn flags still belong to that session; leaving its old ACP in
-        // `background` lets connect promote it and silently ignore the new
-        // process-level settings.
-        let background = self.background.lock().remove(session_id);
-        if let Some(mut s) = background {
-            let process_id = s.process_id.clone();
-            if let Some(acp) = s.acp.take() {
-                if self.has_other_process_tenant(&process_id, session_id) {
-                    tracing::info!(
-                        session = %session_id,
-                        process = %process_id,
-                        reason = %reason,
-                        "pending soft-respawn detached shared background ACP without killing co-tenant"
-                    );
-                } else {
-                    Self::kill_acp_bounded(&acp).await;
-                    tracing::info!(
-                        session = %session_id,
-                        reason = %reason,
-                        "dropped background agent for pending soft-respawn"
-                    );
-                }
-            }
-            return;
-        }
-        // Parked: drop the warm entry so the next connect respawns.
-        // Take the entry first — parking_lot guards are !Send across await.
-        // Do not kill a process that still hosts a mid-turn cohabitant.
-        let parked = self.parked.lock().remove(session_id);
-        if let Some(p) = parked {
-            if !self.has_other_process_tenant(&p.process_id, session_id) {
-                Self::kill_acp_bounded(&p.acp).await;
-                tracing::info!(
-                    session = %session_id,
-                    reason = %reason,
-                    "dropped parked agent for pending soft-respawn"
-                );
-            } else {
-                tracing::info!(
-                    session = %session_id,
-                    process = %p.process_id,
-                    reason = %reason,
-                    "pending soft-respawn: removed parked entry, skip kill (mid-turn cohabitant)"
-                );
-            }
+        if detached.live {
+            let _ = app.emit(
+                "session://agent_soft_respawn",
+                serde_json::json!({ "reason": detached.reason }),
+            );
+            Self::emit_state(app, &self.snapshot());
         }
     }
 
@@ -616,98 +622,6 @@ impl SessionManager {
             parked_count,
             prewarm_count,
         }
-    }
-
-    /// Apply permission: Host policy + agent-home config + respawn when process flags change.
-    pub async fn apply_permission_policy(
-        &self,
-        app: &AppHandle,
-        policy_str: &str,
-    ) -> Result<(), String> {
-        let policy = PermissionPolicy::parse(policy_str);
-        let settings = store::load_settings();
-        let _ = crate::agent_prefs::sync_permission_to_agent_profile(
-            &settings.session_data_mode,
-            policy.as_str(),
-        );
-
-        let (need_respawn, live_sid) = {
-            let mut guard = self.inner.lock();
-            if let Some(s) = guard.as_mut() {
-                let prev = s.policy;
-                s.policy = policy;
-                s.meta.permission_policy = Some(policy.as_str().into());
-                let _ = store::update_session_meta(&s.meta);
-                // Any policy change can affect agent-side enforcement / --always-approve.
-                (
-                    prev != policy && s.acp.is_some(),
-                    Some(s.app_session_id.clone()),
-                )
-            } else {
-                (false, None)
-            }
-        };
-        // Background turns keep using s.policy for auto-allow (P1-19).
-        let background_respawn_ids: Vec<String> = {
-            let mut bg = self.background.lock();
-            bg.values_mut()
-                .filter_map(|s| {
-                    s.policy = policy;
-                    s.meta.permission_policy = Some(policy.as_str().into());
-                    let _ = store::update_session_meta(&s.meta);
-                    s.acp.as_ref().map(|_| s.app_session_id.clone())
-                })
-                .collect()
-        };
-        for sid in background_respawn_ids {
-            self.pending_soft_respawn
-                .lock()
-                .insert(sid, "permission_policy".into());
-        }
-        {
-            let removed: Vec<(String, ParkedAgent)> = {
-                let mut parked = self.parked.lock();
-                let stale: Vec<String> = parked
-                    .iter()
-                    .filter(|(_, p)| p.policy != policy)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                let mut removed = Vec::with_capacity(stale.len());
-                for id in stale {
-                    // Remove while holding the map lock; process ownership is
-                    // checked after the guard drops so the helper can inspect
-                    // all tenant maps without self-deadlocking.
-                    let Some(p) = parked.remove(&id) else {
-                        continue;
-                    };
-                    removed.push((id, p));
-                }
-                removed
-            };
-            for (id, p) in removed {
-                if self.has_other_process_tenant(&p.process_id, &id) {
-                    tracing::info!(
-                        session = %id,
-                        process = %p.process_id,
-                        "permission policy: removed parked entry, skip kill (co-tenant)"
-                    );
-                    continue;
-                }
-                let acp = p.acp;
-                // Kill after drop to avoid holding the map lock across await.
-                tokio::spawn(async move {
-                    SessionManager::kill_acp_bounded(&acp).await;
-                });
-            }
-        }
-        if need_respawn {
-            self.soft_respawn_with_reason(app, "permission_policy")
-                .await;
-            if let Some(sid) = live_sid {
-                self.flush_pending_soft_respawn(app, &sid).await;
-            }
-        }
-        Ok(())
     }
 
     /// Keep the in-memory row aligned with a provider just written to disk.

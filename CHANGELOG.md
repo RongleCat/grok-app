@@ -53,6 +53,10 @@ See `docs/llm-wiki/release.md`.
 - Approving or denying a subagent's edit no longer leaves the parent chat busy.
 - A late model error stays with the turn that caused it.
 - Saving a chat stops if the existing history cannot be read.
+- Background chats keep their own approval rules when you change settings.
+- Turning off YOLO in advanced settings restores approval checks.
+- On Windows, renderer reloads leave one recovery attempt for a browser crash.
+- Files can be dropped into a window restored from the tray after a crash.
 
 **中文 · 修复**
 
@@ -84,6 +88,10 @@ See `docs/llm-wiki/release.md`.
 - 允许或拒绝子代理修改文件后，主会话能正常结束并接收下一条消息。
 - 模型延迟返回的错误会显示在对应的那轮对话里。
 - 读取已有会话记录失败时会停止写入，避免覆盖历史消息。
+- 修改其他会话的权限或切换主题时，后台会话会保留自己的审批规则。
+- 在高级设置中关闭 YOLO 后，应用会恢复审批检查。
+- Windows 上多次重载页面后，浏览器崩溃时仍有一次自动恢复机会。
+- 从托盘重新打开崩溃后恢复的窗口，依然可以拖入文件。
 
 ### Changed
 
@@ -92,6 +100,8 @@ See `docs/llm-wiki/release.md`.
 - Repeated images share a single thumbnail request.
 - Long chats update faster as replies and tool results arrive.
 - Saving one busy chat no longer holds up writes to unrelated chats.
+- Long chats can load new turns without repeatedly transferring the entire history.
+- Closing the desktop pet releases its chat previews.
 
 **中文 · 优化**
 
@@ -100,6 +110,8 @@ See `docs/llm-wiki/release.md`.
 - 同一张图片在多处显示时，只需请求一次缩略图。
 - 长会话收到新回复和工具结果时，界面更新更快。
 - 一个会话保存较慢时，其他会话也能同时写入。
+- 长会话收到新消息后，可以只读取新增的对话内容。
+- 关闭桌宠后会释放缓存的对话预览。
 
 ## [0.2.54] - 2026-12-24
 

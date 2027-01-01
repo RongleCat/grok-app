@@ -2,9 +2,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("./host", () => ({ invoke, isTauri: vi.fn(), isMirrorClient: vi.fn() }));
-import { pollSessionJournal, sessionMessages } from "./session";
+import { pollSessionJournal, sessionCreate, sessionMessages } from "./session";
 
 afterEach(() => vi.resetAllMocks());
+
+it("supplies a permission only for a draft that explicitly picked it", async () => {
+  await sessionCreate("a", "draft", { permissionPolicy: "ask" });
+  expect(invoke).toHaveBeenLastCalledWith("session_create", {
+    projectId: "a", title: "draft", scheduled: false, permissionPolicy: "ask",
+  });
+  await sessionCreate("a", "later", { scheduled: true });
+  expect(invoke).toHaveBeenLastCalledWith("session_create", {
+    projectId: "a", title: "later", scheduled: true, permissionPolicy: null,
+  });
+});
 
 describe("session_messages transport", () => {
   it("keeps ordinary reads as arrays and requests revisions only for repair", async () => {

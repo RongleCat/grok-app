@@ -29,6 +29,7 @@ mod fork_trim;
 mod journal;
 mod late_prompt_error;
 mod permission_dispatch;
+mod permission_policy;
 mod post_turn_reconcile;
 mod process;
 mod relocation;

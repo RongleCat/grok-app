@@ -38,7 +38,7 @@ import {
   parseLocalePreference,
   resolveLocalePreference,
 } from "@/i18n";
-import { isValidPolicy, isValidPrefsScope } from "@/lib/grokCatalog";
+import { isValidPolicy } from "@/lib/grokCatalog";
 import { appDisplayVersion } from "@/lib/appDisplayVersion";
 import { mapProbeToCliInfo } from "@/lib/cliVersionStatus";
 import type { SessionRow } from "@/lib/app/sidebarModels";
@@ -49,8 +49,8 @@ import type { WorkbenchSettingsStageProps } from "@/app/workbenchSettingsStagePr
 export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
   const {
     account, accountBusy, accountHeatmapError, accountLoading, accountProbeError, acpServerAddr,
-    activeAccountId, activeProject, agentCatalog, agentIdleMinutes, agentProfilePath, agentsJson,
-    allowedTools, applyComposerPrefs, applyGlobalSandboxProfile, applyPermissionPolicy, applySkinChoice,
+    activeAccountId, agentCatalog, agentIdleMinutes, agentProfilePath, agentsJson,
+    allowedTools, applyGlobalSandboxProfile, applyPermissionPolicy, applySkinChoice,
     applyThemeChoice, applyThemeScheduleChoice, applyWallpaperAdjustChoice, applyWallpaperChoice, applyWallpaperMediaSize, applyWallpaperScrimChoice, applyWallpaperBlurChoice,
     archivedGroups, askUserTimeoutSec, auditLedgerRetentionDays, autoWakeEnabled, availableModels, backgroundWaitPolicy,
     backgroundWaitTimeoutSec, cancelAccountLogin, cliAgentSkewRepairing, cliInfo, closeToTray, compactionDetail,
@@ -64,14 +64,14 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
     prefsScope, projects, proxyMode, proxyNoProxy, proxyUrl, refreshAccount,
     refreshProviderRoute, refreshSessions, refreshVoiceGate, reopenLastSession, replaceProviderBrandLogo, restoreSessions,
     runAccountLogin, runAccountLogout, runAddAccount, runRemoveAccount, runSaveAccount, runSwitchAccount,
-    sandboxProfile, savedAccounts, session, sessionDataMode, sessions, setAcpServerAddr,
+    sandboxProfile, savedAccounts, sessionDataMode, sessions, setAcpServerAddr,
     setAgentIdleMinutes, setAgentProfilePath, setAgentsJson, setAllowedTools, setAppDialog,
     setAskUserTimeoutSec, setAuditLedgerRetentionDays, setAutoWakeEnabled, setBackgroundWaitPolicy, setBackgroundWaitTimeoutSec, setCliAgentSkewRepairing,
     setCliInfo, setCloseToTray, setCompactionDetail, setCompactionMode, setComposerEditor, setDefaultOpenTarget, setDisableWebSearch,
     setDisallowedTools, setExperimentalMemory, setGoalOrchUiEnabled, setIncludePartialMessages, setKeepTrayForSchedules, setLaunchAtLogin,
     setLocale, setLocalePreference, setManualCliPath, setMaxAgentTurns, setMaxConcurrentAgents, setMessageTimeFormat,
     setNoAskUser, setNotifyOnPermission, setNotifyOnTurnDone, setNotifySound, setPermissionTimeoutSec, setPlanEnabled,
-    setPreferredAgent, setPrefsScope, setProviderBalanceCache, setProxyMode, setProxyNoProxy, setProxyUrl,
+    setPreferredAgent, applyPrefsScope, setProviderBalanceCache, setProxyMode, setProxyNoProxy, setProxyUrl,
     setReopenLastSession, setReplaceProviderBrandLogo, setResourceOpenTarget, setSession, setSessionDataMode, setSettingsFocusAnchor,
     setSetup, setShowMessageTimestamps, setShowProductTutorial, setShowReplyLength, setShowShortcuts, setSidebarShowRelativeTime,
     setSkillsReloadToken, setStoreApiKeysInKeychain, setStreamStallSeconds, setSttCustomBaseUrl, setSttCustomLanguage, setSttCustomModel,
@@ -266,25 +266,13 @@ export function WorkbenchSettingsStage(p: WorkbenchSettingsStageProps) {
           commit();
           }}
           policy={policy}
+          agentConfigActions={p.agentConfigActions}
           onPolicy={(v) => {
           if (!isValidPolicy(v)) return;
           applyPermissionPolicy(v);
           }}
           prefsScope={prefsScope}
-          onPrefsScope={(v) => {
-          if (!isValidPrefsScope(v)) return;
-          setPrefsScope(v);
-          void api.settingsGet().then((s) =>
-          api.settingsSet({ ...s, composerPrefsScope: v }),
-          );
-          void api
-          .composerPrefsResolve({
-          projectId: activeProject?.id ?? null,
-          sessionId: session.sessionId ?? null,
-          })
-          .then((prefs) => applyComposerPrefs(prefs, availableModels))
-          .catch(() => {});
-          }}
+          onPrefsScope={applyPrefsScope}
           availableModels={availableModels}
           manualCliPath={manualCliPath}
           onManualCliPath={setManualCliPath}

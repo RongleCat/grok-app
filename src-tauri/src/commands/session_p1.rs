@@ -550,19 +550,46 @@ pub async fn general_workspace_path() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn project_add(path: String, trust: bool) -> Result<Project, String> {
-    store::add_project(path, trust)
+pub async fn project_add(
+    app: tauri::AppHandle,
+    mgr: State<'_, Arc<SessionManager>>,
+    path: String,
+    trust: bool,
+) -> Result<Project, String> {
+    let project = store::add_project(path, trust)?;
+    // Adding an existing directory can also mark it trusted.
+    if trust {
+        mgr.refresh_permission_policies(&app).await;
+    }
+    Ok(project)
 }
 
 #[tauri::command]
-pub async fn project_add_ssh(alias: String, path: String, trust: bool) -> Result<Project, String> {
-    store::add_ssh_project(&alias, path, trust)
+pub async fn project_add_ssh(
+    app: tauri::AppHandle,
+    mgr: State<'_, Arc<SessionManager>>,
+    alias: String,
+    path: String,
+    trust: bool,
+) -> Result<Project, String> {
+    let project = store::add_ssh_project(&alias, path, trust)?;
+    if trust {
+        mgr.refresh_permission_policies(&app).await;
+    }
+    Ok(project)
 }
 
 #[tauri::command]
-pub async fn project_remove(id: String) -> Result<(), String> {
-    // Unlink from app only — disk folder + sessions retained.
-    store::remove_project(&id)
+pub async fn project_remove(
+    app: tauri::AppHandle,
+    mgr: State<'_, Arc<SessionManager>>,
+    id: String,
+) -> Result<(), String> {
+    // Sessions keep the old project id. They no longer have a trusted
+    // folder, even if their previous agent was parked with YOLO.
+    store::remove_project(&id)?;
+    mgr.refresh_permission_policies(&app).await;
+    Ok(())
 }
 
 /// Update project folder path after the directory moved or was renamed.
@@ -578,13 +605,19 @@ pub async fn project_relocate(
 }
 
 #[tauri::command]
-pub async fn project_trust(id: String) -> Result<Project, String> {
-    store::trust_project(&id)
+pub async fn project_trust(
+    app: tauri::AppHandle,
+    mgr: State<'_, Arc<SessionManager>>,
+    id: String,
+) -> Result<Project, String> {
+    let project = store::trust_project(&id)?;
+    mgr.refresh_permission_policies(&app).await;
+    Ok(project)
 }
 
 /// Set or clear the project-level permission tier (L10).
 /// `policy = null` / empty / `"inherit"` → fall back to app default.
-/// When this project is the live Host context, sync agent policy immediately.
+/// Refresh every inheriting chat, including those running in the background.
 #[tauri::command]
 pub async fn project_set_permission_policy(
     app: tauri::AppHandle,
@@ -593,16 +626,7 @@ pub async fn project_set_permission_policy(
     policy: Option<String>,
 ) -> Result<Project, String> {
     let p = store::set_project_permission_policy(&id, policy)?;
-    let (live_proj, live_sess) = mgr.current_context_ids();
-    if live_proj.as_deref() == Some(id.as_str()) {
-        let prefs = store::resolve_composer_prefs(Some(&id), live_sess.as_deref());
-        if let Err(e) = mgr
-            .apply_permission_policy(&app, &prefs.permission_policy)
-            .await
-        {
-            tracing::warn!("project_set_permission_policy apply live: {e}");
-        }
-    }
+    mgr.refresh_permission_policies(&app).await;
     Ok(p)
 }
 
@@ -788,8 +812,14 @@ pub async fn session_create(
     project_id: Option<String>,
     title: Option<String>,
     scheduled: Option<bool>,
+    permission_policy: Option<String>,
 ) -> Result<SessionMeta, String> {
-    let meta = store::create_session(project_id, title, scheduled.unwrap_or(false))?;
+    let meta = store::create_session_with_policy(
+        project_id,
+        title,
+        scheduled.unwrap_or(false),
+        permission_policy,
+    )?;
     let id = meta.id.clone();
     Ok(crate::workspace_store::bind_default_workspace_if_unbound(&id).unwrap_or(meta))
 }

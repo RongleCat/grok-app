@@ -579,9 +579,35 @@ pub fn save_agent_config_edit(
         return load_agent_config_edit();
     }
 
-    // Validate permission_mode early.
-    if let Some(ref m) = patch.permission_mode {
-        let _ = normalize_permission_mode(m)?;
+    // The advanced editor submits only dirty controls. Never leave an
+    // old bypass mode behind when the user switches YOLO off, or a stale
+    // yolo=true alongside a newly selected restrictive permission mode.
+    let mut patch = patch.clone();
+    let selected_policy = match (patch.permission_mode.as_deref(), patch.yolo) {
+        (Some(raw), yolo) => {
+            let mode = normalize_permission_mode(raw)?;
+            Some(if mode == "always-approve" && yolo == Some(false) {
+                "ask"
+            } else {
+                permission_mode_to_policy(mode)
+            })
+        }
+        (None, Some(true)) => Some("always_approve"),
+        (None, Some(false)) => {
+            let current = crate::permission::PermissionPolicy::parse(&settings.permission_policy);
+            Some(
+                if current == crate::permission::PermissionPolicy::AlwaysApprove {
+                    "ask"
+                } else {
+                    current.as_str()
+                },
+            )
+        }
+        (None, None) => None,
+    };
+    if let Some(policy) = selected_policy {
+        patch.permission_mode = Some(crate::agent_prefs::ui_permission_mode(policy).into());
+        patch.yolo = Some(policy == "always_approve");
     }
 
     let _ = ensure_app_dirs();
@@ -594,22 +620,18 @@ pub fn save_agent_config_edit(
                 "agent_config_edit: on-disk config contains [REDACTED]; writing patch carefully"
             );
         }
-        apply_patch_to_toml(existing, patch)
+        apply_patch_to_toml(existing, &patch)
     })?;
 
     // Mirror App settings so spawn flags / UI toggles stay aligned.
     // Only the original four keys have AppSettings counterparts.
     let mut s = settings;
     let mut settings_dirty = false;
-    if let Some(ref m) = patch.permission_mode {
-        let policy = permission_mode_to_policy(m);
+    if let Some(policy) = selected_policy {
         if s.permission_policy != policy {
             s.permission_policy = policy.to_string();
             settings_dirty = true;
         }
-    } else if patch.yolo == Some(true) && s.permission_policy != "always_approve" {
-        s.permission_policy = "always_approve".into();
-        settings_dirty = true;
     }
     if let Some(en) = patch.subagents_enabled {
         if s.subagents_enabled != en {
@@ -624,8 +646,10 @@ pub fn save_agent_config_edit(
         }
     }
     if settings_dirty {
-        if let Err(e) = store::save_settings(&s) {
-            tracing::warn!("agent_config_edit: mirror settings failed: {e}");
+        if selected_policy.is_some() {
+            store::save_settings(&s)?;
+        } else {
+            store::save_settings_preserving_permission(&s)?;
         }
     }
 
@@ -892,6 +916,30 @@ two_pass_compaction = true
                 || disk.contains("two_pass_compaction_enabled = true")
         );
         assert!(!disk.contains("[REDACTED]"));
+
+        let toggle = |enabled| {
+            save_agent_config_edit(&AgentConfigEditPatch {
+                yolo: Some(enabled),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let bypass = toggle(true);
+        assert_eq!(bypass.permission_mode.as_deref(), Some("always-approve"));
+        assert_eq!(store::load_settings().permission_policy, "always_approve");
+        let restricted = toggle(false);
+        assert_eq!(restricted.permission_mode.as_deref(), Some("default"));
+        assert_eq!(restricted.yolo, Some(false));
+        assert_eq!(store::load_settings().permission_policy, "ask");
+
+        toggle(true);
+        let edits = save_agent_config_edit(&AgentConfigEditPatch {
+            permission_mode: Some("acceptEdits".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(edits.yolo, Some(false));
+        assert_eq!(store::load_settings().permission_policy, "accept_edits");
 
         match prev {
             Some(v) => std::env::set_var("GROK_APP_HOME", v),

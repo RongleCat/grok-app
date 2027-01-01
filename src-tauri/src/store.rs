@@ -51,7 +51,7 @@ pub struct ComposerPrefs {
     pub permission_policy: String,
     /// Scope that was used when resolving (after reading settings).
     pub scope: String,
-    /// Which layer actually supplied the values (global | project | session).
+    /// Which layer supplied the values. A draft permission must travel with session_create.
     pub source: String,
     /// `official` or a custom provider section id. Missing → global route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1448,6 +1448,30 @@ pub fn save_settings(s: &AppSettings) -> Result<(), String> {
     write_json(&settings_file(), &normalized)
 }
 
+/// The full Settings form and unrelated composer saves can hold a stale
+/// permissionPolicy. Only explicit permission changes may replace that field.
+/// Read and write under one lock so a concurrent chip change survives too.
+pub(crate) fn save_settings_preserving_permission(s: &AppSettings) -> Result<String, String> {
+    let _ = ensure_app_dirs();
+    let path = settings_file();
+    crate::store_lock::with_exclusive_lock(&path, || {
+        let current: AppSettings = read_for_update(&path)?;
+        let mut next = s.clone();
+        normalize_proxy_settings(&mut next);
+        next.permission_policy = current.permission_policy;
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+        crate::store_lock::write_bytes_replace(&path, &bytes)?;
+        Ok(next.permission_policy)
+    })
+}
+
+pub async fn save_settings_form(s: &AppSettings) -> Result<String, String> {
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || save_settings_preserving_permission(&s))
+        .await
+        .map_err(|e| format!("settings save task failed: {e}"))?
+}
+
 /// Async-context variant of [`load_settings`]. The settings file sits behind
 /// an exclusive lock and `load_settings` may even rewrite it during one-time
 /// migrations, so async commands must not block their worker on the IO
@@ -2039,9 +2063,12 @@ pub fn update_sessions_index<R>(
 /// back to `load_sessions_index` + `save_sessions_index` and reintroducing a
 /// stale-snapshot race.
 pub fn update_session_index_row(meta: &SessionMeta) -> Result<SessionMeta, String> {
-    let meta = meta.clone();
+    let mut meta = meta.clone();
     update_sessions_index(move |list| {
         if let Some(slot) = list.iter_mut().find(|s| s.id == meta.id) {
+            // Whole-row snapshots (including delayed journal writes) never
+            // own the permission override. Only the composer edits it.
+            meta.permission_policy.clone_from(&slot.permission_policy);
             *slot = meta.clone();
         } else {
             list.insert(0, meta.clone());
@@ -2070,12 +2097,33 @@ pub fn create_session(
     title: Option<String>,
     scheduled: bool,
 ) -> Result<SessionMeta, String> {
+    create_session_with_policy(project_id, title, scheduled, None)
+}
+
+pub fn create_session_with_policy(
+    project_id: Option<String>,
+    title: Option<String>,
+    scheduled: bool,
+    permission_policy: Option<String>,
+) -> Result<SessionMeta, String> {
     // Unassigned chats stay orphan (`None`) and appear under Default workspace.
     // Agent cwd falls back to `{app_data}/workspaces/general` at connect time.
     let _ = ensure_general_workspace_dir();
     let project_id = project_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.as_str() != GENERAL_PROJECT_ID);
+    let permission_policy = permission_policy
+        .filter(|v| !v.trim().is_empty())
+        .filter(|_| {
+            project_id
+                .as_deref()
+                .is_none_or(|id| load_projects().iter().any(|p| p.id == id && p.trusted))
+        })
+        .map(|v| {
+            crate::permission::PermissionPolicy::parse(&v)
+                .as_str()
+                .to_string()
+        });
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let meta = SessionMeta {
@@ -2090,7 +2138,7 @@ pub fn create_session(
         pinned: false,
         effort: None,
         mode: None,
-        permission_policy: None,
+        permission_policy,
         json_schema: None,
         scheduled,
         worktree_path: None,
@@ -2126,22 +2174,17 @@ pub fn update_session_meta(meta: &SessionMeta) -> Result<(), String> {
     update_session_index_row(meta).map(|_| ())
 }
 
-/// Whole-row replace that keeps `provider_id` and `model_id` from the current
-/// index row. Connect holds a snapshot across the handshake; a composer save
-/// in that window must survive the final write. Other handshake fields
-/// (`agent_session_id`, fork flags, effort, mode) still come from `meta`.
+/// Keep composer-owned choices made during the handshake. Other fields
+/// (agent_session_id, fork flags, effort, mode) still come from the handshake.
 pub fn update_session_meta_preserving_composer(meta: &SessionMeta) -> Result<SessionMeta, String> {
-    let meta = meta.clone();
+    let mut writing = meta.clone();
     update_sessions_index(move |list| {
-        let (provider_id, model_id) = list
-            .iter()
-            .find(|s| s.id == meta.id)
-            .map(|s| (s.provider_id.clone(), s.model_id.clone()))
-            .unwrap_or_else(|| (meta.provider_id.clone(), meta.model_id.clone()));
-        let mut writing = meta.clone();
-        writing.provider_id = provider_id;
-        writing.model_id = model_id;
         if let Some(slot) = list.iter_mut().find(|s| s.id == writing.id) {
+            writing.provider_id.clone_from(&slot.provider_id);
+            writing.model_id.clone_from(&slot.model_id);
+            writing
+                .permission_policy
+                .clone_from(&slot.permission_policy);
             *slot = writing.clone();
         } else {
             list.insert(0, writing.clone());
@@ -2909,12 +2952,16 @@ pub fn fork_session(
             }
         });
 
-    let mut meta = create_session(source.project_id.clone(), Some(fork_title), false)?;
+    let mut meta = create_session_with_policy(
+        source.project_id.clone(),
+        Some(fork_title),
+        false,
+        source.permission_policy.clone(),
+    )?;
     // Inherit composer prefs from source so the fork feels continuous.
     meta.model_id = source.model_id.clone();
     meta.effort = source.effort.clone();
     meta.mode = source.mode.clone();
-    meta.permission_policy = source.permission_policy.clone();
     // Worktree linkage follows the source project/cwd story.
     meta.worktree_path = source.worktree_path.clone();
     meta.worktree_branch = source.worktree_branch.clone();
@@ -3399,16 +3446,16 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
         .as_ref()
         .and_then(|s| s.provider_id.clone())
         .filter(|x| !x.trim().is_empty());
-    let proj = sess
+    let project_id = sess
         .as_ref()
-        .and_then(|s| s.project_id.as_deref())
-        .or(project_id)
-        .and_then(|id| load_projects().into_iter().find(|p| p.id == id));
+        .map_or(project_id, |s| s.project_id.as_deref())
+        .filter(|id| !id.is_empty() && *id != GENERAL_PROJECT_ID);
+    let proj = project_id.and_then(|id| load_projects().into_iter().find(|p| p.id == id));
 
     // Permission: always cascade (independent of model memory scope).
     let permission_policy = effective_permission_policy(
         &g_policy,
-        proj.as_ref().map(|p| p.trusted),
+        project_id.map(|_| proj.as_ref().is_some_and(|p| p.trusted)),
         proj.as_ref().and_then(|p| p.permission_policy.as_deref()),
         sess.as_ref().and_then(|s| s.permission_policy.as_deref()),
     )
@@ -3595,6 +3642,79 @@ fn save_effort_on_session(
     })
 }
 
+/// Write only the targeted tier. Explicit narrower overrides (including
+/// values pinned by older builds) must not defeat a user's attempt to exit
+/// YOLO. In that case the pick belongs to this chat, or its unsent draft.
+fn save_composer_permission(
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    scope: ComposerPrefsScope,
+    raw: &str,
+) -> Result<Option<String>, String> {
+    let policy = crate::permission::PermissionPolicy::parse(raw)
+        .as_str()
+        .to_string();
+    let session = session_id
+        .map(|id| {
+            load_sessions_index()
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| "session not found".to_string())
+        })
+        .transpose()?;
+    let project_id = session
+        .as_ref()
+        .map_or(project_id, |s| s.project_id.as_deref())
+        .filter(|id| !id.is_empty() && *id != GENERAL_PROJECT_ID);
+    let project = project_id.and_then(|id| load_projects().into_iter().find(|p| p.id == id));
+    if project_id.is_some() && !project.as_ref().is_some_and(|p| p.trusted) {
+        return Ok(None);
+    }
+
+    let session_override = session
+        .as_ref()
+        .and_then(|s| s.permission_policy.as_deref())
+        .is_some_and(|p| !p.trim().is_empty());
+    let project_override = project
+        .as_ref()
+        .and_then(|p| p.permission_policy.as_deref())
+        .is_some_and(|p| !p.trim().is_empty());
+    if scope == ComposerPrefsScope::Session
+        || session_override
+        || (scope == ComposerPrefsScope::Global && project_override)
+    {
+        let Some(session) = session else {
+            return Ok(Some(policy));
+        };
+        update_session_row(&session.id, |s| {
+            if s.project_id != session.project_id {
+                return Err("session project changed".into());
+            }
+            if s.permission_policy.as_ref() != Some(&policy) {
+                s.permission_policy = Some(policy);
+                s.updated_at = Utc::now();
+            }
+            Ok(())
+        })?;
+    } else if let (ComposerPrefsScope::Project, Some(id)) = (scope, project_id) {
+        set_project_permission_policy(id, Some(policy))?;
+    } else {
+        // Default workspace has no project row. Its project scope uses
+        // the app default, just like resolve_composer_prefs.
+        let path = settings_file();
+        crate::store_lock::with_exclusive_lock(&path, || {
+            let mut settings: AppSettings = read_for_update(&path)?;
+            if settings.permission_policy != policy {
+                settings.permission_policy = policy;
+                let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+                crate::store_lock::write_bytes_replace(&path, &bytes)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(None)
+}
+
 /// Persist a partial composer prefs update at the configured scope.
 pub fn save_composer_prefs(
     project_id: Option<&str>,
@@ -3610,6 +3730,23 @@ pub fn save_composer_prefs(
     }
     let settings = load_settings();
     let scope = ComposerPrefsScope::parse(&settings.composer_prefs_scope);
+
+    let draft = if let Some(policy) = permission_policy {
+        save_composer_permission(project_id, session_id, scope, &policy)?
+    } else {
+        None
+    };
+    let resolved = || {
+        let mut prefs = resolve_composer_prefs(project_id, session_id);
+        if let Some(value) = draft {
+            prefs.permission_policy = value;
+            prefs.source = "draft".into();
+        }
+        prefs
+    };
+    if model_id.is_none() && effort.is_none() && mode.is_none() {
+        return Ok(resolved());
+    }
 
     // Model and effort are remembered per chat. Under the global / project
     // scope they must not land in settings, or one chat's pick rewrites every
@@ -3648,10 +3785,7 @@ pub fn save_composer_prefs(
             if let Some(v) = sticky_mode(mode) {
                 s.mode = v;
             }
-            if let Some(v) = permission_policy {
-                s.permission_policy = v;
-            }
-            save_settings(&s)?;
+            save_settings_preserving_permission(&s)?;
         }
         ComposerPrefsScope::Project => {
             let pid = project_id.filter(|s| !s.is_empty());
@@ -3667,9 +3801,6 @@ pub fn save_composer_prefs(
                     if let Some(v) = sticky_mode(mode.clone()) {
                         p.mode = Some(v);
                     }
-                    if let Some(v) = permission_policy.clone() {
-                        p.permission_policy = Some(v);
-                    }
                     save_projects(&list)?;
                 }
             }
@@ -3684,10 +3815,7 @@ pub fn save_composer_prefs(
             if let Some(v) = sticky_mode(mode) {
                 s.mode = v;
             }
-            if let Some(v) = permission_policy {
-                s.permission_policy = v;
-            }
-            save_settings(&s)?;
+            save_settings_preserving_permission(&s)?;
         }
         ComposerPrefsScope::Session => {
             let sid = session_id.filter(|s| !s.is_empty());
@@ -3706,9 +3834,6 @@ pub fn save_composer_prefs(
                     if let Some(v) = mode.clone() {
                         sess.mode = Some(v);
                     }
-                    if let Some(v) = permission_policy.clone() {
-                        sess.permission_policy = Some(v);
-                    }
                     sess.updated_at = Utc::now();
                     Ok(true)
                 })?;
@@ -3724,10 +3849,7 @@ pub fn save_composer_prefs(
                     if let Some(v) = sticky_mode(mode) {
                         s.mode = v;
                     }
-                    if let Some(v) = permission_policy {
-                        s.permission_policy = v;
-                    }
-                    save_settings(&s)?;
+                    save_settings_preserving_permission(&s)?;
                 }
             } else {
                 let mut s = load_settings();
@@ -3740,15 +3862,12 @@ pub fn save_composer_prefs(
                 if let Some(v) = sticky_mode(mode) {
                     s.mode = v;
                 }
-                if let Some(v) = permission_policy {
-                    s.permission_policy = v;
-                }
-                save_settings(&s)?;
+                save_settings_preserving_permission(&s)?;
             }
         }
     }
 
-    Ok(resolve_composer_prefs(project_id, session_id))
+    Ok(resolved())
 }
 
 #[cfg(test)]
@@ -5371,6 +5490,194 @@ mod tests {
         let m: SessionMeta = serde_json::from_str(raw).expect("deserialize legacy session");
         assert!(!m.pinned);
         assert!(!m.archived);
+    }
+
+    fn pick_permission(
+        project: Option<&str>,
+        session: Option<&str>,
+        policy: &str,
+    ) -> ComposerPrefs {
+        save_composer_prefs(
+            project,
+            session,
+            None,
+            None,
+            None,
+            Some(policy.into()),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn permission_scope_uses_the_bound_project_and_never_relaxes_untrusted_chats() {
+        with_temp_app_home("project-policy", |_| {
+            let settings = AppSettings {
+                composer_prefs_scope: "project".into(),
+                permission_policy: "ask".into(),
+                ..AppSettings::default()
+            };
+            save_settings(&settings).unwrap();
+            let trusted = sample_project("trusted", false, Utc::now());
+            let mut untrusted = sample_project("untrusted", false, Utc::now());
+            untrusted.trusted = false;
+            write_json(&projects_file(), &vec![trusted, untrusted]).unwrap();
+            let a = create_session(Some("trusted".into()), None, false).unwrap();
+            let b = create_session_with_policy(
+                Some("untrusted".into()),
+                None,
+                false,
+                Some("always_approve".into()),
+            )
+            .unwrap();
+            assert!(b.permission_policy.is_none());
+            assert_eq!(
+                pick_permission(None, Some(&a.id), "accept_edits").permission_policy,
+                "accept_edits"
+            );
+            assert_eq!(
+                resolve_composer_prefs(Some("trusted"), None).permission_policy,
+                "accept_edits"
+            );
+            assert_eq!(load_settings().permission_policy, "ask");
+            // An old window's project id cannot grant a different chat YOLO.
+            assert_eq!(
+                pick_permission(Some("trusted"), Some(&b.id), "always_approve").permission_policy,
+                "ask"
+            );
+            assert_eq!(
+                resolve_composer_prefs(Some("trusted"), None).permission_policy,
+                "accept_edits"
+            );
+            assert_eq!(
+                pick_permission(Some("untrusted"), None, "dont_ask").permission_policy,
+                "ask"
+            );
+            assert_eq!(
+                pick_permission(Some("missing"), None, "always_approve").permission_policy,
+                "ask"
+            );
+            assert!(load_sessions_index()
+                .iter()
+                .all(|row| row.permission_policy.is_none()));
+            // No project row exists for the default workspace.
+            pick_permission(Some(GENERAL_PROJECT_ID), None, "auto");
+            assert_eq!(load_settings().permission_policy, "auto");
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&b.id)).permission_policy,
+                "ask"
+            );
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&a.id)).permission_policy,
+                "accept_edits"
+            );
+        });
+    }
+
+    #[test]
+    fn permission_pick_can_exit_legacy_yolo_and_survives_stale_writes() {
+        with_temp_app_home("session-policy", |_| {
+            let settings = AppSettings {
+                composer_prefs_scope: "global".into(),
+                permission_policy: "dont_ask".into(),
+                ..AppSettings::default()
+            };
+            save_settings(&settings).unwrap();
+            let a = create_session_with_policy(None, None, false, Some("always_approve".into()))
+                .unwrap();
+            assert_eq!(
+                pick_permission(None, Some(&a.id), "ask").permission_policy,
+                "ask"
+            );
+            assert_eq!(load_settings().permission_policy, "dont_ask");
+            assert_eq!(
+                update_session_meta_preserving_composer(&a)
+                    .unwrap()
+                    .permission_policy
+                    .as_deref(),
+                Some("ask")
+            );
+            update_session_meta(&a).unwrap();
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&a.id)).permission_policy,
+                "ask"
+            );
+            assert!(save_composer_prefs(
+                None,
+                Some("deleted"),
+                None,
+                None,
+                None,
+                Some("always_approve".into()),
+                None
+            )
+            .is_err());
+            assert_eq!(load_settings().permission_policy, "dont_ask");
+            pick_permission(None, None, "accept_edits");
+            let mut stale = settings;
+            stale.mode = "ask".into();
+            assert_eq!(
+                save_settings_preserving_permission(&stale).unwrap(),
+                "accept_edits"
+            );
+            assert_eq!(load_settings().permission_policy, "accept_edits");
+            assert_eq!(load_settings().mode, "ask");
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&a.id)).permission_policy,
+                "ask"
+            );
+        });
+    }
+
+    #[test]
+    fn draft_permission_is_applied_only_to_the_chat_created_with_it() {
+        with_temp_app_home("draft-policy", |_| {
+            let mut settings = AppSettings {
+                composer_prefs_scope: "session".into(),
+                permission_policy: "ask".into(),
+                ..AppSettings::default()
+            };
+            save_settings(&settings).unwrap();
+            let existing = create_session(None, None, false).unwrap();
+            let draft = pick_permission(None, None, "accept_edits");
+            assert_eq!(draft.source, "draft");
+            let created =
+                create_session_with_policy(None, None, false, Some(draft.permission_policy))
+                    .unwrap();
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&created.id)).permission_policy,
+                "accept_edits"
+            );
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&existing.id)).permission_policy,
+                "ask"
+            );
+            assert_eq!(load_settings().permission_policy, "ask");
+
+            settings.composer_prefs_scope = "global".into();
+            save_settings(&settings).unwrap();
+            let mut project = sample_project("project", false, Utc::now());
+            project.permission_policy = Some("always_approve".into());
+            write_json(&projects_file(), &vec![project]).unwrap();
+            let draft = pick_permission(Some("project"), None, "ask");
+            assert_eq!(draft.source, "draft");
+            assert_eq!(draft.permission_policy, "ask");
+            let pinned = create_session_with_policy(
+                Some("project".into()),
+                None,
+                false,
+                Some(draft.permission_policy),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_composer_prefs(None, Some(&pinned.id)).permission_policy,
+                "ask"
+            );
+            assert_eq!(
+                resolve_composer_prefs(Some("project"), None).permission_policy,
+                "always_approve"
+            );
+        });
     }
 
     #[test]

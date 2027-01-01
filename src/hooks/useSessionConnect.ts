@@ -26,6 +26,7 @@ import {
   type Project,
 } from "@/lib/app/sidebarModels";
 import { isActiveJsonSchema } from "@/lib/jsonSchema";
+import type { PermissionPolicyId } from "@/lib/grokCatalog";
 import { canLiveParticipate } from "@/lib/multiWindow";
 import { isProjectFolderMissing } from "@/lib/projectPath";
 import { resolveSessionWorktreeBadge } from "@/lib/gitWorktree";
@@ -69,6 +70,7 @@ export type SessionConnectHost = {
   sendInFlightBySessionRef: MutableRefObject<Set<string>>;
   sendEpochBySessionRef: MutableRefObject<Map<string, number>>;
   sessionJsonSchemaRef: MutableRefObject<string | null>;
+  draftPermission?: (view: ViewFocus, projectId: string | null) => PermissionPolicyId | undefined;
   /** Provider picked on a chat that has no row yet. Stamped before connect. */
   draftComposerRouteRef: MutableRefObject<{
     providerId: string;
@@ -226,6 +228,12 @@ export function useSessionConnect(opts: {
           return preferredId;
         }
       }
+      // Identify this draft before waiting on another connect claim. A new
+      // draft in the same project must not supply this request's policy.
+      const originView = h.currentViewFocus();
+      const permissionPolicy = !preferredId && !originView.sessionId
+        ? h.draftPermission?.(originView, connectProject?.id ?? null)
+        : undefined;
       const connectKey = queueSessionKey(preferredId);
       const heldConnectKeys = new Set<string>([connectKey]);
       if (connectingBySessionRef.current.has(connectKey)) {
@@ -273,7 +281,6 @@ export function useSessionConnect(opts: {
       const myClaim = claimOwnerRef.current.get(connectKey);
       ensureConnectCountRef.current += 1;
       syncEnsureConnectingUi();
-      const originView = h.currentViewFocus();
       try {
         let sessionId = preferredId ?? null;
         if (!sessionId && api.hasHost()) {
@@ -281,6 +288,7 @@ export function useSessionConnect(opts: {
           const meta = (await api.sessionCreate(
             connectProject?.id,
             h.tr("session.new"),
+            permissionPolicy ? { permissionPolicy } : undefined,
           )) as { id: string; title?: string };
           sessionId = meta.id;
           const materializedKey = queueSessionKey(sessionId);

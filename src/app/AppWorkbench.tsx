@@ -256,8 +256,6 @@ import {
   effortOptionsFromProvider,
   isValidEffort,
   isValidModelId,
-  isValidPolicy,
-  isValidPrefsScope,
   mapEffortToTargetCatalog,
   pickDefaultEffort,
   pickDefaultModelId,
@@ -697,6 +695,7 @@ import { useSetupBootGate } from "@/hooks/useSetupBootGate";
 import { useWorkbenchDisplayPrefs } from "@/hooks/useWorkbenchDisplayPrefs";
 import { useWorkbenchLayout } from "@/hooks/useWorkbenchLayout";
 import { useSettingsNavigation } from "@/hooks/useSettingsNavigation";
+import { useComposerPermission } from "@/hooks/useComposerPermission";
 import { useAppSettingsPrefs } from "@/hooks/useAppSettingsPrefs";
 import { useSearchPalette } from "@/hooks/useSearchPalette";
 import { useCompactDialog } from "@/hooks/useCompactDialog";
@@ -1760,7 +1759,6 @@ export function AppWorkbench() {
   const [mode, setMode] = useState("agent");
   const modeRef = useRef(mode);
   modeRef.current = mode;
-  const [policy, setPolicy] = useState("ask");
   /** Live selectable models from Host (official CLI catalog only; not providers). */
   const [availableModels, setAvailableModels] =
     useState<ModelOption[]>(GROK_BUILD_MODELS);
@@ -2384,6 +2382,11 @@ export function AppWorkbench() {
   }, []);
 
   const sessionProviderChip = useSessionProviderChip();
+  const permission = useComposerPermission({
+    activeProject, shellSessionId: session.sessionId, currentViewFocus, prefsScope, setPrefsScope,
+    effortApplyRef, setAppDialog, tr, showToastRef,
+  });
+  const { policy, applyPermissionPolicy, resolvePrefs } = permission;
 
   const applyComposerPrefs = useCallback(
     (prefs: api.ComposerPrefs, catalog: ModelOption[]) => {
@@ -2396,10 +2399,6 @@ export function AppWorkbench() {
       setModelId(next.modelId);
       setEffort(next.effort);
       setMode(prefs.mode || "agent");
-      setPolicy(
-        isValidPolicy(prefs.permissionPolicy) ? prefs.permissionPolicy : "ask",
-      );
-      if (isValidPrefsScope(prefs.scope)) setPrefsScope(prefs.scope);
     },
     [sessionProviderChip],
   );
@@ -2595,11 +2594,6 @@ export function AppWorkbench() {
       if (prefs) {
         applyComposerPrefs(prefs, catalog);
       } else {
-        setPolicy(
-          isValidPolicy(settings.permissionPolicy || "")
-            ? settings.permissionPolicy
-            : "ask",
-        );
         {
           const mid =
             settings.modelId && isValidModelId(settings.modelId, catalog)
@@ -2765,16 +2759,12 @@ export function AppWorkbench() {
   // Permission always cascades project/session tiers (L10), even when model
   // memory scope is global — so project-level tiers apply after a switch.
   useEffect(() => {
-    if (!api.isTauri()) return;
+    if (!api.hasHost()) return;
     let cancelled = false;
     const run = () => {
-      void api
-        .composerPrefsResolve({
-          projectId: activeProject?.id ?? null,
-          sessionId: session.sessionId ?? null,
-        })
+      void resolvePrefs()
         .then((prefs) => {
-          if (cancelled) return;
+          if (cancelled || !prefs) return;
           applyComposerPrefs(prefs, availableModels);
           if (session.sessionId) {
             sessionProviderChip.draftComposerRouteRef.current = null;
@@ -2801,6 +2791,7 @@ export function AppWorkbench() {
     activeProject?.id,
     session.sessionId,
     prefsScope,
+    resolvePrefs,
     applyComposerPrefs,
     availableModels,
     sessionProviderChip,
@@ -3177,6 +3168,7 @@ export function AppWorkbench() {
     connectHost.sessionJsonSchemaRef = sessionJsonSchemaRef;
     connectHost.draftComposerRouteRef =
       sessionProviderChip.draftComposerRouteRef;
+    connectHost.draftPermission = permission.draftPermission;
     connectHost.currentViewFocus = currentViewFocus;
     connectHost.syncViewedTurnClock = syncViewedTurnClock;
     connectHost.setLocalError = setLocalError;
@@ -4087,49 +4079,19 @@ export function AppWorkbench() {
         )) as Project;
         await refreshProjects();
         if (activeProject?.id === proj.id) {
-          setActiveProject((p) =>
-            p
-              ? {
-                  ...p,
-                  permissionPolicy: updated.permissionPolicy ?? null,
-                }
-              : p,
+          setActiveProject((p) => p?.id === proj.id
+            ? { ...p, permissionPolicy: updated.permissionPolicy ?? null }
+            : p,
           );
-          const prefs = await api.composerPrefsResolve({
-            projectId: proj.id,
-            sessionId: session.sessionId ?? null,
-          });
-          applyComposerPrefs(prefs, availableModels);
+          await resolvePrefs();
         }
       } catch (e) {
         setLocalError(String(e));
       }
     };
 
-    if (next === "always_approve") {
-      setAppDialog({
-        kind: "confirm",
-        title: tr("policy.always_approve"),
-        message: tr("policy.yoloConfirm"),
-        confirmLabel: tr("common.confirm"),
-        danger: true,
-        onConfirm: () => {
-          setAppDialog({
-            kind: "confirm",
-            title: tr("policy.always_approve"),
-            message: tr("policy.yoloConfirm2"),
-            confirmLabel: tr("policy.short.always_approve"),
-            danger: true,
-            onConfirm: () => {
-              void commit();
-            },
-          });
-        },
-      });
-      return;
-    }
-
-    void commit();
+    if (next === "always_approve") permission.confirmYolo(commit);
+    else void commit();
   };
 
   const sandboxProfileLabel = (id: SandboxProfileId) =>
@@ -5294,6 +5256,8 @@ export function AppWorkbench() {
     sendEpochBySessionRef,
     turnStartedAtBySessionRef,
     effortApplyRef,
+    permissionGuard: permission.permissionGuard,
+    cancelDraftPolicy: permission.cancelDraftPolicy,
     promptHistoryIndexRef,
     quotesRef,
     attachmentsRef,
@@ -8230,51 +8194,6 @@ export function AppWorkbench() {
     ],
   );
 
-  /**
-   * Apply permission policy (incl. YOLO). Never use window.confirm in Tauri —
-   * it is unreliable in the WebView and blocks YOLO enable/disable.
-   */
-  const applyPermissionPolicy = useCallback(
-    (next: PermissionPolicyId) => {
-      if (!isValidPolicy(next)) return;
-
-      const commit = () => {
-        setPolicy(next);
-        void api
-          .sessionSetPolicy(next, {
-            projectId: activeProject?.id ?? null,
-            sessionId: session.sessionId ?? null,
-          })
-          .catch((e) => showToast(String(e), 4000));
-      };
-
-      if (next !== "always_approve") {
-        commit();
-        return;
-      }
-
-      // Two-step in-app confirm (dangerous YOLO).
-      setAppDialog({
-        kind: "confirm",
-        title: tr("policy.always_approve"),
-        message: tr("policy.yoloConfirm"),
-        confirmLabel: tr("common.confirm"),
-        danger: true,
-        onConfirm: () => {
-          setAppDialog({
-            kind: "confirm",
-            title: tr("policy.always_approve"),
-            message: tr("policy.yoloConfirm2"),
-            confirmLabel: tr("policy.short.always_approve"),
-            danger: true,
-            onConfirm: commit,
-          });
-        },
-      });
-    },
-    [activeProject?.id, session.sessionId, showToast, tr],
-  );
-
   const applyCreateVideo = useCallback(() => {
     const live = liveSlashRef.current;
     const q =
@@ -9309,6 +9228,7 @@ export function AppWorkbench() {
   ]);
 
   const stop = async (explicitSessionId?: string | null): Promise<boolean> => {
+    if (!explicitSessionId) permission.cancelDraftPolicy();
     const now = Date.now();
     // Composer Stop scope = current viewed chat only (not global Stop-all).
     // Preferring the Host live slot cancelled a foreign turn whenever the
@@ -11688,14 +11608,13 @@ export function AppWorkbench() {
         accountProbeError={accountProbeError}
         acpServerAddr={acpServerAddr}
         activeAccountId={activeAccountId}
-        activeProject={activeProject}
         agentCatalog={agentCatalog}
         agentIdleMinutes={agentIdleMinutes}
         agentProfilePath={agentProfilePath}
         agentsJson={agentsJson}
         allowedTools={allowedTools}
-        applyComposerPrefs={applyComposerPrefs}
         applyGlobalSandboxProfile={applyGlobalSandboxProfile}
+        agentConfigActions={{ confirmYolo: permission.confirmYolo, onSaved: permission.refreshPolicy }}
         applyPermissionPolicy={applyPermissionPolicy}
         applySkinChoice={applySkinChoice}
         applyThemeChoice={applyThemeChoice}
@@ -11784,7 +11703,6 @@ export function AppWorkbench() {
         runSwitchAccount={runSwitchAccount}
         sandboxProfile={sandboxProfile}
         savedAccounts={savedAccounts}
-        session={session}
         sessionDataMode={sessionDataMode}
         sessions={sessions}
         setAcpServerAddr={setAcpServerAddr}
@@ -11825,7 +11743,7 @@ export function AppWorkbench() {
         setPermissionTimeoutSec={setPermissionTimeoutSec}
         setPlanEnabled={setPlanEnabled}
         setPreferredAgent={setPreferredAgent}
-        setPrefsScope={setPrefsScope}
+        applyPrefsScope={permission.applyPrefsScope}
         setProviderBalanceCache={setProviderBalanceCache}
         setProxyMode={setProxyMode}
         setProxyNoProxy={setProxyNoProxy}

@@ -296,3 +296,155 @@ fn permission_reply_waits_for_the_moving_owner() {
     );
     responder.join().unwrap();
 }
+
+#[test]
+fn permission_refresh_does_not_apply_yolo_to_an_untrusted_background_write() {
+    use super::permission_dispatch::PermissionDispatch::*;
+    use crate::acp_client::{decode_permission_request, parse_subagent_update, AcpClient};
+    use serde_json::json;
+
+    let mgr = SessionManager::new();
+    let mut a = bare_live_session("a", "proc-a");
+    a.acp = Some(AcpClient::test_stub(true));
+    a.allow_cache.allow("Read:old".into());
+    let mut b = bare_live_session("b", "proc-b");
+    let client = AcpClient::test_stub(true);
+    b.acp = Some(client.clone());
+    b.meta.project_id = Some("untrusted".into());
+    b.meta.agent_session_id = Some("wire-b".into());
+    b.sent_prompt_this_visit = true;
+    // A detached child uses the same host permission gate without writing
+    // a parent turn lease to the developer's app home.
+    let Some(AcpEvent::Subagent(sub)) =
+        parse_subagent_update("subagent_spawned", &json!({"subagent_id":"child-b"}))
+    else {
+        panic!("child event")
+    };
+    client.note_subagent("wire-b", &sub);
+    let mut c = parked_for(&bare_live_session("c", "proc-c"), true);
+    c.allow_cache.allow("Read:kept".into());
+    c.meta.permission_policy = Some("ask".into());
+    let mut rows = vec![a.meta.clone(), b.meta.clone(), c.meta.clone()];
+    rows[1].permission_policy = Some("always_approve".into());
+    let untrusted = serde_json::from_value(json!({
+        "id":"untrusted","name":"test","path":"test","trusted":false,
+        "lastOpenedAt":"2024-01-01T00:00:00Z","pathOk":true
+    }))
+    .unwrap();
+    *mgr.inner.lock() = Some(a);
+    mgr.background.lock().insert("b".into(), b);
+    mgr.parked.lock().insert("c".into(), c);
+    let projects = [untrusted];
+    assert_eq!(
+        mgr.reconcile_permission_policies("always_approve", &projects, &rows),
+        ["a"]
+    );
+    assert!(mgr
+        .reconcile_permission_policies("always_approve", &projects, &rows)
+        .is_empty());
+    assert_eq!(mgr.pending_soft_respawn.lock().len(), 1);
+    mgr.with_session_mut("a", |s| {
+        assert_eq!(s.policy, PermissionPolicy::AlwaysApprove);
+        assert!(s.meta.permission_policy.is_none());
+        assert!(!s.allow_cache.is_allowed("Read:old"));
+    })
+    .unwrap();
+    let gate = decode_permission_request(
+        5,
+        &json!({
+            "sessionId":"child-b","toolCall":{"toolCallId":"w","name":"Write","rawInput":{"file_path":"test.txt"}}
+        }),
+    );
+    assert!(matches!(
+        mgr.prepare_permission(&client, "proc-b", Some("wire-b"), &gate),
+        Ask(_)
+    ));
+    assert!(mgr.take_pending_respawn("a").is_some());
+    assert!(mgr.background.lock()["b"].acp.is_some());
+    assert!(mgr.parked.lock()["c"].allow_cache.is_allowed("Read:kept"));
+}
+
+#[test]
+fn permission_reload_waits_for_detached_child_and_follows_its_parent_across_focus() {
+    use crate::acp_client::{parse_subagent_update, AcpClient};
+    let mgr = SessionManager::new();
+    let mut parent = bare_live_session("parent", "process");
+    let client = AcpClient::test_stub(true);
+    parent.acp = Some(client.clone());
+    parent.meta.agent_session_id = Some("wire".into());
+    parent.policy = PermissionPolicy::AlwaysApprove;
+    let rows = [parent.meta.clone()];
+    let note = |kind| {
+        let Some(AcpEvent::Subagent(sub)) =
+            parse_subagent_update(kind, &serde_json::json!({"subagent_id":"child"}))
+        else {
+            panic!("child event")
+        };
+        client.note_subagent("wire", &sub);
+    };
+    note("subagent_spawned");
+    *mgr.inner.lock() = Some(parent);
+    assert_eq!(
+        mgr.reconcile_permission_policies("ask", &[], &rows),
+        ["parent"]
+    );
+    assert!(mgr.take_pending_respawn("parent").is_none());
+    mgr.try_park_live().unwrap();
+    assert!(mgr.take_pending_respawn("parent").is_none());
+    assert_eq!(mgr.parked.lock()["parent"].policy, PermissionPolicy::Ask);
+    let mut other = bare_live_session("other", "other-process");
+    other.acp = Some(AcpClient::test_stub(true));
+    *mgr.inner.lock() = Some(other);
+    assert!(mgr.requeue_parked_as_background("parent"));
+    note("subagent_finished");
+    mgr.with_session_mut("parent", |s| s.prompt_in_flight = true)
+        .unwrap();
+    assert!(mgr.take_pending_respawn("parent").is_none());
+    mgr.with_session_mut("parent", |s| s.prompt_in_flight = false)
+        .unwrap();
+    assert!(mgr.take_pending_respawn("parent").is_some());
+    assert!(mgr.pending_soft_respawn.lock().is_empty());
+    assert!(mgr.background.lock().is_empty());
+    assert!(mgr.inner.lock().as_ref().unwrap().acp.is_some());
+}
+
+#[test]
+fn warm_resume_keeps_inherited_permission_eligible_for_project_changes() {
+    let mgr = SessionManager::new();
+    let prefs = store::ComposerPrefs {
+        permission_policy: "accept_edits".into(),
+        ..Default::default()
+    };
+    let mut chat = bare_live_session("chat", "proc");
+    chat.meta.project_id = Some("trusted".into());
+    chat.effort = Some(prefs.effort.clone());
+    chat.policy = PermissionPolicy::AcceptEdits;
+    let rows = [chat.meta.clone()];
+    mgr.parked
+        .lock()
+        .insert("chat".into(), parked_for(&chat, true));
+    let route = crate::providers::SESSION_PROVIDER_OFFICIAL;
+    let pending = mgr.warm_resume("chat", &prefs, route, None).unwrap();
+    assert!(mgr.finish_warm_resume("chat", &prefs, &pending).unwrap());
+    assert!(mgr
+        .inner
+        .lock()
+        .as_ref()
+        .unwrap()
+        .meta
+        .permission_policy
+        .is_none());
+    mgr.try_park_live().unwrap();
+    let project = serde_json::from_value(serde_json::json!({
+        "id":"trusted", "name":"test", "path":"test", "trusted":true,
+        "lastOpenedAt":"2024-01-01T00:00:00Z", "pathOk":true, "permissionPolicy":"ask"
+    }))
+    .unwrap();
+    assert_eq!(
+        mgr.reconcile_permission_policies("always_approve", &[project], &rows),
+        ["chat"]
+    );
+    assert_eq!(mgr.parked.lock()["chat"].policy, PermissionPolicy::Ask);
+    assert!(mgr.take_pending_respawn("chat").is_some());
+    assert!(mgr.parked.lock().is_empty());
+}

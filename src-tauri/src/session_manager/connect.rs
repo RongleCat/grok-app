@@ -326,6 +326,7 @@ impl SessionManager {
                         if s.app_session_id == written.id {
                             s.meta.provider_id = written.provider_id.clone();
                             s.meta.model_id = written.model_id.clone();
+                            s.meta.permission_policy = written.permission_policy.clone();
                         }
                     }
                 }
@@ -561,6 +562,7 @@ impl SessionManager {
                     let ready_match = matches!(s.fsm.state(), SessionState::Ready)
                         && Self::prompt_binding(s).is_ok()
                         && !Self::live_session_is_busy(s)
+                        && s.policy == policy
                         && s.project_path == project_path
                         && s.effort.as_deref() == Some(prefs.effort.as_str());
                     if preserve || ready_match {
@@ -664,15 +666,8 @@ impl SessionManager {
             Self::emit_state(&app, &self.snapshot());
         }
 
-        // Independent GROK_HOME: push permission into agent config before spawn so
-        // dontAsk / acceptEdits / YOLO apply agent-side (not only Host).
-        if let Err(e) = crate::agent_prefs::sync_permission_to_agent_profile(
-            &settings.session_data_mode,
-            &prefs.permission_policy,
-        ) {
-            tracing::warn!("sync agent permission prefs: {e}");
-        }
-
+        // AcpClient::spawn synchronizes the effective permission under
+        // route_auth_lock together with its private GROK_HOME snapshot.
         // Fresh process id per connect (each App session owns its ACP child).
         let process_id = Uuid::new_v4().to_string();
         {
@@ -1551,7 +1546,6 @@ impl SessionManager {
                         s.meta.model_id = Some(prefs.model_id.clone());
                         s.meta.mode = Some(prefs.mode.clone());
                         s.meta.effort = Some(prefs.effort.clone());
-                        s.meta.permission_policy = Some(prefs.permission_policy.clone());
                         s.model_id = Some(prefs.model_id.clone());
                         s.effort = Some(prefs.effort.clone());
                         s.product_mode = Some(prefs.mode.clone());

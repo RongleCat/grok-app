@@ -124,7 +124,9 @@ pub async fn settings_set(
     let schedules_launch_agent_flip =
         prev.schedules_launch_agent != settings.schedules_launch_agent;
 
-    store::save_settings_async(&settings).await?;
+    // The permissions Select has its own scoped command. A Settings
+    // snapshot opened earlier must not overwrite a more recent choice.
+    settings.permission_policy = store::save_settings_form(&settings).await?;
 
     if official_aux_inject_flip || session_data_mode_changed {
         let _ =
@@ -144,7 +146,7 @@ pub async fn settings_set(
         if let Err(e) = res {
             let mut rolled = settings.clone();
             rolled.schedules_launch_agent = prev.schedules_launch_agent;
-            let _ = store::save_settings_async(&rolled).await;
+            let _ = store::save_settings_form(&rolled).await;
             return Err(format!("schedules LaunchAgent: {e}"));
         }
         // Non-macOS enable is unsupported — keep flag false.
@@ -152,7 +154,7 @@ pub async fn settings_set(
         if settings.schedules_launch_agent {
             let mut rolled = settings.clone();
             rolled.schedules_launch_agent = false;
-            let _ = store::save_settings_async(&rolled).await;
+            let _ = store::save_settings_form(&rolled).await;
             settings.schedules_launch_agent = false;
         }
     }
@@ -163,7 +165,7 @@ pub async fn settings_set(
         {
             let mut rolled = settings.clone();
             rolled.store_api_keys_in_keychain = prev.store_api_keys_in_keychain;
-            let _ = store::save_settings_async(&rolled).await;
+            let _ = store::save_settings_form(&rolled).await;
             return Err(e);
         }
     }
@@ -179,7 +181,7 @@ pub async fn settings_set(
         if let Err(e) = res {
             let mut rolled = settings.clone();
             rolled.launch_at_login = prev.launch_at_login;
-            let _ = store::save_settings_async(&rolled).await;
+            let _ = store::save_settings_form(&rolled).await;
             return Err(format!("launch at login: {e}"));
         }
     }
@@ -289,12 +291,6 @@ pub async fn settings_set(
         mgr.soft_respawn_with_reason(&app, "settings_spawn").await;
     }
 
-    if let Err(e) = mgr
-        .apply_permission_policy(&app, &settings.permission_policy)
-        .await
-    {
-        tracing::warn!("settings_set apply_permission: {e}");
-    }
     if let Err(e) = crate::tray::refresh_menu(&app) {
         tracing::warn!("settings_set tray refresh: {e}");
     }
@@ -347,12 +343,16 @@ pub async fn composer_prefs_set(
 ) -> Result<store::ComposerPrefs, String> {
     // Prefer explicit ids; fall back to live session context.
     let (live_proj, live_sess) = mgr.current_context_ids();
-    let project_id = project_id.or(live_proj);
+    let project_id = if permission_policy.is_some() {
+        project_id
+    } else {
+        project_id.or(live_proj)
+    };
     // Effort is per-chat, so a draft (`sessionId: null`) must keep its `None`:
     // falling back to the live session wrote the draft's effort into whichever
     // chat was still running and soft-respawned that agent. Drafts seed the
     // global default instead, and the row is written once the chat exists.
-    let session_id = if effort.is_some() {
+    let session_id = if effort.is_some() || permission_policy.is_some() {
         session_id
     } else {
         session_id.or(live_sess)
@@ -381,10 +381,8 @@ pub async fn composer_prefs_set(
         mgr.remember_session_provider(sid, pid);
     }
 
-    if let Some(ref pol) = permission_policy {
-        if let Err(e) = mgr.apply_permission_policy(&app, pol).await {
-            tracing::warn!("composer_prefs_set apply_permission: {e}");
-        }
+    if permission_policy.is_some() && prefs.source != "draft" {
+        mgr.refresh_permission_policies(&app).await;
     }
     // Empty stored id follows the global route. Comparing the raw column to
     // the pick treats the first save of that same route as a switch, which
@@ -446,18 +444,20 @@ pub async fn session_set_policy(
     project_id: Option<String>,
     session_id: Option<String>,
 ) -> Result<store::ComposerPrefs, String> {
-    let p = crate::permission::PermissionPolicy::parse(&policy);
-    let (live_proj, live_sess) = mgr.current_context_ids();
+    // A null session is the draft in the requesting window. The live
+    // process may still belong to another chat, even another project.
     let prefs = store::save_composer_prefs(
-        project_id.or(live_proj).as_deref(),
-        session_id.or(live_sess).as_deref(),
+        project_id.as_deref(),
+        session_id.as_deref(),
         None,
         None,
         None,
-        Some(p.as_str().into()),
+        Some(policy),
         None,
     )?;
-    mgr.apply_permission_policy(&app, p.as_str()).await?;
+    if prefs.source != "draft" {
+        mgr.refresh_permission_policies(&app).await;
+    }
     Ok(prefs)
 }
 

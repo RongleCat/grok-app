@@ -163,6 +163,7 @@ export function GeneralSection() {
     onPermissionTimeoutSec,
     onPlanEnabled,
     onPolicy,
+    agentConfigActions,
     onPreferredAgent,
     onPrefsScope,
     onReopenLastSession,
@@ -1601,7 +1602,7 @@ export function GeneralSection() {
               ) : null}
               <BackgroundWaitRow />
               <div className={rowHighlight("settings-anchor-configTomlEdit")}>
-                <AgentConfigEditPanel locale={resolveLocale(locale)} />
+                <AgentConfigEditPanel locale={resolveLocale(locale)} {...agentConfigActions} />
               </div>
             </div>
             </>

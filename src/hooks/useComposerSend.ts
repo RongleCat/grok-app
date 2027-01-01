@@ -146,6 +146,8 @@ export type ComposerSendHost = {
   sendEpochBySessionRef: MutableRefObject<Map<string, number>>;
   turnStartedAtBySessionRef: MutableRefObject<Map<string, number>>;
   effortApplyRef: MutableRefObject<Promise<void>>;
+  permissionGuard?: () => () => Promise<boolean>;
+  cancelDraftPolicy?: () => void;
   promptHistoryIndexRef: MutableRefObject<number | null>;
   quotesRef: MutableRefObject<ComposerQuote[]>;
   attachmentsRef: MutableRefObject<Attachment[]>;
@@ -303,7 +305,9 @@ const executeSend = async (opts: {
   const { storedDisplay, att, goalMode: useGoal, fromQueue } = opts;
   const quotesForSend = opts.quotes ?? [];
   const originView = currentViewFocus();
+  const canSend = opts.targetSessionId == null ? host.permissionGuard?.() : undefined;
   await awaitComposerSendBarrier(!!fromQueue, effortApplyRef.current);
+  if (canSend && !(await canSend())) return false;
   // A provider write can outlive the tab that started this send. Leave the
   // text in its original draft instead of sending it into the next chat.
   // Queue flushes already carry their own explicit destination.
@@ -809,6 +813,7 @@ const clearComposerAfterSubmit = (opts?: {
 const applyClearComposerDraft = useCallback(() => {
   const onDraftPage =
     session.sessionId == null && viewingSessionIdRef.current == null;
+  if (onDraftPage) host.cancelDraftPolicy?.();
   setQuotes([]);
   clearComposerAfterSubmit({
     clearProjectDraft: onDraftPage,
@@ -819,7 +824,7 @@ const applyClearComposerDraft = useCallback(() => {
     setEditAttachments([]);
   }
   requestComposerFocus();
-}, [editSubmitting, requestComposerFocus, session.sessionId]);
+}, [editSubmitting, requestComposerFocus, session.sessionId, host.cancelDraftPolicy]);
 
 /** Clear immediately, or confirm first when the draft is long (>200 chars). */
 const requestClearComposerDraft = useCallback(() => {

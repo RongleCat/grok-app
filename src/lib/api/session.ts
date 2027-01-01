@@ -11,6 +11,7 @@ import type {
   SessionSnapshot,
 } from "../session";
 import { IDLE_SNAPSHOT } from "../session";
+import type { PermissionPolicyId } from "../grokCatalog";
 import type { StoredJournalMessage } from "../mapStoredMessages";
 import { JOURNAL_REHYDRATE_RECONCILE } from "../streamLateToken";
 import type { WorkflowRunRecord } from "../workflowRunView";
@@ -666,12 +667,13 @@ export async function cliSessionDelete(
 export async function sessionCreate(
   projectId?: string,
   title?: string,
-  opts?: { scheduled?: boolean },
+  opts?: { scheduled?: boolean; permissionPolicy?: PermissionPolicyId },
 ) {
   return invoke("session_create", {
     projectId: projectId ?? null,
     title: title ?? null,
     scheduled: opts?.scheduled ?? false,
+    permissionPolicy: opts?.permissionPolicy ?? null,
   });
 }
 

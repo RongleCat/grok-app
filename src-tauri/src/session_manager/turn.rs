@@ -206,6 +206,11 @@ impl SessionManager {
                 connect_gave_up_reason(false)
             ));
         };
+        // A direct send can bypass session_connect entirely, especially
+        // after a detached child finishes on a parked parent.
+        if self.pending_soft_respawn.lock().contains_key(&app_sid) {
+            self.flush_pending_soft_respawn(&app, &app_sid).await;
+        }
         if let Some(target) = session_id.as_deref() {
             match self.ensure_promptable_session(&app, target) {
                 Ok(true) => {}
@@ -234,6 +239,12 @@ impl SessionManager {
                     .await
                     .ok_or("FAST_MODE_NOT_APPLIED: session changed while checking speed")?;
             }
+        }
+        if self.pending_soft_respawn.lock().contains_key(&app_sid) {
+            return Err(format!(
+                "{}: chat {app_sid} is still running its previous turn",
+                AgentErrorCode::ConnectFailed.as_str()
+            ));
         }
         let open = self.with_session_mut(&app_sid, |s| {
             if let Some(send) = &fast {

@@ -307,6 +307,7 @@ export function SettingsPage({
   onOpenCliSession,
   policy,
   onPolicy,
+  agentConfigActions,
   prefsScope = "global",
   onPrefsScope,
   availableModels = [],
@@ -996,20 +997,18 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!api.isTauri()) return;
-    void api.editorsList().then((r) => setEditors(r.editors ?? [])).catch(() => {});
-    let unlisten: (() => void) | undefined;
-    void api
-      .listen<api.EditorsListResult>("editors://updated", (payload) => {
-        setEditors(payload.editors ?? []);
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {
-        /* ignore */
-      });
+    let disposed = false;
+    const update = (payload: api.EditorsListResult) => {
+      if (!disposed) setEditors(payload.editors ?? []);
+    };
+    void api.editorsList().then(update).catch(() => {});
+    const registration = api
+      .listen<api.EditorsListResult>("editors://updated", update)
+      .catch(() => undefined);
     return () => {
-      unlisten?.();
+      disposed = true;
+      // IPC may finish after unmount. Release only this registration.
+      void registration.then((off) => off?.()).catch(() => {});
     };
   }, []);
 
@@ -1526,6 +1525,7 @@ export function SettingsPage({
     onOpenCliSession,
     policy,
     onPolicy,
+    agentConfigActions,
     prefsScope,
     onPrefsScope,
     availableModels,

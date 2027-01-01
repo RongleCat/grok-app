@@ -18,7 +18,10 @@ vi.mock("@/lib/api", () => ({
 
 const ready: SessionSnapshot = { ...IDLE_SNAPSHOT, sessionId: "new-chat", state: "ready" };
 
-function setup(speedTarget?: ComposerSendHost["speedTarget"]) {
+function setup(
+  speedTarget?: ComposerSendHost["speedTarget"],
+  permissionGuard?: ComposerSendHost["permissionGuard"],
+) {
   const host = createSessionConnectHost();
   host.setLocalError = vi.fn();
   const hostRef = { current: host };
@@ -57,6 +60,7 @@ function setup(speedTarget?: ComposerSendHost["speedTarget"]) {
       automationSetupSessionsRef: { current: new Set<string>() },
       sendEpochRef: { current: 0 },
       effortApplyRef,
+      permissionGuard,
       sendQueueRef: {
         current: { migrateDraft: vi.fn(), enqueue: vi.fn(), releaseFlushHold: vi.fn() },
       },
@@ -130,6 +134,35 @@ describe("first composer send during connection", () => {
       expect(call[4]).toEqual({ modelId: "grok-4.7", enabled: true });
     }
     expect(result.current.fastMode?.enabled).toBe(true);
+  });
+
+  it("waits for a draft permission and passes it to its own creation only", async () => {
+    const { send, host, effortApplyRef } = setup();
+    let applied = false;
+    let finish!: () => void;
+    effortApplyRef.current = new Promise<void>((resolve) => {
+      finish = () => { applied = true; resolve(); };
+    });
+    host.draftPermission = vi.fn(() => applied ? "accept_edits" as const : undefined);
+    await act(async () => {
+      const pending = send();
+      expect(api.sessionCreate).not.toHaveBeenCalled();
+      finish();
+      expect(await pending).toBe(true);
+    });
+    expect(host.draftPermission).toHaveBeenCalledExactlyOnceWith({ sessionId: null, epoch: 1 }, null);
+    expect(api.sessionCreate).toHaveBeenCalledExactlyOnceWith(undefined, "session.new", {
+      permissionPolicy: "accept_edits",
+    });
+  });
+
+  it("does not submit a prompt when the pending policy change failed", async () => {
+    const { send, claims, messages } = setup(undefined, () => async () => false);
+    await act(async () => { expect(await send()).toBe(false); });
+    expect(api.sessionCreate).not.toHaveBeenCalled();
+    expect(api.sessionSend).not.toHaveBeenCalled();
+    expect(claims.size).toBe(0);
+    expect(messages()).toEqual([]);
   });
 
   it.each(["FAST_MODE_NOT_APPLIED", "TURN_CANCELLED: FAST_MODE_NOT_APPLIED"])(

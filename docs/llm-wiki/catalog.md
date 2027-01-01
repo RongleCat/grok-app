@@ -174,6 +174,15 @@ CLI enum（`grok --help`）：`default | acceptEdits | auto | dontAsk | bypassPe
 
 **优先级**：YOLO / `always_approve` → `bypassPermissions`；否则产品会话 mode=`plan` → `plan`；否则策略表。
 
+权限按会话、项目、全局的顺序读取。未信任项目始终请求批准。修改权限后，
+每个运行中或暂存的会话都按自己的项目和显式选择重新计算，只有权限改变的
+会话需要换进程。等待审批或子代理还在运行时推迟更换。保存主题等其他设置
+要保留当前权限，不能用表单里过期的值覆盖。
+
+选择器显示主机返回的生效值。新会话还没有 ID 时，单会话权限先留在当前
+草稿，首次发送通过 `session_create` 的 `permissionPolicy` 写入新会话。
+取消草稿或切换工作区后丢弃。高级设置关闭 YOLO 时也必须退出绕过审批模式。
+
 ### Workflow 实时日志 + Goal 会话指示（1.0 GUI）
 
 | 面 | 行为 |

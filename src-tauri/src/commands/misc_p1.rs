@@ -232,6 +232,19 @@ pub async fn agent_config_edit_set(
     codebase_indexing: Option<bool>,
     remote_fetch: Option<bool>,
 ) -> Result<crate::agent_config_edit::AgentConfigEditSnapshot, String> {
+    let has_permission = permission_mode.is_some() || yolo.is_some();
+    let has_other_settings = [
+        subagents_enabled,
+        memory_enabled,
+        workflows_enabled,
+        auto_wake_enabled,
+        two_pass_compaction_enabled,
+        lsp_tools_enabled,
+        codebase_indexing,
+        remote_fetch,
+    ]
+    .into_iter()
+    .any(|v| v.is_some());
     let patch = crate::agent_config_edit::AgentConfigEditPatch {
         permission_mode,
         yolo,
@@ -244,13 +257,23 @@ pub async fn agent_config_edit_set(
         codebase_indexing,
         remote_fetch,
     };
+    // Avoid changing the permission flags during another agent's private
+    // GROK_HOME snapshot. Release this lock before refreshing the host.
+    let route_guard = crate::providers::route_auth_lock().lock().await;
     let result = tauri::async_runtime::spawn_blocking(move || {
         crate::agent_config_edit::save_agent_config_edit(&patch)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    mgr.soft_respawn_with_reason(&app, "agent_config_edit").await;
+    drop(route_guard);
+    if has_permission {
+        mgr.refresh_permission_policies(&app).await;
+    }
+    if has_other_settings {
+        mgr.soft_respawn_with_reason(&app, "agent_config_edit")
+            .await;
+    }
     Ok(result)
 }
 

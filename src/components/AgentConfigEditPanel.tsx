@@ -19,13 +19,18 @@ import {
 } from "@/lib/configTomlEdit";
 import { IconRefresh } from "@/components/icons";
 
+export type AgentConfigActions = {
+  confirmYolo: (save: () => void) => void;
+  onSaved: () => void;
+};
+
 export function AgentConfigEditPanel({
   locale,
   onSaved,
   onError,
-}: {
+  confirmYolo,
+}: AgentConfigActions & {
   locale: Locale;
-  onSaved?: () => void;
   onError?: (message: string) => void;
 }) {
   const tr = useMemo(() => createT(locale), [locale]);
@@ -119,7 +124,7 @@ export function AgentConfigEditPanel({
         remoteFetch: patch.remoteFetch ?? null,
       });
       applySnap(res);
-      onSaved?.();
+      onSaved();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
@@ -131,6 +136,14 @@ export function AgentConfigEditPanel({
   };
 
   const reset = () => setDraft(baseline);
+  const requestSave = () => {
+    // The host resolves conflicting fields toward the safer choice.
+    const enablesYolo = patch.permissionMode == null
+      ? patch.yolo === true
+      : patch.permissionMode === "always-approve" && patch.yolo !== false;
+    if (enablesYolo) confirmYolo(() => void save());
+    else void save();
+  };
 
   return (
     <div
@@ -460,7 +473,7 @@ export function AgentConfigEditPanel({
               type="button"
               className="btn btn--primary btn--sm"
               disabled={!dirty || disabled}
-              onClick={() => void save()}
+              onClick={requestSave}
             >
               {busy
                 ? t("settings.configTomlEdit.saving")

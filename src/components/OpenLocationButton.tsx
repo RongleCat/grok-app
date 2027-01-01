@@ -125,21 +125,19 @@ export function OpenLocationButton({
   // Host finishes a background full scan (icons + new apps) → refresh menu.
   useEffect(() => {
     if (!api.isTauri()) return;
-    let unlisten: (() => void) | undefined;
-    void api
+    let disposed = false;
+    const registration = api
       .listen<api.EditorsListResult>("editors://updated", (payload) => {
+        if (disposed) return;
         setEditors((payload.editors ?? []).filter((e) => e.available));
         setFinderIcon(payload.finderIcon ?? null);
         setSystemIcon(payload.systemIcon ?? null);
       })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {
-        /* ignore */
-      });
+      .catch(() => undefined);
     return () => {
-      unlisten?.();
+      disposed = true;
+      // IPC may finish after unmount. Release only this registration.
+      void registration.then((off) => off?.()).catch(() => {});
     };
   }, []);
 
