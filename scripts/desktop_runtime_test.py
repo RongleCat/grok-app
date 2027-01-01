@@ -46,6 +46,18 @@ class LargeJournalTest(unittest.TestCase):
                     check(app, "sid", seed, 8)
             stats.write_text("0 8200\n" + "1 2\n" * 7, encoding="ascii")
             check(app, "sid", seed, 8)
+            stats.write_text("0 8200 0 0 0 512\n" + "1 2 1 1 1 123\n" * 7, encoding="ascii")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                check(app, "sid", seed, 8)
+            self.assertIn("full=1 appends=7 transferred_rows=8214", output.getvalue())
+            self.assertIn("known=7 append_after=7 boundary=7 max_host_read_ms=512", output.getvalue())
+            stats.write_text("".join(f"0 {8206 + 2 * n} 0 0 0 920\n" for n in range(2, 17)), encoding="ascii")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "journal reads"):
+                check(app, "sid", seed, 16)
+            self.assertIn("full=15 appends=0 transferred_rows=123360", output.getvalue())
+            self.assertIn("known=0 append_after=0 boundary=0 max_host_read_ms=920", output.getvalue())
             seed[0]["content"] = "changed"
             with self.assertRaisesRegex(RuntimeError, "history changed"):
                 check(app, "sid", seed, 8)

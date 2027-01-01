@@ -123,7 +123,15 @@ def exit_browser(child, app, data, generation):
 def check_view(app, turn):
     # The same reply must survive a rebuild. Never accept the old DOM sample.
     (app / "viewport-result.json").unlink(missing_ok=True)
-    runtime["inspect_transcript"](app, turn)
+    try:
+        # A replacement WebView must bootstrap React, restore the transcript
+        # and respond to two sidebar clicks before we proceed.
+        runtime["inspect_transcript"](app, turn, timeout=20)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"{error} (visible codes: -1 hidden window, -2 product tour, -3 sidebar count, "
+            "-4 blocked/invalid toggle, -5 waiting for toggle, -6 waiting for restore)"
+        ) from None
 
 
 def check_rebuilds(app, count):

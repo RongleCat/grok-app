@@ -289,10 +289,19 @@ def check_large_history(app, sid, seed, turns):
         raise RuntimeError("Persisted history changed during the soak")
     stats = [tuple(map(int, line.split())) for line in
              (app / "journal-stats").read_text(encoding="ascii").splitlines()]
-    full = sum(1 for delta, n in stats if not delta and n >= len(seed))
-    tails = sum(1 for delta, n in stats if delta and n > 0)
-    transferred = sum(n for _, n in stats)
+    # Older debug hosts report only the transfer type and row count.
+    if any(len(row) not in (2, 6) for row in stats):
+        raise RuntimeError("Malformed journal transfer stats")
+    full = sum(1 for delta, n, *_ in stats if not delta and n >= len(seed))
+    tails = sum(1 for delta, n, *_ in stats if delta and n > 0)
+    transferred = sum(n for _, n, *_ in stats)
     print(f"Journal repair: full={full} appends={tails} transferred_rows={transferred}", flush=True)
+    details = [row for row in stats if len(row) == 6]
+    if details:
+        print(f"Journal transfers: known={sum(row[2] for row in details)} "
+              f"append_after={sum(row[3] for row in details)} "
+              f"boundary={sum(row[4] for row in details)} "
+              f"max_host_read_ms={max(row[5] for row in details)}", flush=True)
     if not full or not tails or transferred >= len(seed) * turns // 2:
         raise RuntimeError("Missing journal reads or repeated full-history transfers")
     print("PASS history preserved and new turns repaired incrementally")
@@ -511,10 +520,10 @@ def check_focus_stream(app, turn, call):
     print(f"PASS turn {turn} restored, Focused=true, NORMAL with visible stream progress", flush=True)
 
 
-def inspect_transcript(app, turn):
+def inspect_transcript(app, turn, *, timeout=8):
     request = app / "viewport-turn"
     response = app / "viewport-result.json"
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + timeout
     values = None
     try:
         request.write_text(str(turn), encoding="ascii")

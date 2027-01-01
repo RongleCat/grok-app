@@ -28,17 +28,34 @@ pub fn poll(
     let path = crate::paths::session_dir(id).join("messages.json");
     // A missing file can be a first-turn race. Never replace the UI's live
     // transcript or quarantine a file on a failed background poll.
+    #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+    let started = std::time::Instant::now();
     let mut bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // snapshot replaces the boundary comma when splicing a verified tail.
+    #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+    let boundary = append_boundary(&bytes, append_after).is_some();
     let result = snapshot(&mut bytes, known_revision, append_after)?;
     #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
-    record_transfer(&result);
+    record_transfer(
+        &result,
+        !known_revision.is_empty(),
+        append_after.is_some(),
+        boundary,
+        started.elapsed().as_millis(),
+    );
     Ok(result)
 }
 
 // Only the disposable, opt-in desktop fixture consumes this file. Count
-// transferred rows, never message contents, user identifiers or raw paths.
+// rows and cursor flags, never message contents, identities or revisions.
 #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
-fn record_transfer(result: &SessionMessages) {
+fn record_transfer(
+    result: &SessionMessages,
+    known: bool,
+    requested: bool,
+    boundary: bool,
+    read_ms: u128,
+) {
     use std::io::Write;
     if std::env::var("GROK_APP_TEST_JOURNAL").as_deref() != Ok("1")
         || std::env::var_os("GROK_APP_HOME").is_none()
@@ -55,18 +72,30 @@ fn record_transfer(result: &SessionMessages) {
             .append(true)
             .open(crate::paths::app_data_root().join("journal-stats"))
         {
-            let _ = writeln!(
-                log,
-                "{} {}",
+            // Emit each line in one append even when a new turn overlaps IPC.
+            let line = format!(
+                "{} {} {} {} {} {read_ms}\n",
                 u8::from(appended_to.is_some()),
-                messages.len()
+                messages.len(),
+                u8::from(known),
+                u8::from(requested),
+                u8::from(boundary),
             );
+            let _ = log.write_all(line.as_bytes());
         }
     }
 }
 
 fn revision(len: usize, hash: Sha256) -> String {
     format!("{len}:{}", hex::encode(hash.finalize()))
+}
+
+fn append_boundary(bytes: &[u8], append_after: Option<&str>) -> Option<usize> {
+    append_after
+        .and_then(|r| r.split_once(':'))
+        .and_then(|(size, _)| size.parse::<usize>().ok())
+        .and_then(|size| size.checked_sub(1))
+        .filter(|&end| end > 1 && bytes.get(end) == Some(&b',') && bytes[end - 1] == b'}')
 }
 
 /// Only a caller holding the previous, fully decoded array opts into appends.
@@ -78,11 +107,7 @@ fn snapshot(
     known_revision: &str,
     append_after: Option<&str>,
 ) -> Result<SessionMessages, String> {
-    let boundary = append_after
-        .and_then(|r| r.split_once(':'))
-        .and_then(|(size, _)| size.parse::<usize>().ok())
-        .and_then(|size| size.checked_sub(1))
-        .filter(|&end| end > 1 && bytes.get(end) == Some(&b',') && bytes[end - 1] == b'}');
+    let boundary = append_boundary(bytes, append_after);
     let mut hash = Sha256::new();
     let mut start = 0;
     if let Some(end) = boundary {
@@ -193,6 +218,30 @@ mod tests {
         let same = super::snapshot(&mut old.clone(), base, Some(base)).unwrap();
         let same = serde_json::to_value(same).unwrap();
         assert!(same.get("appendedTo").is_none() && same["messages"].is_null());
+    }
+
+    #[test]
+    fn compact_fixture_keeps_its_byte_boundary_across_store_round_trips() {
+        // Same field order and timestamp as the desktop history fixture.
+        let seed = r#"[{"id":"a","role":"user","content":"早先的消息\r\n第二行","thought":null,"createdAt":"2026-12-01T00:00:00Z","isError":false}]"#.as_bytes();
+        let SessionMessages::Poll {
+            revision: base,
+            messages: Some(mut rows),
+            ..
+        } = snapshot(seed, "").unwrap()
+        else {
+            panic!("missing initial history");
+        };
+        assert_eq!(serde_json::to_vec(&rows).unwrap(), seed);
+        let mut next = rows[0].clone();
+        next.id = "b".into();
+        rows.push(next);
+        let mut disk = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(append_boundary(&disk, Some(&base)), Some(seed.len() - 1));
+        let result = super::snapshot(&mut disk, "", Some(&base)).unwrap();
+        let response = serde_json::to_value(result).unwrap();
+        assert_eq!(response["appendedTo"], base);
+        assert_eq!(response["messages"], serde_json::json!([rows[1]]));
     }
 
     #[test]

@@ -16,6 +16,12 @@ permissions:
 
 jobs:
   windows:
+    name: ${{ matrix.suite }}
+    strategy:
+      # Keep the forced exits on a different runner from the memory samples.
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.inspect_transcript && '["windows","webview"]' || '["windows"]') }}
     runs-on: windows-2025
     timeout-minutes: 50
     env:
@@ -58,6 +64,7 @@ jobs:
       - name: Build desktop with embedded UI
         run: pnpm tauri build --debug --no-bundle --ci ${{ inputs.inspect_transcript && '--features desktop-viewport-test' || '' }}
       - name: Verify fresh CLI installation and WebView2 lifecycle
+        if: matrix.suite == 'windows'
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -84,13 +91,13 @@ jobs:
           & $test --ignored --nocapture 'real_unified_install'
           if ($LASTEXITCODE -ne 0) { throw 'Fresh installation failed' }
       - name: Check Responses project writes and pending approval
-        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        if: ${{ !cancelled() && matrix.suite == 'windows' && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         run: |
           python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --project-writes
           if ($LASTEXITCODE -ne 0) { throw 'Desktop project writes failed' }
       - name: Check desktop writes, long sessions and WebView2 private memory
-        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        if: ${{ !cancelled() && matrix.suite == 'windows' && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         run: |
           python scripts/desktop_runtime_test.py
@@ -99,7 +106,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Sampler self-test failed' }
           python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} ${{ inputs.compare_155 && '--disable-gpu-compositing' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'Installed runtime soak failed' }
-      - name: Compare the same session workload on WebView2 155.0.4283.62
+      - name: Verify the fixed WebView2 155.0.4283.62 runtime
+        id: fixed
         if: ${{ !cancelled() && inputs.compare_155 && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         run: |
@@ -118,14 +126,28 @@ jobs:
           $sig = Get-AuthenticodeSignature $exe
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') { throw 'Unexpected WebView2 signature' }
           if ((Get-Item $exe).VersionInfo.FileVersion -ne $version) { throw 'Unexpected WebView2 version' }
-          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} --disable-gpu-compositing --fixed-webview2 $dir $version
+          "path=$dir" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Compare the same session workload on WebView2 155.0.4283.62
+        if: ${{ !cancelled() && matrix.suite == 'windows' && steps.fixed.outcome == 'success' }}
+        shell: pwsh
+        env:
+          FIXED_DIR: ${{ steps.fixed.outputs.path }}
+          FIXED_VERSION: ${{ steps.fixed.outputs.version }}
+        run: |
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} --disable-gpu-compositing --fixed-webview2 "$env:FIXED_DIR" "$env:FIXED_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Fixed runtime soak failed' }
-          if ('${{ inputs.inspect_transcript }}' -eq 'true') {
-            python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 16 --large-history --inspect-transcript --disable-gpu-compositing --fixed-webview2 $dir $version
-            if ($LASTEXITCODE -ne 0) { throw 'Large journal repair failed' }
-          }
+      - name: Check incremental repair of 8200 rows on WebView2 155.0.4283.62
+        if: ${{ !cancelled() && matrix.suite == 'webview' && steps.fixed.outcome == 'success' }}
+        shell: pwsh
+        env:
+          FIXED_DIR: ${{ steps.fixed.outputs.path }}
+          FIXED_VERSION: ${{ steps.fixed.outputs.version }}
+        run: |
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 16 --large-history --inspect-transcript --disable-gpu-compositing --fixed-webview2 "$env:FIXED_DIR" "$env:FIXED_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Large journal repair failed' }
       - name: Exercise repeated browser exits in an isolated desktop
-        if: ${{ !cancelled() && inputs.inspect_transcript && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        if: ${{ !cancelled() && matrix.suite == 'webview' && inputs.inspect_transcript && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         env:
           GROK_APP_RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -133,7 +155,7 @@ jobs:
           python -u scripts/test-webview-recovery.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --allow-browser-exit
           if ($LASTEXITCODE -ne 0) { throw 'WebView2 recovery failed' }
       - name: Run Windows native and real CLI integration tests
-        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        if: ${{ !cancelled() && matrix.suite == 'windows' && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         run: |
           $failed = @()

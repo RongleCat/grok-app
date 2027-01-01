@@ -339,15 +339,21 @@ reply grows again after restoration. The requested memory target is separate
 from actual browser private bytes.
 Keep this workload separate from the shorter replies in earlier reports.
 
-The manual workflow with both switches enabled also runs 16 new turns on
-WebView2 155 with `--large-history --inspect-transcript`. It seeds 8,200
-rows over 8 MiB, checks that every existing record survives, and counts
-rows sent by the journal repair command. Only the debug viewport feature
-in a disposable home records these counts. A separate opt-in recovery
-check on a hosted Windows runner verifies the private profile and the
-browser child of its own desktop process before simulating each of two
-browser exits. It checks the restored view, sidebar interaction, journal
-and follow-up turns independently of the continuous memory samples.
+With `inspect_transcript` enabled, an independent `webview` job runs on a
+fresh hosted runner. The continuous memory samples stay in the `windows`
+job. With `compare_155` enabled as well, the `webview` job runs 16 new
+turns on WebView2 155 with `--large-history --inspect-transcript`. It seeds
+8,200 rows over 8 MiB and checks that every existing record survives.
+Only the debug viewport feature in a disposable home records transfer
+counts, revision flags and read latency. A cold open can supply the first
+verified revision even if a follow-up request arrives before repair ends.
+
+The recovery check verifies the private profile and the browser child of
+its own desktop process before simulating each of two browser exits. In
+a fresh profile it can dismiss the optional product tour using its visible
+Skip button. Each check requires the expected reply to be on screen and
+the sidebar to toggle and return to its previous state. It also checks the
+journal, file edits and follow-up turns after the browser restarts.
 
 ### Windows smoke matrix (before shipping freeze fixes)
 
