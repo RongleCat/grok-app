@@ -31,14 +31,14 @@ import { CopyIconButton } from "@/components/CopyIconButton";
 import { Tip } from "@/components/ui/tooltip";
 import {
   buildUnifiedDiff,
+  EMPTY_SESSION_FILE_CHANGES,
   normalizePath,
   pathBaseName,
-  pathRelativeToProject,
   sessionFileLineDelta,
   type SessionFileChange,
 } from "@/lib/sessionChanges";
 import {
-  reviewEntryCoversPath,
+  matchReviewFocus,
   reviewFocusPathParts,
   scrollChildToContainerStart,
 } from "@/lib/reviewFocusPaths";
@@ -120,6 +120,7 @@ type BundleMeta = {
 };
 
 const INITIAL_EXPAND = 4;
+const NO_PINS: readonly string[] = [];
 /** Cap rendered change lines per file before "show more". */
 const LINE_CAP = 320;
 const EMPTY_BUNDLE: BundleMeta = {
@@ -152,7 +153,7 @@ function composeReviewList(
 
   if (includeSession) {
     for (const e of sessionEntries) {
-      byRel.set(e.relPath.toLowerCase(), { ...e });
+      byRel.set(e.relPath, e);
     }
   }
 
@@ -161,16 +162,31 @@ function composeReviewList(
   const error = includeWorkspace ? (snap?.error ?? null) : null;
 
   if (includeWorkspace && snap) {
+    // Preserve distinct names on case-sensitive volumes. For Windows, merge
+    // a casing difference between a tool path and git only if unambiguous.
+    const folded = new Map<string, string | null>();
+    if (/^(?:[a-z]:\/|\/\/)/i.test(normalizePath(projectPath || ""))) {
+      for (const path of byRel.keys()) {
+        const key = path.toLowerCase();
+        folded.set(key, folded.has(key) ? null : path);
+      }
+      const seen = new Set<string>();
+      for (const f of snap.files) {
+        const key = decodeGitPath(normalizePath(f.path)).toLowerCase();
+        if (seen.has(key)) folded.delete(key);
+        seen.add(key);
+      }
+    }
     for (const f of snap.files) {
       const rel =
         decodeGitPath(normalizePath(f.path) || f.name || "") ||
         decodeGitPath(f.name || "");
       if (!rel) continue;
-      const key = rel.toLowerCase();
+      const key = folded.get(rel.toLowerCase()) ?? rel;
       const existing = byRel.get(key);
       const name = decodeGitPath(f.name || "") || pathBaseName(rel);
       const entry: ReviewFileEntry = {
-        key: existing?.key ?? `w:${key}`,
+        key: existing?.key ?? `w:${rel}`,
         relPath: rel,
         path:
           normalizePath(f.absolutePath) ||
@@ -213,17 +229,6 @@ function composeReviewList(
   }
 
   return { list, meta, error };
-}
-
-function sessionRel(
-  change: SessionFileChange,
-  projectPath: string | null | undefined,
-): string {
-  return (
-    pathRelativeToProject(change.path, projectPath) ||
-    normalizePath(change.path) ||
-    change.name
-  );
 }
 
 function ReviewKindChip({ name }: { name: string }) {
@@ -428,12 +433,12 @@ function TreeNodes({
 export function ReviewTab({
   locale,
   projectPath,
-  sessionChanges = [],
+  sessionChanges = EMPTY_SESSION_FILE_CHANGES,
   isGitProject = false,
   onOpenFile,
   focusPath = null,
   focusToken = 0,
-  pinnedFocusPaths = [],
+  pinnedFocusPaths = NO_PINS,
 }: ReviewTabProps) {
   const tr = useMemo(() => createT(locale as Locale), [locale]);
   const [scope, setScope] = useState<ReviewScope>("all");
@@ -446,14 +451,21 @@ export function ReviewTab({
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(
     () => new Set(),
   );
-  const [files, setFiles] = useState<ReviewFileEntry[]>([]);
-  const [bundle, setBundle] = useState<BundleMeta>(EMPTY_BUNDLE);
-  const [workspaceSnap, setWorkspaceSnap] = useState<WorkspaceSnap | null>(
-    null,
-  );
+  const [settledChanges, setSettledChanges] = useState(sessionChanges);
+  const [preview, setPreview] = useState<{
+    key: string;
+    patch: string | null;
+    loading: boolean;
+  } | null>(null);
+  const [workspace, setWorkspace] = useState<{
+    projectPath?: string | null;
+    scope: ReviewScope;
+    snap: WorkspaceSnap;
+  } | null>(null);
+  const workspaceSnap = workspace?.projectPath === projectPath && workspace?.scope === scope
+    ? workspace.snap
+    : null;
   const [loading, setLoading] = useState(false);
-  const [loadErrorKind, setLoadErrorKind] =
-    useState<WorkspaceGitUnavailableKind | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState<ChangesKindFilter>("all");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -464,24 +476,37 @@ export function ReviewTab({
   const scopeMenuRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
-  const filesRef = useRef(files);
-  filesRef.current = files;
-  const focusSeq = useRef(0);
-
-  const buildSessionEntries = useCallback((): ReviewFileEntry[] => {
-    const entries: ReviewFileEntry[] = sessionChanges.map((c) => {
-      const rel = decodeGitPath(sessionRel(c, projectPath));
+  // Debounce streamed changes, but a turn chip must resolve against the
+  // current session immediately. Recomposition never reloads the git bundle.
+  const urgent = !!focusPath || pinnedFocusPaths.length > 0;
+  useEffect(() => {
+    if (settledChanges === sessionChanges) return;
+    if (urgent) {
+      setSettledChanges(sessionChanges);
+      return;
+    }
+    const timer = window.setTimeout(() => setSettledChanges(sessionChanges), 400);
+    return () => window.clearTimeout(timer);
+  }, [sessionChanges, settledChanges, urgent]);
+  const changes = urgent ? sessionChanges : settledChanges;
+  const git = !!projectPath &&
+    (isGitProject || (scope !== "session" && workspaceSnap?.error === null));
+  const plainFiles = !git &&
+    (!projectPath || scope === "session" || workspaceSnap?.error === "no_repo");
+  const sessionEntries = useMemo((): ReviewFileEntry[] => {
+    return changes.map((c) => {
+      const rel = decodeGitPath(reviewFocusPathParts(c.path, projectPath).relPath || c.name);
       const delta = sessionFileLineDelta(c);
       let patch: string | null = null;
       if (typeof c.before === "string" && typeof c.after === "string") {
         patch = buildUnifiedDiff(rel || c.name, c.before, c.after);
-      } else if (typeof c.after === "string" && c.before == null) {
+      } else if (plainFiles && typeof c.after === "string" && c.before == null) {
         patch = buildUnifiedDiff(rel || c.name, "", c.after);
       }
       const fromPatch = patch ? countPatchDelta(patch) : null;
       const name = decodeGitPath(c.name || pathBaseName(rel));
       return {
-        key: `s:${rel.toLowerCase()}`,
+        key: `s:${rel}`,
         relPath: rel,
         path: normalizePath(c.path) || rel,
         name,
@@ -496,65 +521,71 @@ export function ReviewTab({
         session: c,
       };
     });
-    // Pinned + current focus stubs — must survive empty sessionChanges (#998).
-    const pinList = [
-      ...(focusPath ? [focusPath] : []),
-      ...pinnedFocusPaths,
-    ];
-    const seen = new Set<string>();
-    for (const raw of pinList) {
-      const parts = reviewFocusPathParts(raw, projectPath);
-      if (!parts.path || seen.has(parts.key)) continue;
-      seen.add(parts.key);
-      if (entries.some((e) => reviewEntryCoversPath(e, parts.path, projectPath))) {
-        continue;
-      }
-      entries.unshift({
-        key: parts.key,
-        relPath: decodeGitPath(parts.relPath) || parts.relPath,
-        path: parts.path,
-        name: decodeGitPath(parts.name) || parts.name,
-        source: "session",
-        kind: "modified",
-        added: 0,
-        removed: 0,
-        patch: null,
-        binary: false,
-        loading: false,
-        error: null,
-      });
-    }
-    return entries;
-  }, [sessionChanges, projectPath, focusPath, pinnedFocusPaths]);
+  }, [changes, projectPath, plainFiles]);
 
-  const applyComposed = useCallback(
-    (sessionEntries: ReviewFileEntry[], snap: WorkspaceSnap | null) => {
-      const { list, meta, error } = composeReviewList(
-        sessionEntries,
-        snap,
-        scope,
-        projectPath,
-      );
-      setLoadErrorKind(error);
-      setBundle(meta);
-      setFiles(list);
-      setExpanded((prev) => {
-        if (prev.size > 0) {
-          const next = new Set<string>();
-          for (const k of prev) {
-            if (list.some((f) => f.key === k)) next.add(k);
-          }
-          if (next.size > 0) return next;
-        }
-        return new Set(list.slice(0, INITIAL_EXPAND).map((f) => f.key));
-      });
-      setSelectedKey((cur) => {
-        if (cur && list.some((f) => f.key === cur)) return cur;
-        return list[0]?.key ?? null;
-      });
-    },
-    [projectPath, scope],
+  const { list: rows, meta, error: loadErrorKind } = useMemo(() => {
+    // Materialize qualified pins first, so even pinned-only paths can
+    // disambiguate (or reject) a subsequent bare filename.
+    const pins = [focusPath, ...pinnedFocusPaths]
+      .filter((p): p is string => !!p?.trim())
+      .sort((a, b) => Number(/[/\\]/.test(b)) - Number(/[/\\]/.test(a)));
+    // AppWorkbench also emits a snapshot-less write for the clicked path.
+    // A bare placeholder must not shadow real nested paths in either source.
+    const entries = sessionEntries.filter(({ session: c }) =>
+      !c || c.before != null || c.after != null || c.toolCallId || c.title ||
+      c.toolKind !== "write" || !pins.includes(c.path),
+    );
+    const result = composeReviewList(entries, workspaceSnap, scope, projectPath);
+    if (scope !== "workspace") {
+      for (const raw of pins) {
+        const match = matchReviewFocus(result.list, raw, projectPath);
+        if (match.entry || match.ambiguous) continue;
+        result.list.unshift({
+          ...reviewFocusPathParts(raw, projectPath),
+          source: "session",
+          kind: "modified",
+          added: 0,
+          removed: 0,
+          patch: null,
+          binary: false,
+          loading: false,
+          error: null,
+        });
+      }
+    }
+    return result;
+  }, [sessionEntries, workspaceSnap, scope, projectPath, focusPath, pinnedFocusPaths]);
+
+  const focus = useMemo(
+    () => matchReviewFocus(rows, focusPath || "", projectPath),
+    [rows, focusPath, projectPath],
   );
+  // Keep async previews separate from the source data so a stream update
+  // cannot erase a just-loaded patch or issue a second git_file_diff.
+  const { files, bundle } = useMemo(() => {
+    const target = focus.entry;
+    if (!workspaceSnap || !preview || target?.key !== preview.key || target.patch || target.binary) {
+      return { files: rows, bundle: meta };
+    }
+    const delta = preview.patch ? countPatchDelta(preview.patch) : null;
+    return {
+      files: rows.map((row) => row === target ? { ...row, ...preview, ...delta } : row),
+      bundle: delta ? {
+        ...meta,
+        totalAdded: meta.totalAdded + delta.added - target.added,
+        totalRemoved: meta.totalRemoved + delta.removed - target.removed,
+      } : meta,
+    };
+  }, [rows, preview, focus.entry, meta, workspaceSnap]);
+
+  useEffect(() => {
+    const keys = new Set(rows.map((f) => f.key));
+    setExpanded((prev) => {
+      const next = new Set([...prev].filter((key) => keys.has(key)));
+      return next.size ? next : new Set(rows.slice(0, INITIAL_EXPAND).map((f) => f.key));
+    });
+    setSelectedKey((cur) => cur && keys.has(cur) ? cur : rows[0]?.key ?? null);
+  }, [rows]);
 
   const loadWorkspaceBundle = useCallback(async () => {
     const seq = ++loadSeq.current;
@@ -563,7 +594,7 @@ export function ReviewTab({
 
     if (!includeWorkspace) {
       if (seq !== loadSeq.current) return;
-      setWorkspaceSnap({ files: [], meta: { ...EMPTY_BUNDLE }, error: null });
+      setWorkspace({ projectPath, scope, snap: { files: [], meta: { ...EMPTY_BUNDLE }, error: null } });
       setLoading(false);
       return;
     }
@@ -622,7 +653,7 @@ export function ReviewTab({
     }
 
     if (seq !== loadSeq.current) return;
-    setWorkspaceSnap(next);
+    setWorkspace({ projectPath, scope, snap: next });
     setLoading(false);
   }, [projectPath, scope]);
 
@@ -630,36 +661,10 @@ export function ReviewTab({
     await loadWorkspaceBundle();
   }, [loadWorkspaceBundle]);
 
-  const sessionEntriesRef = useRef(buildSessionEntries);
-  sessionEntriesRef.current = buildSessionEntries;
-  const workspaceSnapRef = useRef(workspaceSnap);
-  workspaceSnapRef.current = workspaceSnap;
-
   // Workspace IPC only when project/scope changes (or manual refresh).
   useEffect(() => {
     void loadWorkspaceBundle();
   }, [loadWorkspaceBundle]);
-
-  // Re-merge as soon as the cached bundle (or scope/path) changes.
-  useEffect(() => {
-    applyComposed(sessionEntriesRef.current(), workspaceSnap);
-  }, [applyComposed, workspaceSnap]);
-
-  // Streamed sessionChanges / pinned focus: local recompose only — no git IPC.
-  useEffect(() => {
-    const urgent =
-      !!(focusPath && focusPath.trim()) || pinnedFocusPaths.length > 0;
-    const t = window.setTimeout(() => {
-      applyComposed(sessionEntriesRef.current(), workspaceSnapRef.current);
-    }, urgent ? 0 : 400);
-    return () => window.clearTimeout(t);
-  }, [
-    sessionChanges,
-    applyComposed,
-    focusPath,
-    focusToken,
-    pinnedFocusPaths,
-  ]);
 
   // Close menus on outside click
   useEffect(() => {
@@ -843,155 +848,59 @@ export function ReviewTab({
     });
   }, []);
 
-  /**
-   * Match a focus path against Review entries (abs, rel, or basename).
-   */
-  const findEntryForFocusPath = useCallback(
-    (raw: string, list: ReviewFileEntry[]): ReviewFileEntry | null => {
-      const want = normalizePath(raw);
-      if (!want) return null;
-      const wantRel = normalizePath(
-        pathRelativeToProject(want, projectPath) || want,
-      ).toLowerCase();
-      const wantBase = pathBaseName(want).toLowerCase();
-      for (const f of list) {
-        const fp = normalizePath(f.path);
-        const fr = normalizePath(f.relPath).toLowerCase();
-        if (fp === want || fr === wantRel) return f;
-        if (wantBase && pathBaseName(fp).toLowerCase() === wantBase) return f;
-        if (wantBase && fr.endsWith("/" + wantBase)) return f;
-        if (wantBase && fr === wantBase) return f;
-      }
-      return null;
-    },
-    [projectPath],
-  );
-
-  /**
-   * Turn changed-files chip (#998): focus the file in Review. Prefer git
-   * diff when available; otherwise read the file and show as a full add so
-   * non-git projects are not stuck on an empty Review.
-   */
+  // A bare filename can only identify a file once both sources are known.
+  const pendingName = !!focusPath && !/[/\\]/.test(focusPath) && !workspaceSnap;
   useEffect(() => {
-    const raw = (focusPath || "").trim();
-    // Path alone is enough; token re-fires when the same file is clicked again.
-    if (!raw) return;
-    const seq = ++focusSeq.current;
-    const parts = reviewFocusPathParts(raw, projectPath);
-    const want = parts.path;
-    const rel = parts.relPath;
-    const key = parts.key;
+    if (pendingName || focus.ambiguous) setSelectedKey(null);
+    else if (focus.entry) scrollToFile(focus.entry.key);
+  }, [pendingName, focus, focusToken, scrollToFile]);
 
-    const hit = findEntryForFocusPath(want, filesRef.current);
-    const targetKey = hit?.key ?? key;
-    if (hit?.patch) {
-      scrollToFile(hit.key);
+  const targetKey = focus.entry?.key;
+  const targetPath = focus.entry?.path;
+  const targetRel = focus.entry?.relPath;
+  const targetKind = focus.entry?.kind;
+  const needsPreview = !!focus.entry && !focus.entry.patch && !focus.entry.binary;
+  useEffect(() => {
+    if (!targetKey || !targetPath || !targetRel || !needsPreview ||
+        !api.isTauri() || !workspaceSnap || loading) {
+      setPreview(null);
       return;
     }
-
-    if (!hit) {
-      setFiles((prev) => {
-        if (findEntryForFocusPath(want, prev)) return prev;
-        return [
-          {
-            key,
-            relPath: rel,
-            path: want,
-            name: parts.name,
-            source: "session",
-            kind: "modified",
-            added: 0,
-            removed: 0,
-            patch: null,
-            binary: false,
-            loading: true,
-            error: null,
-          },
-          ...prev,
-        ];
-      });
-    } else {
-      setFiles((prev) =>
-        prev.map((f) =>
-          f.key === hit.key ? { ...f, loading: true } : f,
-        ),
-      );
-    }
-    scrollToFile(targetKey);
-
+    let cancelled = false;
     const project = (projectPath || "").trim();
-    if (!api.isTauri()) {
-      setFiles((prev) =>
-        prev.map((f) =>
-          f.key === targetKey || f.key === key
-            ? { ...f, loading: false }
-            : f,
-        ),
-      );
-      return;
-    }
+    const newFile = targetKind === "untracked" || targetKind === "added";
+    setPreview({ key: targetKey, patch: null, loading: true });
 
     void (async () => {
       let patch: string | null = null;
       try {
-        if (isGitProject && project) {
-          const g = await api.gitFileDiff(project, rel);
-          if (
-            g?.available &&
-            typeof g.diff === "string" &&
-            g.diff.trim()
-          ) {
-            patch = g.diff;
-          }
+        if (git) {
+          const result = await api.gitFileDiff(project, targetRel).catch(() => null);
+          if (result?.available && result.diff?.trim()) patch = result.diff;
         }
-        if (!patch) {
-          const abs = want.startsWith("/") || /^[A-Za-z]:[\\/]/.test(want);
-          const read = abs
-            ? await api.fsReadAbsolute(want)
+        // Git also supplies patches for untracked files. A clean tracked
+        // file has no diff, so comparing its entire text to "" is misleading.
+        if (!cancelled && !patch && (plainFiles || newFile)) {
+          const absolute = targetPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(targetPath);
+          const read = absolute
+            ? await api.fsReadAbsolute(targetPath)
             : project
-              ? await api.fsReadFile(project, rel)
-              : await api.fsOpenPath(want, project || null);
-          const text = typeof read?.text === "string" ? read.text : null;
-          if (text != null) {
-            patch = buildUnifiedDiff(rel || parts.name, "", text);
+              ? await api.fsReadFile(project, targetRel)
+              : await api.fsOpenPath(targetPath, null);
+          if (typeof read?.text === "string") {
+            patch = buildUnifiedDiff(targetRel, "", read.text);
           }
         }
       } catch {
-        /* soft — leave row without patch */
+        // Leave the row without a patch on IPC or read failure.
       }
-      if (seq !== focusSeq.current) return;
-      const delta = patch ? countPatchDelta(patch) : null;
-      setFiles((prev) =>
-        prev.map((f) =>
-          f.key === targetKey || f.key === key
-            ? {
-                ...f,
-                loading: false,
-                patch: patch ?? f.patch,
-                added: delta?.added ?? f.added,
-                removed: delta?.removed ?? f.removed,
-              }
-            : f,
-        ),
-      );
-      scrollToFile(targetKey);
+      if (!cancelled) setPreview({ key: targetKey, patch, loading: false });
     })();
+    return () => { cancelled = true; };
   }, [
-    focusPath,
-    focusToken,
-    projectPath,
-    isGitProject,
-    findEntryForFocusPath,
-    scrollToFile,
+    targetKey, targetPath, targetRel, targetKind, needsPreview, focusToken,
+    projectPath, git, plainFiles, workspaceSnap, loading,
   ]);
-
-  // After compose refreshes the list, re-scroll to the focused file.
-  useEffect(() => {
-    const raw = (focusPath || "").trim();
-    if (!raw) return;
-    const hit = findEntryForFocusPath(raw, files);
-    if (hit) scrollToFile(hit.key);
-  }, [files, focusPath, focusToken, findEntryForFocusPath, scrollToFile]);
 
   const toggleExpand = useCallback((key: string) => {
     setExpanded((prev) => {

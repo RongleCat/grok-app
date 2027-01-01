@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  matchReviewFocus,
   pinReviewFocusPath,
   reviewEntryCoversPath,
   reviewFocusPathParts,
@@ -46,6 +47,36 @@ describe("reviewFocusPaths", () => {
         "/Users/me/proj",
       ),
     ).toBe(true);
+  });
+
+  it("resolves qualified Windows paths before a sibling with the same basename", () => {
+    const paths = [
+      { path: "C:/项目/甲/首页.ts" },
+      { path: "C:/项目/乙/首页.ts" },
+    ];
+    for (const focus of ["乙/首页.ts", ".\\乙\\.\\首页.ts", "c:\\项目\\乙\\首页.TS"]) {
+      expect(matchReviewFocus(paths, focus, "C:/项目").entry).toBe(paths[1]);
+    }
+    expect(matchReviewFocus(paths, "丙/首页.ts", "C:/项目").entry).toBeNull();
+    expect(matchReviewFocus(paths, "D:/项目/乙/首页.ts", "C:/项目").entry).toBeNull();
+    expect(matchReviewFocus(paths, "首页.ts", "C:/项目")).toEqual({
+      entry: null, ambiguous: true,
+    });
+    expect(matchReviewFocus(paths.slice(1), "首页.ts", "C:/项目").entry).toBe(paths[1]);
+    expect(matchReviewFocus(paths, "./首页.ts", "C:/项目").entry).toBeNull();
+  });
+
+  it("prefers exact relative case and rejects ambiguous case folding", () => {
+    const paths = [{ path: "/app/src/home.ts" }, { path: "/app/src/Home.ts" }];
+    expect(matchReviewFocus(paths, "./src/Home.ts", "/app").entry).toBe(paths[1]);
+    expect(matchReviewFocus(paths, "src/HOME.ts", "/app").ambiguous).toBe(true);
+    const root = { path: "/app/Home.ts" };
+    expect(matchReviewFocus([...paths, root], "Home.ts", "/app").entry).toBe(root);
+  });
+
+  it("normalizes UNC shares without losing the server component", () => {
+    const entry = { path: "\\\\server\\项目\\Source\\A.ts" };
+    expect(matchReviewFocus([entry], ".\\source\\a.ts", "//SERVER/项目").entry).toBe(entry);
   });
 
   it("aligns child to container top without negative scrollTop (#1041)", () => {

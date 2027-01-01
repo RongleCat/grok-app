@@ -32,6 +32,9 @@ See `docs/llm-wiki/release.md`.
 - Reconnecting the send queue no longer leaves duplicate listeners active.
 - Workspaces check each folder's write permissions for the selected provider.
 - Windows releases old file drop targets when it rebuilds the main window.
+- Review opens the right file when several folders contain the same filename.
+- Review no longer shows a clean tracked file as entirely new.
+- Deleted chats stay cleared when late messages arrive.
 
 **中文 · 修复**
 
@@ -42,6 +45,17 @@ See `docs/llm-wiki/release.md`.
 - 发送队列重连时不再重复监听同一类消息。
 - 多目录工作区会按当前提供商逐一核对各目录的写入权限。
 - Windows 重建主窗口时会释放旧窗口的文件拖放资源。
+- 不同目录有同名文件时，审查面板会定位到点选的文件。
+- 已跟踪的文件没有改动时，审查面板不再把全文标成新增。
+- 删除会话后，迟到的消息不会再让记录重新出现。
+
+### Changed
+
+- Long sessions release tool details and saved chats sooner to reduce memory use.
+
+**中文 · 优化**
+
+- 长时间使用时，应用会及时释放已结束的工具调用和已保存的会话缓存。
 
 ## [0.2.54] - 2026-12-24
 

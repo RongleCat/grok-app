@@ -9,6 +9,10 @@ import {
   pathRelativeToProject,
 } from "@/lib/sessionChanges";
 
+function reviewPath(path: string): string {
+  return normalizePath(path).replace(/(^|\/)(?:\.\/)+/g, "$1");
+}
+
 /** Merge a newly clicked path into the pinned focus list (newest first, unique). */
 export function pinReviewFocusPath(
   prev: readonly string[],
@@ -30,7 +34,7 @@ export function reviewFocusPathParts(
   path: string,
   projectPath: string | null | undefined,
 ): { path: string; relPath: string; name: string; key: string } {
-  const want = normalizePath(path);
+  const want = reviewPath(path);
   const rel =
     pathRelativeToProject(want, projectPath) ||
     pathBaseName(want) ||
@@ -40,27 +44,53 @@ export function reviewFocusPathParts(
     path: want,
     relPath: rel,
     name,
-    key: `focus:${rel.toLowerCase()}`,
+    key: `focus:${rel}`,
   };
 }
 
-/** True when an entry already covers this focus path. */
+type ReviewPathEntry = { path?: string; relPath?: string; name?: string };
+
+/** A qualified path must never be satisfied by a different directory. */
 export function reviewEntryCoversPath(
-  entry: { path?: string; relPath?: string; name?: string },
+  entry: ReviewPathEntry,
   focusPath: string,
   projectPath?: string | null,
 ): boolean {
-  const want = normalizePath(focusPath);
-  if (!want) return false;
-  const parts = reviewFocusPathParts(want, projectPath);
-  const fp = normalizePath(entry.path || "");
-  const fr = normalizePath(entry.relPath || "").toLowerCase();
-  const wantRel = normalizePath(parts.relPath).toLowerCase();
-  const wantBase = parts.name.toLowerCase();
-  if (fp === want || fr === wantRel) return true;
-  if (wantBase && pathBaseName(fp).toLowerCase() === wantBase) return true;
-  if (wantBase && (fr === wantBase || fr.endsWith("/" + wantBase))) return true;
-  return false;
+  return !!matchReviewFocus([entry], focusPath, projectPath).entry;
+}
+
+/** Resolve across the full list before considering a bare, unique filename. */
+export function matchReviewFocus<T extends ReviewPathEntry>(
+  entries: readonly T[],
+  focusPath: string,
+  projectPath?: string | null,
+): { entry: T | null; ambiguous: boolean } {
+  const want = reviewFocusPathParts(focusPath, projectPath);
+  if (!want.path) return { entry: null, ambiguous: false };
+  const foldedPath = want.path.toLowerCase();
+  const foldedRel = want.relPath.toLowerCase();
+  const bare = !/[/\\]/.test(focusPath);
+  let best: T | null = null;
+  let bestRank = 0;
+  let ambiguous = false;
+  for (const entry of entries) {
+    const path = reviewPath(entry.path || "");
+    if (path === want.path) return { entry, ambiguous: false };
+    const candidate = reviewPath(entry.relPath || pathRelativeToProject(path, projectPath));
+    let rank: number;
+    if (candidate === want.relPath) rank = 3;
+    else if (candidate.toLowerCase() === foldedRel || path.toLowerCase() === foldedPath) rank = 2;
+    else if (bare && pathBaseName(candidate || entry.name || "").toLowerCase() === foldedRel) rank = 1;
+    else continue;
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = entry;
+      ambiguous = false;
+    } else if (rank === bestRank) {
+      ambiguous = true;
+    }
+  }
+  return { entry: ambiguous ? null : best, ambiguous };
 }
 
 /**
