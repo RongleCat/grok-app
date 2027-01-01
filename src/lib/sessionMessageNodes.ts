@@ -74,7 +74,15 @@ export function truncateNodePreview(
   content: string | undefined | null,
   max = PREVIEW_MAX,
 ): string {
-  const raw = (content ?? "").replace(/\s+/g, " ").trim();
+  const text = content ?? "";
+  // A preview normally needs only the beginning of a long reply. Expand
+  // when whitespace collapses until we know whether an ellipsis is needed.
+  let end = PREVIEW_MAX * 2;
+  let raw = text.slice(0, end).replace(/\s+/g, " ").trim();
+  while (raw.length <= max && end < text.length) {
+    end *= 2;
+    raw = text.slice(0, end).replace(/\s+/g, " ").trim();
+  }
   if (!raw) return "…";
   if (raw.length <= max) return raw;
   return `${raw.slice(0, Math.max(1, max - 1))}…`;

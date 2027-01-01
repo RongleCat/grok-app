@@ -191,12 +191,20 @@ export function upsertToolInSegments(
   segs: MessageSegment[],
   tool: MessageToolSegment,
 ): MessageSegment[] {
-  const next = segs.map((s) =>
-    s.kind === "tool" ? { ...s } : { ...s },
-  ) as MessageSegment[];
-  let si = next.findIndex(
-    (s) => s.kind === "tool" && s.toolCallId === tool.toolCallId,
-  );
+  const next = segs.slice();
+  applyToolToTimeline(next, tool);
+  return next;
+}
+
+/** Only replace the matching entry on a caller-owned copy of the timeline. */
+function applyToolToTimeline(
+  next: MessageSegment[],
+  tool: MessageToolSegment,
+  slots?: Map<string, number>,
+): void {
+  let si = slots && tool.toolCallId
+    ? (slots.get(tool.toolCallId) ?? -1)
+    : next.findIndex((s) => s.kind === "tool" && s.toolCallId === tool.toolCallId);
   // Same Host family (live uuid vs journal uuid) → update in place, never append.
   if (si < 0) {
     const fam = hostToolFamilyKey(tool.toolCallId, tool.toolKind, tool.title);
@@ -236,10 +244,13 @@ export function upsertToolInSegments(
       toolKind: tool.toolKind || prev.toolKind,
       fleetHint: mergeFleetHint(prev.fleetHint, tool.fleetHint),
     };
-    return next;
+    // Family updates retain the original call id. Index a new id only
+    // when it actually replaces a missing legacy id.
+    if (!prev.toolCallId) slots?.set(tool.toolCallId, si);
+    return;
   }
+  slots?.set(tool.toolCallId, next.length);
   next.push({ ...tool });
-  return next;
 }
 
 /**
@@ -384,30 +395,16 @@ export function mergeToolsIntoAssistantSegments(
   tools: MessageToolSegment[],
 ): MessageSegment[] {
   if (!tools.length) return compactMessageSegments(segs);
-  const existingIds = new Set(
-    segs
-      .filter((s): s is MessageToolSegment => s.kind === "tool")
-      .map((s) => s.toolCallId),
-  );
-  const existingFamilies = new Set(
-    segs
-      .filter((s): s is MessageToolSegment => s.kind === "tool")
-      .map((s) => hostToolFamilyKey(s.toolCallId, s.toolKind, s.title))
-      .filter((k): k is string => !!k),
-  );
-  const missing = tools.filter((t) => {
-    if (existingIds.has(t.toolCallId)) return false;
-    const fam = hostToolFamilyKey(t.toolCallId, t.toolKind, t.title);
-    if (fam && existingFamilies.has(fam)) return false;
-    return true;
-  });
-
-  const alreadyHasTools = segs.some((s) => s.kind === "tool");
-  if (alreadyHasTools) {
-    // Always upsert the full turn tool list: completed journal rows must
-    // settle live in_progress segments even when a newer tool is missing.
-    let next = segs;
-    for (const t of tools) next = upsertToolInSegments(next, t);
+  // A long turn can contain thousands of calls. Copy and index the timeline
+  // once per batch. Keep the first match, just like a single live update.
+  const slots = new Map<string, number>();
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i]!;
+    if (s.kind === "tool" && !slots.has(s.toolCallId)) slots.set(s.toolCallId, i);
+  }
+  if (slots.size) {
+    const next = segs.slice();
+    for (const t of tools) applyToolToTimeline(next, t, slots);
     return compactMessageSegments(next);
   }
 
@@ -422,7 +419,7 @@ export function mergeToolsIntoAssistantSegments(
   return compactMessageSegments([
     ...thoughts,
     ...rest,
-    ...missing,
+    ...tools,
     ...contents,
   ]);
 }

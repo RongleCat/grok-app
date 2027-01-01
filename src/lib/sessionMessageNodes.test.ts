@@ -166,6 +166,23 @@ describe("truncateNodePreview", () => {
     expect(truncateNodePreview("  a   b  ")).toBe("a b");
     expect(truncateNodePreview("x".repeat(100)).endsWith("…")).toBe(true);
   });
+
+  it("expands past whitespace runs until it can decide whether to ellipsize", () => {
+    for (const raw of [
+      " ".repeat(4096),
+      "a".repeat(72) + "\n".repeat(5000),
+      "a".repeat(72) + "\t".repeat(5000) + "b",
+      "\r\n".repeat(512) + "first" + "\u3000".repeat(600) + "last",
+      "abc\n\t ".repeat(1000),
+    ]) {
+      const flat = raw.replace(/\s+/g, " ").trim();
+      for (const max of [10, 72, 180]) {
+        expect(truncateNodePreview(raw, max)).toBe(
+          flat.length > max ? flat.slice(0, max - 1) + "…" : flat || "…",
+        );
+      }
+    }
+  });
 });
 
 describe("nearestNodeForMessageIndex / adjacentNode", () => {

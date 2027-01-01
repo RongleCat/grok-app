@@ -26,17 +26,16 @@ import {
   messageSegments,
   isInjectedPromptMarker,
   isTurnPromptMessage,
-  weaveToolsIntoAssistantSegments,
   type ChatMessage,
   type MessageToolSegment,
   type SessionState,
 } from "@/lib/session";
 import {
   adjacentNode,
-  buildSessionMessageNodes,
   nodeById,
   type SessionMessageNode,
 } from "@/lib/sessionMessageNodes";
+import { createTranscriptProjection } from "@/lib/transcriptProjection";
 import {
   formatMessageDeepLink,
   planScrollToMessage,
@@ -1993,9 +1992,10 @@ export function ConversationThread({
     ];
   }, [selectionMenu, tr, copyText, addQuoteFromSelection]);
 
-  const messageNodes = useMemo(
-    () => buildSessionMessageNodes(messages),
-    [messages],
+  const projectTranscript = useMemo(createTranscriptProjection, []);
+  const { messageNodes, wovenMessages } = useMemo(
+    () => projectTranscript(messages),
+    [messages, projectTranscript],
   );
   /**
    * Display-layer weave + paint list (early): journal reload can leave
@@ -2004,10 +2004,6 @@ export function ConversationThread({
    * (filtered transcript), not full journal indices.
    * `conversation` filter also drops standalone tool_step rows.
    */
-  const wovenMessages = useMemo(
-    () => weaveToolsIntoAssistantSegments(messages),
-    [messages],
-  );
   const transcriptMessages = useMemo(
     () => filterMessagesForTranscript(wovenMessages, transcriptFilter),
     [wovenMessages, transcriptFilter],
