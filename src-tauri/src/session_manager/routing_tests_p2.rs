@@ -860,18 +860,57 @@ fn subagent_owner_tracks_parked_parent_without_opening_a_turn_or_crossing_chats(
     peer.sent_prompt_this_visit = true;
     *mgr.inner.lock() = Some(peer);
     mgr.parked.lock().insert("a".into(), parked_for(&owner, false));
-    assert!(mgr.subagent_owner("shared", "cli-a").is_none(), "load replay");
+    assert!(mgr.task_owner("shared", "cli-a").is_none(), "load replay");
     mgr.parked.lock().get_mut("a").unwrap().sent_prompt_this_visit = true;
-    assert_eq!(mgr.subagent_owner("shared", "cli-a").as_deref(), Some("a"));
-    assert!(mgr.subagent_owner("old-process", "cli-a").is_none());
-    assert!(mgr.subagent_owner("shared", "unknown").is_none());
+    assert_eq!(mgr.task_owner("shared", "cli-a").as_deref(), Some("a"));
+    assert!(mgr.task_owner("old-process", "cli-a").is_none());
+    assert!(mgr.task_owner("shared", "unknown").is_none());
     assert!(mgr.is_live_session("b"));
     assert!(mgr.parked.lock().contains_key("a"));
     assert!(!mgr.any_turn_busy());
     mgr.parked.lock().remove("a");
     owner.prompt_in_flight = true;
     mgr.background.lock().insert("a".into(), owner);
-    assert_eq!(mgr.subagent_owner("shared", "cli-a").as_deref(), Some("a"));
+    assert_eq!(mgr.task_owner("shared", "cli-a").as_deref(), Some("a"));
+}
+
+#[test]
+fn fleet_completion_goes_only_to_its_parked_owner_without_starting_a_turn() {
+    let mgr = SessionManager::new();
+    let mut owner = bare_live_session("a", "shared");
+    owner.meta.agent_session_id = Some("cli-a".into());
+    let mut peer = bare_live_session("b", "shared");
+    peer.meta.agent_session_id = Some("cli-b".into());
+    peer.sent_prompt_this_visit = true;
+    *mgr.inner.lock() = Some(peer);
+    mgr.parked.lock().insert("a".into(), parked_for(&owner, false));
+    let params = serde_json::json!({"update":{
+        "sessionUpdate":"task_completed",
+        "taskSnapshot":{"ownerSessionId":"cli-a", "taskId":"task", "output":"done"}
+    }});
+    let wire = crate::acp_client::session_update_owner(&params);
+    let events = crate::acp_client::decode_session_update(&params);
+    let release = &events[0];
+    let terminal = &events[1];
+    let reject = |_, _| panic!("orphan event reached the focused chat");
+    assert!(!mgr.forward_task_update("shared", wire.as_deref(), release, reject));
+    assert!(!mgr.forward_task_update("shared", None, terminal, reject));
+    assert!(mgr.forward_task_update("shared", wire.as_deref(), terminal, reject));
+    mgr.parked.lock().get_mut("a").unwrap().sent_prompt_this_visit = true;
+    assert!(mgr.forward_task_update("old", wire.as_deref(), terminal, reject));
+    assert!(mgr.forward_task_update("shared", Some("unknown"), terminal, reject));
+    let mut delivered = None;
+    assert!(mgr.forward_task_update("shared", wire.as_deref(), terminal, |topic, payload| {
+        assert_eq!(topic, "session://fleet");
+        delivered = Some(payload);
+    }));
+    let payload = delivered.unwrap();
+    assert_eq!(payload["sessionId"], "a");
+    assert_eq!(payload["kind"], "task_completed");
+    assert_eq!(payload["body"]["task_snapshot"]["output"], "done");
+    assert!(mgr.is_live_session("b"));
+    assert!(mgr.parked.lock().contains_key("a"));
+    assert!(!mgr.any_turn_busy());
 }
 
 #[test]

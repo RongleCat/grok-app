@@ -31,7 +31,7 @@ import { isMirrorClient } from "@/lib/mirrorTransport";
 import { planForkTrimmedFollowUp } from "@/lib/sessionFork";
 import { cancelSessionJournalPoll, createSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { projectTrimmedJournalToChat } from "@/lib/sessionJournalHydrate";
-import { pushFleetEvent } from "@/lib/backgroundTasksStore";
+import { pushFleetEvent, settleFleetTasks } from "@/lib/backgroundTasksStore";
 import {
   applyContextCompact,
   applyGeneratedImage,
@@ -616,10 +616,15 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
           (state === "connecting" || state === "ready") &&
           connectingSend(sessionId);
 
+        const settleParentTasks = (sessionId: string) => {
+          subagentStore.settle(sessionId);
+          settleFleetTasks(sessionId);
+        };
+
         track(
           listenWithRetry<SessionSnapshot>("session://state", (s) => {
             if (cancelled) return;
-            if (s.sessionId && s.state === "disconnected") subagentStore.settle(s.sessionId);
+            if (s.sessionId && s.state === "disconnected") settleParentTasks(s.sessionId);
             // Host focus slot (the process under the live cursor). Multi-session
             // busy demotions also emit session://runtime so liveMap stays honest.
             const prevLiveState = s.sessionId
@@ -776,7 +781,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
         track(
           listenWithRetry<SessionSnapshot>("session://runtime", (s) => {
             if (cancelled || !s.sessionId) return;
-            if (s.state === "disconnected") subagentStore.settle(s.sessionId);
+            if (s.state === "disconnected") settleParentTasks(s.sessionId);
             const prevLiveState = c.liveMapRef.current[s.sessionId]?.state;
             const handshaking = isSendHandshake(s);
             const turnDone = !handshaking && isTurnDoneReadyTransition(prevLiveState, s.state);
@@ -1422,7 +1427,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             // here (app-level) rather than in the Tasks panel: that panel is
             // mounted on demand, and telemetry arriving before the user opened
             // it would otherwise be dropped with no way to backfill.
-            subagentStore.apply(p);
+            if (p.phase === "parent_closed" && p.sessionId) settleParentTasks(p.sessionId);
+            else subagentStore.apply(p);
           }),
         );
        track(
@@ -1504,7 +1510,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               if (cancelled || !p) return;
               // Process gone — never leave sidebar spinner on a recycled chat.
               if (p.sessionId) {
-                subagentStore.settle(p.sessionId);
+                settleParentTasks(p.sessionId);
                 c.setLiveMap((prev) =>
                   settleStoppedSessionInLiveMap(prev, p.sessionId!),
                 );
@@ -1535,6 +1541,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             (p) => {
               if (cancelled || !p) return;
               subagentStore.settleAll();
+              settleFleetTasks();
               // session_data_mode flip, custom provider route apply (#376), CLI upgrade, etc.
               // Mid-turn hard ends also journal turn_cancelled|<reason> chips; toast is a
               // short global hint (transcript chip is the durable source of truth).

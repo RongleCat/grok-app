@@ -12,6 +12,7 @@ import {
   noteFleetRowsForAutoOpen,
   setBackgroundTasksOpen,
   setFleetChatContext,
+  settleFleetTasks,
   toggleBackgroundTasks,
 } from "./backgroundTasksStore";
 
@@ -187,5 +188,61 @@ describe("long-lived task panes", () => {
     expect(project().find((row) => row.id === "live")).toMatchObject({
       running: false, toolCallId: "call", lastLine: "done", exitCode: 0,
     });
+  });
+
+  it("releases orphaned sessions after recycle without reviving old clocks on compaction", () => {
+    const sid = "recycle-open";
+    setFleetChatContext(sid, false);
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "t", tool_call_id: "call" });
+    for (let i = 0; i < 150; i += 1) {
+      pushFleetEvent(`orphan-${i}`, "task_backgrounded", { task_id: "t" });
+    }
+    const before = getBackgroundTasksSnapshot();
+    settleFleetTasks("orphan-1");
+    expect(getBackgroundTasksSnapshot()).toBe(before);
+    expect(buildBackgroundFleet({ events: backgroundFleetEvents(sid) }).rows[0]?.running).toBe(true);
+    settleFleetTasks();
+    const after = getBackgroundTasksSnapshot();
+    expect(after.revision).toBe(before.revision + 1);
+    expect(backgroundFleetEvents("orphan-1")).toHaveLength(0);
+    settleFleetTasks();
+    expect(getBackgroundTasksSnapshot()).toBe(after);
+    for (let i = 0; i < 65; i += 1) {
+      pushFleetEvent(sid, "background_tasks", { tasks: [{ task_id: "t", status: "running" }] });
+    }
+    const rows = buildBackgroundFleet({ events: backgroundFleetEvents(sid) }).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ running: false, toolCallId: "call" });
+    expect(rows[0]?.exitCode).toBeUndefined();
+  });
+
+  it.each([false, true])("keeps a compacted task finished on a tool-only poll (late alias %s)", (lateAlias) => {
+    const sid = `late-poll-${lateAlias}`;
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "t", tool_call_id: lateAlias ? "t" : "call" });
+    pushFleetEvent(sid, "task_completed", { task_id: "t" });
+    if (lateAlias) pushFleetEvent(sid, "task_backgrounded", { task_id: "t", tool_call_id: "call" });
+    for (let i = 0; i < 32; i += 1) pushFleetEvent(sid, "background_tasks", { tasks: [] });
+    pushFleetEvent(sid, "background_tasks", { tasks: [{ tool_call_id: "call", status: "running" }] });
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "call", tool_call_id: "call" });
+    const rows = buildBackgroundFleet({ events: backgroundFleetEvents(sid) }).rows;
+    expect(rows).toMatchObject([{ id: "t", toolCallId: "call", running: false }]);
+  });
+
+  it.each(["disconnect", "completion"])("keeps a newly settled task at a full history limit on %s", (reason) => {
+    const sid = `full-${reason}`;
+    pushFleetEvent(sid, "task_backgrounded", { task_id: "t", tool_call_id: "call" });
+    for (let i = 0; i < 128; i += 1) pushFleetEvent(sid, "task_completed", { task_id: `old-${i}` });
+    if (reason === "disconnect") {
+      settleFleetTasks(sid);
+    } else {
+      pushFleetEvent(sid, "task_completed", { tool_call_id: "call" });
+      for (let i = 0; i < 31; i += 1) pushFleetEvent(sid, "background_tasks", { tasks: [] });
+    }
+    const rows = buildBackgroundFleet({
+      events: backgroundFleetEvents(sid),
+      tools: [{ id: "call", name: "bash", title: "[bg] build", status: "running" }],
+    }).rows;
+    expect(rows.find((row) => row.toolCallId === "call")).toMatchObject({ id: "t", running: false });
+    expect(rows).toHaveLength(128);
   });
 });

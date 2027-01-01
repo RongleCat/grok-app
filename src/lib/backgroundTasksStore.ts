@@ -46,9 +46,14 @@ function touch(sid: string): SessionFleet {
   };
   sessions.delete(sid);
   sessions.set(sid, session);
+  pruneIdleSessions(sid);
+  return session;
+}
+
+function pruneIdleSessions(keep?: string): void {
   if (sessions.size > MAX_SESSIONS) {
     for (const [id, candidate] of sessions) {
-      if (id === sid || id === chatSessionId || id === FLEET_DRAFT_ID || candidate.activeUntil > Date.now()) continue;
+      if (id === keep || id === chatSessionId || id === FLEET_DRAFT_ID || candidate.activeUntil > Date.now()) continue;
       candidate.liveWire ??= candidate.events.length > 0 &&
         buildBackgroundFleet({ events: candidate.events }).rows.some((row) => row.running);
       if (candidate.liveWire) continue;
@@ -56,27 +61,33 @@ function touch(sid: string): SessionFleet {
       if (sessions.size <= MAX_SESSIONS) break;
     }
   }
-  return session;
 }
 
 /** Fold bursts into one bounded snapshot using the same shell projection
  * as the drawer. Never discard a live task because newer history arrived. */
-function compactEvents(events: FleetWireEvent[]): FleetWireEvent[] {
+function compactEvents(events: FleetWireEvent[], parentClosed = false): FleetWireEvent[] {
   const rows = buildBackgroundFleet({ events }).rows;
   const live = rows.filter((row) => row.running);
+  if (parentClosed && !live.length) return events;
   const history = rows.filter((row) => !row.running);
-  if (history.length > MAX_COMPLETED_TASKS) {
+  if (history.length + (parentClosed ? live.length : 0) > MAX_COMPLETED_TASKS) {
     // The projection keeps original spawn order. A long-lived task that
     // just finished must stay ahead of older history, despite its early id.
-    const changed = new Set(buildBackgroundFleet({ events: events.slice(1) }).rows.map((row) => row.id));
-    history.sort((a, b) => Number(changed.has(a.id)) - Number(changed.has(b.id)));
+    const changed = new Set(buildBackgroundFleet({ events: events.slice(1) }).rows.flatMap(rowKeys));
+    const touched = (row: typeof rows[number]) => changed.has(row.id) ||
+      (row.toolCallId != null && changed.has(row.toolCallId));
+    history.sort((a, b) => Number(touched(a)) - Number(touched(b)));
   }
-  const recent = history.slice(-MAX_COMPLETED_TASKS);
-  const tasks = [...live, ...recent].map((row) => ({
+  // Interrupted tasks are the newest history. Preserve their aliases so an
+  // older transcript cannot restart their clocks when the cache is full.
+  const retained = parentClosed
+    ? [...history, ...live].slice(-MAX_COMPLETED_TASKS)
+    : [...live, ...history.slice(-MAX_COMPLETED_TASKS)];
+  const tasks = retained.map((row) => ({
     task_id: row.id,
     tool_call_id: row.toolCallId,
     kind: row.shellKind,
-    status: row.running ? "running" : "finished",
+    status: !parentClosed && row.running ? "running" : "finished",
     command: row.title === row.id ? undefined : row.title,
     output: row.lastLine,
     output_file: row.outputFile,
@@ -242,6 +253,25 @@ export function useBackgroundTasks(): BackgroundTasksSnapshot {
 
 export function backgroundFleetEvents(sessionId: string): readonly FleetWireEvent[] {
   return sessions.get(sessionId)?.events ?? EMPTY;
+}
+
+/** A dead process cannot send its remaining task completions. Keep a bounded
+ * history and allow those sessions to be evicted like other finished chats. */
+export function settleFleetTasks(sessionId?: string): void {
+  if (sessionId !== undefined && !sessions.has(sessionId)) return;
+  let changed = false;
+  for (const [id, session] of sessions) {
+    if (sessionId !== undefined && id !== sessionId) continue;
+    session.activeUntil = 0;
+    if (!session.events.length || session.liveWire === false) continue;
+    const events = compactEvents(session.events, true);
+    session.liveWire = false;
+    if (events === session.events) continue;
+    session.events = events;
+    if (id === chatSessionId) changed = true;
+  }
+  pruneIdleSessions();
+  if (changed) publish();
 }
 
 export function pushFleetEvent(sessionId: string, kind: string, body: unknown): void {

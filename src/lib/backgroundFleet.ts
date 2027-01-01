@@ -72,6 +72,7 @@ const MIRROR_RE =
 
 const RUNNING = new Set(["", "running", "in_progress", "pending", "backgrounded"]);
 const FINISHED = new Set([
+  "finished",
   "completed",
   "complete",
   "done",
@@ -87,6 +88,8 @@ const FINISHED = new Set([
 interface MutableRow extends FleetRow {
   seq: number;
   toolCountFromMeta: boolean;
+  /** The transcript's launch acknowledgement is not a shell completion. */
+  shellTerminal?: boolean;
 }
 
 function oneLine(raw: string | undefined, max = 160): string | undefined {
@@ -478,8 +481,9 @@ export function buildBackgroundFleet(input: {
     }
   }
 
+  const taskByCall = new Map<string, string>();
   for (const event of input.events ?? []) {
-    applyWireEvent(rows, event, () => seq++);
+    applyWireEvent(rows, taskByCall, event, () => seq++);
   }
 
   applyMirrors(rows, tools);
@@ -504,7 +508,7 @@ function dropUndefined<T extends object>(patch: T): Partial<T> {
 }
 
 function stripMutable(row: MutableRow): FleetRow {
-  const { seq: _seq, toolCountFromMeta: _meta, ...rest } = row;
+  const { seq: _seq, toolCountFromMeta: _meta, shellTerminal: _terminal, ...rest } = row;
   const out = {} as FleetRow;
   for (const [key, value] of Object.entries(rest)) {
     if (value !== undefined) {
@@ -517,22 +521,33 @@ function stripMutable(row: MutableRow): FleetRow {
 /** Move a transcript shell row onto the wire task id when both ids are present. */
 function adoptTaskId(
   rows: Map<string, MutableRow>,
-  toolCallId: string | undefined,
-  taskId: string | undefined,
+  toolCallId: string,
+  taskId: string,
 ) {
-  if (!taskId || !toolCallId || taskId === toolCallId) return;
   const from = rows.get(toolCallId);
   if (!from) return;
   const existing = rows.get(taskId);
   rows.delete(toolCallId);
   if (existing && existing !== from) {
-    existing.toolCallId = existing.toolCallId || toolCallId;
-    if (!existing.title || existing.title === existing.id) existing.title = from.title;
+    // A poll and a completion may each carry only one of the two ids.
+    // The later handoff must retain the terminal state from either row.
+    if (from.shellTerminal && !existing.shellTerminal) {
+      existing.shellTerminal = true;
+      existing.running = false;
+      existing.endedAtMs = from.endedAtMs ?? existing.endedAtMs;
+      existing.exitCode = from.exitCode ?? existing.exitCode;
+      existing.lastLine = from.lastLine ?? existing.lastLine;
+      existing.tokens = from.tokens ?? existing.tokens;
+    }
+    existing.toolCallId = toolCallId;
+    if (existing.title === existing.id && from.title !== from.id) existing.title = from.title;
     existing.summary = existing.summary || from.summary;
     existing.startedAtMs = existing.startedAtMs ?? from.startedAtMs;
     existing.shellKind = existing.shellKind || from.shellKind;
+    existing.outputFile ??= from.outputFile;
     return;
   }
+  if (from.title === from.id) from.title = taskId;
   from.id = taskId;
   from.toolCallId = from.toolCallId || toolCallId;
   rows.set(taskId, from);
@@ -547,48 +562,40 @@ function shellLink(obj: Record<string, unknown> | null, extra?: Record<string, u
 
 function applyWireEvent(
   rows: Map<string, MutableRow>,
+  taskByCall: Map<string, string>,
   event: FleetWireEvent,
   nextSeq: () => number,
 ) {
   const body = asRecord(event.body);
   if (!body) return;
+  const apply = (task: Record<string, unknown>, status?: string, outer?: Record<string, unknown>) => {
+    const { id, taskId, toolCallId } = shellLink(task, outer);
+    if (!id) return;
+    // Legacy handoffs duplicate a lone id into both fields. All event
+    // kinds must resolve these aliases, including late progress polls.
+    if (taskId && toolCallId && taskId !== toolCallId) {
+      taskByCall.set(toolCallId, taskId);
+      adoptTaskId(rows, toolCallId, taskId);
+    }
+    const key = toolCallId === id ? taskByCall.get(id) ?? id : id;
+    putShell(rows, key, task, nextSeq, status, toolCallId);
+  };
   if (event.kind === "background_tasks") {
     const tasks = body.tasks;
     if (!Array.isArray(tasks)) return;
     for (const item of tasks) {
       const task = asRecord(item);
-      if (!task) continue;
-      const link = shellLink(task);
-      if (!link.id) continue;
-      adoptTaskId(rows, link.toolCallId, link.taskId);
-      putShell(rows, link.id, task, nextSeq, str(task, "status"));
+      if (task) apply(task, str(task, "status"));
     }
     return;
   }
   if (event.kind === "task_backgrounded") {
-    const link = shellLink(body);
-    if (!link.id) return;
-    adoptTaskId(rows, link.toolCallId, link.taskId);
-    putShell(rows, link.id, body, nextSeq, "running");
+    apply(body, "running");
     return;
   }
   if (event.kind === "task_completed") {
     const snap = asRecord(field(body, "task_snapshot", "taskSnapshot")) ?? body;
-    const link = shellLink(snap, body);
-    if (!link.id) return;
-    adoptTaskId(rows, link.toolCallId, link.taskId);
-    // An id-only completion can refer back to the original tool after a
-    // task id was assigned. Resolve that exact alias in this chat only.
-    let id = link.id;
-    if (link.toolCallId && !link.taskId && !rows.has(id)) {
-      for (const row of rows.values()) {
-        if (row.kind === "shell" && row.toolCallId === link.toolCallId) {
-          id = row.id;
-          break;
-        }
-      }
-    }
-    putShell(rows, id, snap, nextSeq, "completed");
+    apply(snap, "completed", body);
   }
 }
 
@@ -598,38 +605,54 @@ function putShell(
   obj: Record<string, unknown>,
   nextSeq: () => number,
   status: string | undefined,
+  wireCallId?: string,
 ) {
   const command = str(obj, "display_command", "displayCommand", "command", "description");
   const kind = shellKindOf(str(obj, "kind"));
   const output = str(obj, "output");
   const prev = rows.get(id);
-  const running = runningStatus(status);
+  const callId = wireCallId && wireCallId !== id ? wireCallId : prev?.toolCallId ?? wireCallId;
+  const endedAtMs =
+    clockMs(field(obj, "ended_at", "endedAt")) ??
+    clockMs(field(obj, "end_time", "endTime"));
+  const terminal = obj.completed === true || endedAtMs != null ||
+    FINISHED.has(status?.trim().toLowerCase() ?? "");
+  const outputFile = str(obj, "output_file", "outputFile");
+  // A late launch acknowledgement or poll can fill missing metadata, but
+  // must not restart a clock or replace the final output with stale progress.
+  if (prev?.shellTerminal && !terminal) {
+    if (command && prev.title === prev.id) {
+      prev.title = command;
+      prev.summary = oneLine(command);
+    }
+    prev.shellKind ??= kind;
+    prev.toolCallId = callId;
+    prev.outputFile ??= outputFile;
+    return;
+  }
   const row: MutableRow = {
     id,
     kind: "shell",
-    running: status ? running : (prev?.running ?? true),
+    shellTerminal: terminal,
+    running: !terminal && (status ? runningStatus(status) : (prev?.running ?? true)),
     title: command || prev?.title || id,
     summary: oneLine(command) || prev?.summary,
     startedAtMs:
       clockMs(field(obj, "started_at", "startedAt")) ??
       clockMs(field(obj, "start_time", "startTime")) ??
       prev?.startedAtMs,
-    endedAtMs:
-      clockMs(field(obj, "ended_at", "endedAt")) ??
-      clockMs(field(obj, "end_time", "endTime")) ??
-      prev?.endedAtMs,
+    endedAtMs: endedAtMs ?? prev?.endedAtMs,
     lastLine: output ? lastNonEmptyLine(output, 400) : prev?.lastLine,
-    outputFile: str(obj, "output_file", "outputFile") || prev?.outputFile,
+    outputFile: outputFile || prev?.outputFile,
     exitCode: num(obj, "exit_code", "exitCode") ?? prev?.exitCode,
     shellKind: kind || prev?.shellKind,
     tokens: num(obj, "tokens", "total_tokens", "totalTokens") ?? prev?.tokens,
-    toolCallId: str(obj, "tool_call_id", "toolCallId") || prev?.toolCallId,
+    toolCallId: callId,
     seq: prev?.seq ?? nextSeq(),
     toolCountFromMeta: prev?.toolCountFromMeta ?? false,
     model: prev?.model,
     toolCount: prev?.toolCount,
   };
-  if (status && !running) row.running = false;
   rows.set(id, row);
 }
 

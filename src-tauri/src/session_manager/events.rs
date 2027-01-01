@@ -101,10 +101,9 @@ impl SessionManager {
         true
     }
 
-    /// Background children can finish long after the parent's turn. A
-    /// stamped child update may reach its idle/parked owner, without waking
-    /// a turn, replaying a journal or falling back to the focused session.
-    pub(super) fn subagent_owner(&self, process_id: &str, agent: &str) -> Option<String> {
+    /// Background commands and children can finish long after the parent's
+    /// turn. Their telemetry must never wake a parked chat or enter a journal.
+    pub(super) fn task_owner(&self, process_id: &str, agent: &str) -> Option<String> {
         let matches = |s: &LiveSession| {
             s.process_id == process_id
                 && s.meta.agent_session_id.as_deref() == Some(agent)
@@ -134,10 +133,9 @@ impl SessionManager {
         session_id: Option<&str>,
         ev: AcpEvent,
     ) {
-        if let (Some(agent), AcpEvent::Subagent(sub)) = (session_id, &ev) {
-            if let Some(owner) = self.subagent_owner(process_id, agent) {
-                let _ = app.emit("session://subagent", sub.to_payload(&owner));
-            }
+        if self.forward_task_update(process_id, session_id, &ev, |topic, payload| {
+            let _ = app.emit(topic, payload);
+        }) {
             return;
         }
 
@@ -975,21 +973,22 @@ impl SessionManager {
                 Self::emit_state(app, &self.snapshot());
             }
             AcpEvent::FleetUpdate { kind, body } => {
-                let app_sid = {
-                    let guard = self.inner.lock();
-                    guard
-                        .as_ref()
-                        .map(|s| s.app_session_id.clone())
-                        .unwrap_or_default()
-                };
-                let _ = app.emit(
-                    "session://fleet",
-                    serde_json::json!({
-                        "sessionId": app_sid,
-                        "kind": kind,
-                        "body": body,
-                    }),
-                );
+                // Only legacy unstamped events reach this path. Allow a late
+                // completion after Ready, but never guess between tenants.
+                let owner = self
+                    .inner
+                    .lock()
+                    .as_ref()
+                    .filter(|s| {
+                        s.process_id == process_id
+                            && (s.sent_prompt_this_visit || !Self::is_session_load_replay(s))
+                    })
+                    .map(|s| s.app_session_id.clone());
+                if let Some(owner) =
+                    owner.filter(|sid| !self.has_other_process_tenant(process_id, sid))
+                {
+                    super::fleet_emit::emit_fleet_update(app, &owner, &kind, &body);
+                }
             }
             AcpEvent::Plan {
                 entries,

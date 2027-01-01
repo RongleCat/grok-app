@@ -442,6 +442,61 @@ fn assert_absent(body: &Value, keys: &[&str]) {
 }
 
 #[test]
+fn fleet_completion_releases_the_open_call_even_if_the_task_has_its_own_id() {
+    for (update, expected) in [
+        (
+            json!({"tool_call_id":"call","task_snapshot":{"task_id":"task"}}),
+            "call",
+        ),
+        (
+            json!({"taskSnapshot":{"taskId":"task","toolCallId":"nested"}}),
+            "nested",
+        ),
+        (json!({"taskId":"only-task"}), "only-task"),
+    ] {
+        let mut notification = update;
+        notification["sessionUpdate"] = json!("task_completed");
+        let events = decode_session_update(&json!({"update": notification}));
+        assert!(
+            matches!(events.first(), Some(AcpEvent::ToolOpenReleased { tool_call_id }) if tool_call_id == expected),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn fleet_owner_uses_only_a_completion_snapshot_when_envelope_is_missing() {
+    use crate::acp_client::session_update_owner;
+    let mut params = load_fixture("task_completed.json")["params"].clone();
+    assert_eq!(
+        session_update_owner(&params).as_deref(),
+        params["update"]["task_snapshot"]["owner_session_id"].as_str()
+    );
+    params["sessionId"] = json!("stamped");
+    assert_eq!(session_update_owner(&params).as_deref(), Some("stamped"));
+    params["sessionId"] = Value::Null;
+    params["update"]["sessionUpdate"] = json!("tool_call");
+    assert!(session_update_owner(&params).is_none());
+}
+
+#[test]
+fn fleet_replay_cannot_revive_old_tasks_or_release_live_calls() {
+    for update in [
+        json!({"sessionUpdate":"task_backgrounded","task_id":"task"}),
+        json!({"sessionUpdate":"task_completed","task_id":"task"}),
+        json!({"sessionUpdate":"background_tasks","tasks":[{"task_id":"task"}]}),
+    ] {
+        let params = json!({"sessionId":"a", "update":update});
+        let replay = crate::acp_client::adopt_session_update(&params, true, Some("a"));
+        assert!(replay.is_empty(), "{replay:?}");
+        let current = crate::acp_client::adopt_session_update(&params, false, Some("a"));
+        assert!(current
+            .iter()
+            .any(|ev| matches!(ev, AcpEvent::FleetUpdate { .. })));
+    }
+}
+
+#[test]
 fn task_backgrounded_keeps_snapshot_and_releases_open_tool() {
     let fx = load_fixture("task_backgrounded.json");
     let events = decode_session_update(&fx["params"]);

@@ -361,6 +361,63 @@ describe("buildBackgroundFleet", () => {
     expect(fleet.rows.map((row) => [row.id, row.running])).toEqual([["t2", true], ["t", false]]);
   });
 
+  it("keeps an explicit tool id when a legacy handoff repeats the task id", () => {
+    const fleet = buildBackgroundFleet({
+      events: [
+        { kind: "task_backgrounded", body: { task_id: "t", tool_call_id: "call" } },
+        { kind: "task_backgrounded", body: { task_id: "t", tool_call_id: "t" } },
+        { kind: "task_completed", body: { toolCallId: "call" } },
+      ],
+    });
+    expect(fleet.rows).toMatchObject([{ id: "t", toolCallId: "call", running: false }]);
+  });
+
+  it("preserves a tool-only completion when a delayed handoff links two partial rows", () => {
+    const fleet = buildBackgroundFleet({
+      events: [
+        { kind: "background_tasks", body: { tasks: [{ task_id: "t", status: "running" }] } },
+        { kind: "task_completed", body: { toolCallId: "call", taskSnapshot: { output: "done", exitCode: 0 } } },
+        { kind: "task_backgrounded", body: { task_id: "t", tool_call_id: "call", command: "build" } },
+      ],
+    });
+    expect(fleet.rows).toMatchObject([
+      { id: "t", toolCallId: "call", running: false, title: "build", lastLine: "done", exitCode: 0 },
+    ]);
+  });
+
+  it("does not revive a completed task from delayed handoff or progress snapshots", () => {
+    const fleet = buildBackgroundFleet({
+      events: [
+        { kind: "task_completed", body: {
+          toolCallId: "call", taskSnapshot: { taskId: "shell", output: "done", exitCode: 0 },
+        } },
+        { kind: "task_backgrounded", body: { task_id: "shell", command: "build" } },
+        { kind: "background_tasks", body: { tasks: [
+          { task_id: "shell", status: "running", output: "building" },
+          { task_id: "monitor", status: "running" },
+        ] } },
+      ],
+    });
+    expect(fleet.rows).toHaveLength(2);
+    expect(fleet.rows[0]).toMatchObject({ id: "monitor", running: true });
+    expect(fleet.rows[1]).toMatchObject({
+      id: "shell", running: false, title: "build", toolCallId: "call", lastLine: "done", exitCode: 0,
+    });
+  });
+
+  it("settles snapshot-only jobs with a completion flag or end time", () => {
+    const fleet = buildBackgroundFleet({
+      events: [{ kind: "background_tasks", body: { tasks: [
+        { task_id: "one", completed: true },
+        { task_id: "two", end_time: { secs_since_epoch: 100 } },
+        { task_id: "three", completed: false },
+      ] } }],
+    });
+    expect(fleet.rows.map((row) => [row.id, row.running])).toEqual([
+      ["three", true], ["one", false], ["two", false],
+    ]);
+  });
+
   it("folds a background shell tool and its task id into one row", () => {
     const fleet = buildBackgroundFleet({
       messages: [

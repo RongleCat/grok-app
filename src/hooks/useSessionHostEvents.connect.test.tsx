@@ -6,15 +6,18 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ConversationThread } from "@/components/lobe-chat/ConversationThread";
 import { IDLE_SNAPSHOT, type ChatMessage, type SessionSnapshot } from "@/lib/session";
 import { createStopLatchState } from "@/lib/stopLatch";
+import { buildBackgroundFleet } from "@/lib/backgroundFleet";
+import { backgroundFleetEvents, pushFleetEvent } from "@/lib/backgroundTasksStore";
+import { subagentStore } from "@/lib/subagentStore";
 import { useSessionHostEvents, type SessionHostEventsCtx } from "./useSessionHostEvents";
 
-const listeners = new Map<string, (snapshot: SessionSnapshot) => void>();
+const listeners = new Map<string, (payload: unknown) => void>();
 vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   isTauri: () => true,
   sessionGetState: async () => IDLE_SNAPSHOT,
   pollSessionJournal: async () => ({ messages: null, revision: "" }),
-  listen: async (event: string, callback: (snapshot: SessionSnapshot) => void) => {
+  listen: async (event: string, callback: (payload: unknown) => void) => {
     listeners.set(event, callback);
     return () => listeners.delete(event);
   },
@@ -104,4 +107,49 @@ it("a different chat connecting cannot keep this chat's completed turn live", ()
   emit("ready");
   expect(container.querySelector(".grok-thought.is-live")).toBeNull();
   expect(container.querySelectorAll(".lobe-chat-regen")).toHaveLength(1);
+});
+
+it.each(["session://state", "session://runtime"])(
+  "stops orphan task clocks on %s disconnect but not when the parent's turn ends",
+  (channel) => {
+    const { emit } = setup(channel, "other");
+    const id = "shell-" + channel;
+    const row = (sid: string) => buildBackgroundFleet({ events: backgroundFleetEvents(sid) })
+      .rows.find((r) => r.id === id);
+    for (const sid of ["chat", "peer"]) pushFleetEvent(sid, "task_backgrounded", { task_id: id });
+    emit("ready");
+    expect(row("chat")?.running).toBe(true);
+    emit("disconnected");
+    expect(row("chat")?.running).toBe(false);
+    expect(row("chat")?.exitCode).toBeUndefined();
+    expect(row("peer")?.running).toBe(true);
+    pushFleetEvent("chat", "task_completed", { task_id: id, exit_code: 1, output: "failed" });
+    expect(row("chat")).toMatchObject({ running: false, exitCode: 1, lastLine: "failed" });
+  },
+);
+
+it("settles only the parked owner on process exit and all owners on global recycle", () => {
+  setup("session://runtime");
+  const running = (sessionId: string) => [
+    buildBackgroundFleet({ events: backgroundFleetEvents(sessionId) }).rows[0]?.running,
+    !subagentStore.list(sessionId)[0]?.finished,
+  ];
+  for (const sessionId of ["parked-chat", "live-chat"]) {
+    act(() => {
+      listeners.get("session://fleet")!({
+        sessionId, kind: "task_backgrounded", body: { task_id: "shell" },
+      });
+      listeners.get("session://subagent")!({
+        sessionId, subagentId: "child", phase: "spawned",
+      });
+    });
+    expect(running(sessionId)).toEqual([true, true]);
+  }
+  act(() => listeners.get("session://subagent")!({
+    sessionId: "parked-chat", phase: "parent_closed",
+  }));
+  expect(running("parked-chat")).toEqual([false, false]);
+  expect(running("live-chat")).toEqual([true, true]);
+  act(() => listeners.get("session://agents_recycled")!({ reason: "provider_route" }));
+  expect(running("live-chat")).toEqual([false, false]);
 });

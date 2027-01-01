@@ -1891,11 +1891,7 @@ impl AcpClient {
         // an early completion notification cannot cut the answer short.
         // Stamp per-session so another chat on this process cannot extend
         // (or expire) this turn's grace window.
-        let sid = params
-            .get("sessionId")
-            .or_else(|| params.get("session_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let sid = session_update_owner(params);
         self.touch_last_update(sid.as_deref(), Instant::now());
         // Multi-session routing: every update notification carries its
         // `sessionId` at params top level (Grok gateway envelope). Stamp the
@@ -4019,7 +4015,16 @@ pub(crate) fn adopt_session_update(
 ) -> Vec<AcpEvent> {
     let mut events = decode_session_update(params);
     if during_session_load {
-        events.retain(|event| !matches!(event, AcpEvent::Subagent(_)));
+        // Historical handoffs must neither revive a spinner nor release a
+        // tool belonging to a new turn while the event pump catches up.
+        events.retain(|event| {
+            !matches!(
+                event,
+                AcpEvent::Subagent(_)
+                    | AcpEvent::FleetUpdate { .. }
+                    | AcpEvent::ToolOpenReleased { .. }
+            )
+        });
     }
     if let Some(wire) = crate::workflow_followup::decode_followup(params) {
         if let Some(place) =
@@ -4117,6 +4122,24 @@ fn fleet_string_field(update: &Value, snake: &str, camel: &str) -> Option<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
+}
+
+/// Older task completions may carry the owner only inside the snapshot.
+/// Keep the envelope authoritative. A task id is never a session id.
+pub(crate) fn session_update_owner(params: &Value) -> Option<String> {
+    fleet_string_field(params, "sessionId", "session_id").or_else(|| {
+        let update = params.get("update").unwrap_or(params);
+        let kind = update
+            .get("sessionUpdate")
+            .or_else(|| update.get("session_update"))?;
+        if kind != "task_completed" {
+            return None;
+        }
+        let snap = update
+            .get("task_snapshot")
+            .or_else(|| update.get("taskSnapshot"))?;
+        fleet_string_field(snap, "owner_session_id", "ownerSessionId")
+    })
 }
 
 /// Body for [`AcpEvent::FleetUpdate`]. `None` when the update has no task id
@@ -4438,24 +4461,16 @@ pub fn decode_session_update(params: &Value) -> Vec<AcpEvent> {
         // Background shell: release open-tool accounting without journal churn.
         // The snapshot itself rides FleetUpdate (output clipped to the last line).
         "task_backgrounded" | "task_completed" => {
-            let tool_call_id = if kind == "task_completed" {
-                update
-                    .pointer("/task_snapshot/task_id")
-                    .or_else(|| update.pointer("/taskSnapshot/taskId"))
-                    .or_else(|| update.get("tool_call_id"))
-                    .or_else(|| update.get("toolCallId"))
-                    .or_else(|| update.get("task_id"))
-            } else {
-                update
-                    .get("tool_call_id")
-                    .or_else(|| update.get("toolCallId"))
-                    .or_else(|| update.get("task_id"))
-                    .or_else(|| update.get("taskId"))
-            }
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-            if !tool_call_id.is_empty() {
+            // A shell's background task id may differ from its open tool id.
+            // Only use the task id as a legacy fallback when no call id exists.
+            let snap = update
+                .get("task_snapshot")
+                .or_else(|| update.get("taskSnapshot"));
+            let tool_call_id = fleet_string_field(update, "tool_call_id", "toolCallId")
+                .or_else(|| snap.and_then(|s| fleet_string_field(s, "tool_call_id", "toolCallId")))
+                .or_else(|| snap.and_then(|s| fleet_string_field(s, "task_id", "taskId")))
+                .or_else(|| fleet_string_field(update, "task_id", "taskId"));
+            if let Some(tool_call_id) = tool_call_id {
                 out.push(AcpEvent::ToolOpenReleased { tool_call_id });
             }
             if let Some(body) = fleet_update_body(kind, update) {

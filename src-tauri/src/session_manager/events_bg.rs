@@ -567,7 +567,11 @@ impl SessionManager {
                 }
             }
             AcpEvent::FleetUpdate { kind, body } => {
-                super::fleet_emit::emit_fleet_update(app, app_session_id, &kind, &body);
+                if agent_session_id.is_some()
+                    || !self.has_other_process_tenant(process_id, app_session_id)
+                {
+                    super::fleet_emit::emit_fleet_update(app, app_session_id, &kind, &body);
+                }
             }
             AcpEvent::ToolOpenReleased { tool_call_id } => {
                 let mut pending_emits = Vec::new();
