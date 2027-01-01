@@ -1,6 +1,11 @@
 name: Windows runtime checks
 on:
   workflow_dispatch:
+    inputs:
+      compare_155:
+        description: Also run the same desktop soak on WebView2 155.0.4283.62 (issue 1411)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,6 +79,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Lifecycle or installer tests failed' }
           & $test --ignored --nocapture 'real_unified_install'
           if ($LASTEXITCODE -ne 0) { throw 'Fresh installation failed' }
+      - name: Check Responses project writes and pending approval
+        if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        shell: pwsh
+        run: |
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --project-writes
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop project writes failed' }
       - name: Check desktop writes, long sessions and WebView2 private memory
         if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
@@ -82,7 +93,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'WebView2 report tests failed' }
           powershell.exe -NoProfile -File scripts/Sample-GrokWebView2.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Sampler self-test failed' }
-          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.compare_155 && '--disable-gpu-compositing' || '' }}
+          if ($LASTEXITCODE -ne 0) { throw 'Installed runtime soak failed' }
+      - name: Compare the same session workload on WebView2 155.0.4283.62
+        if: ${{ !cancelled() && inputs.compare_155 && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '155.0.4283.62'
+          $cab = Join-Path $env:RUNNER_TEMP 'webview2-155.cab'
+          $uri = 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/232cf50b-3980-4531-afbb-779f446d7de1/Microsoft.WebView2.FixedVersionRuntime.155.0.4283.62.x64.cab'
+          curl.exe -fsSL --retry 3 --max-time 300 $uri -o $cab
+          if ($LASTEXITCODE -ne 0) { throw 'WebView2 download failed' }
+          if ((Get-FileHash $cab -Algorithm SHA256).Hash -ne 'cf54aa717a0ebd05b40e87620724583cb6eb0a5b8b64764cc11e42822f68bf6c') { throw 'WebView2 archive digest mismatch' }
+          $destination = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\wv155"
+          expand.exe $cab -F:* $destination.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'WebView2 extraction failed' }
+          $dir = Join-Path $destination.FullName "Microsoft.WebView2.FixedVersionRuntime.$version.x64"
+          $exe = Join-Path $dir 'msedgewebview2.exe'
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') { throw 'Unexpected WebView2 signature' }
+          if ((Get-Item $exe).VersionInfo.FileVersion -ne $version) { throw 'Unexpected WebView2 version' }
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 --disable-gpu-compositing --fixed-webview2 $dir $version
+          if ($LASTEXITCODE -ne 0) { throw 'Fixed runtime soak failed' }
       - name: Run Windows native and real CLI integration tests
         if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh

@@ -1,27 +1,99 @@
-"""Offline checks for the desktop runtime sampler's CSV contract."""
+"""Offline checks for the desktop runtime sampler and project writes."""
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
 
-summarize = runpy.run_path(str(Path(__file__).with_name("test-desktop-runtime.py")))["summarize"]
+runtime = runpy.run_path(str(Path(__file__).with_name("test-desktop-runtime.py")))
+summarize = runtime["summarize"]
+
+
+class ProjectWritesTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app = self.root / "app"
+        self.app.mkdir()
+        self.project = self.root / "项目 示例"
+        self.project.mkdir()
+        (self.project / "__init__.py").write_bytes(b"BEFORE")
+        self.model = runtime["RuntimeModel"](self.project, relative=True)
+        runtime["prepare"](self.root, self.app, self.root / "cli", "sid", 12345,
+                           project=self.project, policy="ask")
+
+    def test_project_uses_shared_home_and_responses(self):
+        settings = json.loads((self.app / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(settings["permissionPolicy"], "ask")
+        self.assertEqual(settings["sessionDataMode"], "shared")
+        self.assertEqual(settings["sandboxProfile"], "workspace")
+        session, = json.loads((self.app / "sessions_index.json").read_text(encoding="utf-8"))
+        project, = json.loads((self.app / "projects.json").read_text(encoding="utf-8"))
+        self.assertEqual(session["projectId"], project["id"])
+        self.assertEqual(project["path"], str(self.project))
+        self.assertTrue(project["trusted"])
+        profile = (self.app / "agent-home" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('api_backend = "responses"', profile)
+        self.assertIn('model = "grok-4.7"', profile)
+        self.assertIn('http://127.0.0.1:12345/v1', profile)
+
+    def test_write_requires_the_matching_pending_approval_and_an_unchanged_project(self):
+        request = dict(model="grok-4.7", tools=[{"name": "Read"}, {"name": "Write"}], stream=True)
+        for i, content in enumerate(("Desktop-loop-1", "PROJECT", "BEFORE")):
+            request["input"] = [{"type": "function_call_output", "output": content}
+                                if i else {"role": "user", "content": content}]
+            body = runtime["responses_stream"](request, self.model).decode()
+            events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+            self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
+            item, = events[-1]["response"]["output"]
+            self.assertEqual(item["name"], "Write" if i == 2 else "Read")
+            self.assertEqual(json.loads(item["arguments"])["path"], "__init__.py" if i else "MEMORY.md")
+
+        def check(call_id):
+            lease = dict(sessionId="sid", phase="permission_prompt", permissionPending=True,
+                         pendingTool={"toolCallId": call_id})
+            path = self.app / "sessions" / "sid" / "turn_lease.json"
+            path.write_text(json.dumps(lease), encoding="utf-8")
+            runtime["check_pending_write"](self.app, "sid", self.project, self.model)
+
+        check(item["call_id"])
+        with self.assertRaisesRegex(RuntimeError, "first project Write"):
+            check("wrong-call")
+        (self.project / "__init__.py").write_bytes(b"AFTER")
+        with self.assertRaisesRegex(RuntimeError, "changed disk"):
+            check(item["call_id"])
+
+    def test_general_workspace_is_not_the_project(self):
+        general = self.app / "workspaces" / "general"
+        general.mkdir(parents=True)
+        (general / "新建 文件.md").write_bytes(b"CREATED")
+        with self.assertRaisesRegex(RuntimeError, "fallback directory"):
+            runtime["check_project_location"](self.root, self.app)
 
 
 class DesktopRuntimeTest(unittest.TestCase):
-    def summarize_browsers(self, browsers):
+    def summarize_browsers(self, browsers, *, expected=None, version="155"):
         rows = ["Sample,Role,PID,PrivateBytes,FileVersion,StartUtc"]
         for index, instances in enumerate(browsers, start=1):
             rows += [f"{index},app,1,4096,0.2.54,start", f"{index},renderer,2,4096,155,start"]
             for pid, created, mib in instances:
-                rows.append(f"{index},browser,{pid},{mib * 1048576},155,{created}")
+                rows.append(f"{index},browser,{pid},{mib * 1048576},{version},{created}")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
             root = Path(tmp)
             (root / "grok-wv2-test.csv").write_text("\n".join(rows), encoding="utf-8-sig")
-            summarize(root)
+            summarize(root, expected)
             return output.getvalue()
+
+    def test_fixed_version_needs_a_live_match(self):
+        samples = [[(42, "a", 80)], [(42, "a", 81)]]
+        self.summarize_browsers(samples, expected="155")
+        for observed in ("", "158"):
+            with self.subTest(version=observed), self.assertRaisesRegex(RuntimeError, "Expected WebView2"):
+                self.summarize_browsers(samples, expected="155", version=observed)
 
     def test_new_browser_or_reused_pid_cannot_hide_recovery(self):
         for next_pid in (42, 43):
