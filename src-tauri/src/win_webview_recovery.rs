@@ -93,6 +93,7 @@ pub fn install(webview: &tauri::Webview) {
 pub fn on_window_destroyed(app: &AppHandle, label: &str) {
     INSTALLED.with(|hooks| hooks.borrow_mut().forget_window(label));
     if label == "main" {
+        crate::win_file_drop::on_main_destroyed();
         memory::on_main_destroyed();
     }
     if !is_pending(label) {
@@ -301,9 +302,15 @@ fn begin_destroy(app: &AppHandle, label: &str) {
         return;
     };
     store_snapshot(label, snapshot_window(&window));
+    if label == "main" {
+        crate::win_file_drop::before_rebuild(&window);
+    }
     // `destroy` does not emit CloseRequested, so close-to-tray cannot hide
     // the dead window instead of dropping it. ExitRequested is blocked by HOLD.
     if let Err(error) = window.destroy() {
+        if label == "main" {
+            crate::win_file_drop::install_after_show(&window);
+        }
         emit(&format!(
             "label={label} action=recreate_failed detail=destroy error={error}"
         ));

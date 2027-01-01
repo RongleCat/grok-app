@@ -22,6 +22,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -35,8 +36,9 @@ use windows::{
         System::{
             Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL},
             Ole::{
-                IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium,
-                RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
+                IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
+                ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
+                DROPEFFECT_NONE,
             },
             SystemServices::MODIFIERKEYS_FLAGS,
         },
@@ -52,9 +54,15 @@ const DRAG_OVER: &str = "tauri://drag-over";
 const DRAG_DROP: &str = "tauri://drag-drop";
 const DRAG_LEAVE: &str = "tauri://drag-leave";
 
-// Keep `IDropTarget` COM refs alive on the UI thread (STA).
+// RegisterDragDrop holds its own COM reference. Only keep the current
+// workbench alive, not one WebviewWindow per historical WebView2 child.
+struct Registration {
+    window: Arc<WebviewWindow>,
+    handles: Vec<HWND>,
+}
+
 thread_local! {
-    static TARGETS: RefCell<Vec<(HWND, IDropTarget)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Option<Registration>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Serialize)]
@@ -75,45 +83,103 @@ struct DragPayload {
 /// Safe to call more than once; retries are scheduled because WebView2 child
 /// HWNDs can appear a tick after `show()`.
 pub fn install_after_show(window: &WebviewWindow) {
-    let _ = unsafe { OleInitialize(None) };
+    before_rebuild(window);
+    if let Err(error) = unsafe { OleInitialize(None) } {
+        tracing::warn!(?error, "win_file_drop: OLE initialization failed");
+        return;
+    }
 
-    register_on_window(window);
+    let owner = Arc::new(window.clone());
+    ACTIVE.with(|slot| {
+        *slot.borrow_mut() = Some(Registration {
+            window: Arc::clone(&owner),
+            handles: Vec::new(),
+        });
+    });
+    register_on_window(&owner);
 
     // WebView2 chrome may not exist on the first paint after a hidden create.
     for delay_ms in [250u64, 800, 2000] {
-        let w = window.clone();
+        let weak = Arc::downgrade(&owner);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            let w2 = w.clone();
+            let Some(w) = weak.upgrade() else { return };
             let _ = w.run_on_main_thread(move || {
-                register_on_window(&w2);
+                // The HWND can already have been reused by a new webview.
+                if let Some(owner) = weak.upgrade() {
+                    register_on_window(&owner);
+                }
             });
         });
     }
 }
 
-fn register_on_window(window: &WebviewWindow) {
+/// Run on the UI thread, before destruction. A retired child HWND can
+/// belong to another window now, so revoke only current descendants.
+pub fn before_rebuild(window: &WebviewWindow) {
+    let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    if let Ok(parent) = window.hwnd() {
+        revoke_targets(parent, &active.handles);
+    }
+    unsafe { OleUninitialize() };
+}
+
+fn revoke_targets(parent: HWND, handles: &[HWND]) {
+    let children = enum_child_hwnds(parent);
+    for &hwnd in handles {
+        if hwnd == parent || children.contains(&hwnd) {
+            let _ = unsafe { RevokeDragDrop(hwnd) };
+        }
+    }
+}
+
+/// Unexpected destruction: no safe HWNDs remain to revoke.
+pub fn on_main_destroyed() {
+    if ACTIVE.with(|slot| slot.borrow_mut().take()).is_some() {
+        unsafe { OleUninitialize() };
+    }
+}
+
+fn register_on_window(window: &Arc<WebviewWindow>) {
+    if !ACTIVE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.window, window))
+    }) {
+        return;
+    }
     let Ok(hwnd) = window.hwnd() else {
         tracing::warn!("win_file_drop: main hwnd unavailable");
         return;
     };
 
-    let win = window.clone();
+    let win = Arc::downgrade(window);
     let listener: Rc<dyn Fn(DropKind)> = Rc::new(move |kind: DropKind| {
-        emit_drag_event(&win, kind);
+        if let Some(window) = win.upgrade() {
+            emit_drag_event(&window, kind);
+        }
     });
 
-    let mut registered = 0usize;
+    let mut handles = Vec::new();
     // Parent first (frameless client ≈ webview), then every child HWND.
     if inject_hwnd(hwnd, hwnd, listener.clone()) {
-        registered += 1;
+        handles.push(hwnd);
     }
     for child in enum_child_hwnds(hwnd) {
         if inject_hwnd(child, hwnd, listener.clone()) {
-            registered += 1;
+            handles.push(child);
         }
     }
 
+    let registered = handles.len();
+    ACTIVE.with(|slot| {
+        let mut current = slot.borrow_mut();
+        if let Some(active) = current.as_mut().filter(|a| Arc::ptr_eq(&a.window, window)) {
+            active.handles = handles;
+        }
+    });
     if registered > 0 {
         tracing::info!(registered, "win_file_drop: OLE drop targets registered");
     } else {
@@ -189,14 +255,7 @@ fn inject_hwnd(hwnd: HWND, coordinate_hwnd: HWND, listener: Rc<dyn Fn(DropKind)>
     // Best-effort revoke (hwnd may never have been a drop target — that is OK).
     let _ = unsafe { RevokeDragDrop(hwnd) };
     match unsafe { RegisterDragDrop(hwnd, &target) } {
-        Ok(()) => {
-            TARGETS.with(|slot| {
-                let mut targets = slot.borrow_mut();
-                targets.retain(|(registered, _)| registered.0 != hwnd.0);
-                targets.push((hwnd, target));
-            });
-            true
-        }
+        Ok(()) => true,
         Err(e) => {
             tracing::debug!(?e, "win_file_drop: RegisterDragDrop failed");
             false
@@ -406,6 +465,43 @@ mod tests {
             UI::Shell::DROPFILES,
         },
     };
+
+    #[test]
+    fn ole_owns_only_the_current_listener_until_revoke() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // Real hidden window, no webview or message loop needed for registration.
+        unsafe { OleInitialize(None) }.unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let listener: Rc<dyn Fn(DropKind)> = Rc::new(|_| {});
+        for _ in 0..8 {
+            assert!(inject_hwnd(hwnd, hwnd, listener.clone()));
+            assert_eq!(Rc::strong_count(&listener), 2);
+        }
+        revoke_targets(hwnd, &[hwnd]);
+        assert_eq!(Rc::strong_count(&listener), 1);
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+            OleUninitialize();
+        }
+    }
 
     struct MediumOwner {
         handle: HGLOBAL,
