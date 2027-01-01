@@ -11,7 +11,11 @@ param(
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
-$header = 'SampleUtc,Sample,Role,PID,ParentPID,PrivateBytes,FileVersion'
+$header = 'SampleUtc,Sample,Role,PID,ParentPID,PrivateBytes,FileVersion,StartUtc'
+# The portable zip always names its desktop executable Grok.exe. Continue
+# requiring an explicit PID, since the installed CLI may share that name.
+$appNames = @('grok-app.exe', 'Grok App.exe', 'Grok.exe')
+$appFilter = ($appNames | ForEach-Object { "Name = '$_'" }) -join ' OR '
 
 function Get-WebViewRole([string]$Command, [bool]$DirectChild) {
     if ([string]::IsNullOrWhiteSpace($Command)) { return 'other' }
@@ -94,7 +98,8 @@ function Write-Sample($Writer, $Rows, [int]$Index) {
             finally { if ($proc) { $proc.Dispose() } }
         }
         # Fixed fields only. No paths, commands, titles, accounts or arbitrary text.
-        $Writer.WriteLine((@($utc, $Index, $item.Role, $id, $parent, $bytes, $version) -join ','))
+        $started = $item.CreationDate.ToUniversalTime().ToString('o', [cultureinfo]::InvariantCulture)
+        $Writer.WriteLine((@($utc, $Index, $item.Role, $id, $parent, $bytes, $version, $started) -join ','))
     }
     $Writer.Flush()
 }
@@ -133,7 +138,8 @@ function Test-Mock {
     $result = @($text | ConvertFrom-Csv)
     if (($result.Role -join ',') -ne 'app,browser,renderer,GPU,other,other' -or
         ($result.PID -join ',') -ne '10,20,21,22,23,24' -or
-        $result[0].PrivateBytes -ne '4294967297' -or $text -match 'mock-private|--type') {
+        $result[0].PrivateBytes -ne '4294967297' -or $text -match 'mock-private|--type' -or
+        $result[1].StartUtc -ne $created.ToString('o') -or !$appFilter.Contains("Name = 'Grok.exe'")) {
         throw 'Mock sampling checks failed.'
     }
     Write-Output 'PASS mock: roles, ancestry, recycled PID, missing command, 64-bit bytes, CSV fields.'
@@ -149,7 +155,7 @@ $created = $null
 try {
     while ($clock.Elapsed.TotalSeconds -lt $DurationSeconds) {
         $root = Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 3 `
-            -Filter "ProcessId = $AppPid AND (Name = 'grok-app.exe' OR Name = 'Grok App.exe')" `
+            -Filter "ProcessId = $AppPid AND ($appFilter)" `
             -Property Name,ProcessId,CreationDate
         if (!$root -or !$root.CreationDate -or ($created -and $created -ne $root.CreationDate)) {
             Write-Warning 'Target not found, exited or replaced. Sampling stopped.'

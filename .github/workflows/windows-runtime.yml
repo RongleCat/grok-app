@@ -34,10 +34,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $file = Join-Path $env:RUNNER_TEMP "grok.exe"
-          $uri = "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-2.0.25-windows-x86_64.exe"
+          $uri = "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-2.0.31-windows-x86_64.exe"
           curl.exe -fsSL --retry 3 --max-time 240 $uri -o $file
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne 'a9dbc7d1083fac53dae9d4d9f3601b1622290fb2b86ef4468add647ac8bdf1d3') { throw 'CLI digest mismatch' }
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne '05e6f2b609831c107df3080af30abc94e72127b340158f7c35efe2a61218d872') { throw 'CLI digest mismatch' }
           $sig = Get-AuthenticodeSignature $file
           if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch '(^|, )CN=X Corp\.(,|$)') { throw 'Unexpected CLI signature' }
           & $file --version
@@ -78,6 +78,8 @@ jobs:
         if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
         run: |
+          python scripts/desktop_runtime_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'WebView2 report tests failed' }
           powershell.exe -NoProfile -File scripts/Sample-GrokWebView2.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Sampler self-test failed' }
           python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350

@@ -203,7 +203,35 @@ def exercise(child, app, sid, project, model, turns):
 def summarize(root):
     with next(root.glob("grok-wv2-*.csv")).open(encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
-    for role in ("app", "browser", "renderer", "GPU"):
+
+    # Recovery can leave the desktop and test session alive after an OOM.
+    # Never splice another browser's small baseline onto a growing series,
+    # including when Windows has assigned the replacement the same PID.
+    browsers = {}
+    indices = set()
+    for row in rows:
+        if row["Role"] != "browser":
+            continue
+        index = int(row["Sample"])
+        indices.add(index)
+        key = (row["PID"], row["StartUtc"])
+        series, versions = browsers.setdefault(key, ({}, set()))
+        series[index] = int(row["PrivateBytes"]) / 1048576
+        if row["FileVersion"]:
+            versions.add(row["FileVersion"])
+    for (pid, started), (series, versions) in browsers.items():
+        mib = list(series.values())
+        print(f"Browser PID={pid} start={started} private MiB samples:",
+              ",".join(f"{m:.1f}" for m in mib))
+        print(f"browser: {len(mib)} samples, {sorted(versions)}; "
+              f"private MiB first={mib[0]:.1f} max={max(mib):.1f} last={mib[-1]:.1f}")
+    if len(indices) < 2:
+        raise RuntimeError("Missing live samples for browser")
+    first, last = min(indices), max(indices)
+    if not any(first in series and last in series for series, _ in browsers.values()):
+        raise RuntimeError("No single WebView2 browser process spans the run; check for recovery")
+
+    for role in ("app", "renderer", "GPU"):
         samples = {}
         pids = set()
         versions = set()
@@ -218,8 +246,6 @@ def summarize(root):
         if len(samples) < 2:
             raise RuntimeError(f"Missing live samples for {role}")
         mib = [v / 1048576 for v in samples.values()]
-        if role == "browser":
-            print("Browser private MiB samples:", ",".join(f"{m:.1f}" for m in mib))
         print(f"{role}: {len(samples)} samples, {len(pids)} processes, {sorted(versions)}; "
               f"private MiB first={mib[0]:.1f} max={max(mib):.1f} last={mib[-1]:.1f}")
 
@@ -246,6 +272,8 @@ def run(args, root):
                                                 "-IntervalSeconds", "3"], cwd=root)
                 exercise(child, app, sid, project, model, args.turns)
                 check_profile(app)
+                if sampler and sampler.poll() is not None:
+                    raise RuntimeError("WebView2 sampling ended before the desktop run finished")
             finally:
                 server.shutdown()
                 if os.name == "nt" and child.poll() is None:
