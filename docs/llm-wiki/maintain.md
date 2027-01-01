@@ -339,6 +339,16 @@ reply grows again after restoration. The requested memory target is separate
 from actual browser private bytes.
 Keep this workload separate from the shorter replies in earlier reports.
 
+The manual workflow with both switches enabled also runs 16 new turns on
+WebView2 155 with `--large-history --inspect-transcript`. It seeds 8,200
+rows over 8 MiB, checks that every existing record survives, and counts
+rows sent by the journal repair command. Only the debug viewport feature
+in a disposable home records these counts. A separate opt-in recovery
+check on a hosted Windows runner verifies the private profile and the
+browser child of its own desktop process before simulating each of two
+browser exits. It checks the restored view, sidebar interaction, journal
+and follow-up turns independently of the continuous memory samples.
+
 ### Windows smoke matrix (before shipping freeze fixes)
 
 Run on a real Windows build (or CI Windows job) after lock/IPC+timeout stage, then again after process-tree+PTY stage:

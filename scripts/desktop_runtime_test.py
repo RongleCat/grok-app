@@ -29,6 +29,28 @@ class RuntimeCleanupTest(unittest.TestCase):
                     runtime["cleanup_runtime"](root)
 
 
+class LargeJournalTest(unittest.TestCase):
+    def test_requires_preserved_prefix_and_real_appends(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = Path(root)
+            folder = app / "sessions" / "sid"
+            folder.mkdir(parents=True)
+            seed = runtime["seed_large_history"](app, "sid")
+            self.assertGreater(len(seed), 8192)
+            self.assertGreater((folder / "messages.json").stat().st_size, 8 * 1024 * 1024)
+            stats = app / "journal-stats"
+            check = runtime["check_large_history"]
+            for bad in ("", "0 8200\n1 0\n", "0 8200\n" * 4 + "1 2\n"):
+                stats.write_text(bad, encoding="ascii")
+                with self.assertRaisesRegex(RuntimeError, "journal reads"):
+                    check(app, "sid", seed, 8)
+            stats.write_text("0 8200\n" + "1 2\n" * 7, encoding="ascii")
+            check(app, "sid", seed, 8)
+            seed[0]["content"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "history changed"):
+                check(app, "sid", seed, 8)
+
+
 class ProjectWritesTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

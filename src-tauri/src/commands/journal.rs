@@ -29,7 +29,40 @@ pub fn poll(
     // A missing file can be a first-turn race. Never replace the UI's live
     // transcript or quarantine a file on a failed background poll.
     let mut bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    snapshot(&mut bytes, known_revision, append_after)
+    let result = snapshot(&mut bytes, known_revision, append_after)?;
+    #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+    record_transfer(&result);
+    Ok(result)
+}
+
+// Only the disposable, opt-in desktop fixture consumes this file. Count
+// transferred rows, never message contents, user identifiers or raw paths.
+#[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+fn record_transfer(result: &SessionMessages) {
+    use std::io::Write;
+    if std::env::var("GROK_APP_TEST_JOURNAL").as_deref() != Ok("1")
+        || std::env::var_os("GROK_APP_HOME").is_none()
+    {
+        return;
+    }
+    if let SessionMessages::Poll {
+        messages: Some(messages),
+        appended_to,
+        ..
+    } = result
+    {
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(crate::paths::app_data_root().join("journal-stats"))
+        {
+            let _ = writeln!(
+                log,
+                "{} {}",
+                u8::from(appended_to.is_some()),
+                messages.len()
+            );
+        }
+    }
 }
 
 fn revision(len: usize, hash: Sha256) -> String {

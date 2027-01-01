@@ -267,6 +267,37 @@ hooks = false
     return env
 
 
+def seed_large_history(app, sid):
+    """Start over both replay limits, with rows unrelated to the new CLI turn."""
+    rows = []
+    for i in range(4100):
+        for role in ("user", "assistant"):
+            text = "早先的消息" if role == "user" else "长会话历史记录" * 95
+            rows.append(dict(id=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{role}-{i}")),
+                             role=role, content=f"{i} {text}", thought=None,
+                             createdAt="2026-12-01T00:00:00Z", isError=False))
+    history = app / "sessions" / sid / "messages.json"
+    history.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (app / "journal-stats").touch()
+    print(f"Large history: {len(rows)} rows, {history.stat().st_size} bytes", flush=True)
+    return rows
+
+
+def check_large_history(app, sid, seed, turns):
+    rows = journal_rows(app, sid)
+    if rows[:len(seed)] != seed:
+        raise RuntimeError("Persisted history changed during the soak")
+    stats = [tuple(map(int, line.split())) for line in
+             (app / "journal-stats").read_text(encoding="ascii").splitlines()]
+    full = sum(1 for delta, n in stats if not delta and n >= len(seed))
+    tails = sum(1 for delta, n in stats if delta and n > 0)
+    transferred = sum(n for _, n in stats)
+    print(f"Journal repair: full={full} appends={tails} transferred_rows={transferred}", flush=True)
+    if not full or not tails or transferred >= len(seed) * turns // 2:
+        raise RuntimeError("Missing journal reads or repeated full-history transfers")
+    print("PASS history preserved and new turns repaired incrementally")
+
+
 def check_profile(app):
     # Only check our synthetic routing markers. Never log configuration contents.
     profile = (app / "agent-home" / "config.toml").read_text(encoding="utf-8").replace(" ", "")
@@ -813,6 +844,9 @@ def run(args, root, policy):
                       project=project if args.project_writes else None, policy=policy)
         if args.concurrent_pairs:
             model.seed(app)
+        if args.large_history:
+            seed = seed_large_history(app, sid)
+            env["GROK_APP_TEST_JOURNAL"] = "1"
         if args.fixed_webview2:
             env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = str(Path(args.fixed_webview2[0]).resolve())
         if args.disable_gpu_compositing:
@@ -837,6 +871,8 @@ def run(args, root, policy):
                                                 "-IntervalSeconds", "3"], cwd=root)
                 missing = exercise(child, app, sid, project, model,
                                    2 if args.project_writes else args.turns, policy, args.inspect_transcript)
+                if args.large_history:
+                    check_large_history(app, sid, seed, args.turns)
                 if args.project_writes:
                     check_project_location(root, app)
                     print(f"PASS Responses project, shared, workspace, relative paths, {policy}", flush=True)
@@ -893,6 +929,8 @@ if __name__ == "__main__":
                         help="Request the WebView2 compositing setting reported in #1411")
     parser.add_argument("--stream", action="store_true",
                         help="Send tables and code in 16 timed chunks every fifth turn")
+    parser.add_argument("--large-history", action="store_true",
+                        help="Seed over 8 MiB and 8192 rows, verify on-disk history and repair transfers")
     parser.add_argument("--inspect-transcript", action="store_true",
                         help="Check rendering with --features desktop-viewport-test. On Windows, "
                              "--stream and at least 10 turns also minimize and restore the test window")
@@ -903,6 +941,8 @@ if __name__ == "__main__":
     mode.add_argument("--project-writes", action="store_true",
                       help="Exercise Responses project writes with approval granted and pending")
     args = parser.parse_args()
+    if args.large_history and (not args.inspect_transcript or args.turns < 8):
+        parser.error("--large-history requires --inspect-transcript and at least eight turns")
     if args.concurrent_pairs is not None and (args.concurrent_pairs <= 0 or args.stream or
             args.inspect_transcript or args.fixed_webview2 or args.disable_gpu_compositing):
         parser.error("--concurrent-pairs requires a positive count and no soak options")

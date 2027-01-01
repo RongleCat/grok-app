@@ -17,7 +17,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2025
-    timeout-minutes: 42
+    timeout-minutes: 50
     env:
       PYTHONUTF8: '1'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -120,6 +120,18 @@ jobs:
           if ((Get-Item $exe).VersionInfo.FileVersion -ne $version) { throw 'Unexpected WebView2 version' }
           python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} --disable-gpu-compositing --fixed-webview2 $dir $version
           if ($LASTEXITCODE -ne 0) { throw 'Fixed runtime soak failed' }
+          if ('${{ inputs.inspect_transcript }}' -eq 'true') {
+            python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 16 --large-history --inspect-transcript --disable-gpu-compositing --fixed-webview2 $dir $version
+            if ($LASTEXITCODE -ne 0) { throw 'Large journal repair failed' }
+          }
+      - name: Exercise repeated browser exits in an isolated desktop
+        if: ${{ !cancelled() && inputs.inspect_transcript && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        shell: pwsh
+        env:
+          GROK_APP_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          python -u scripts/test-webview-recovery.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --allow-browser-exit
+          if ($LASTEXITCODE -ne 0) { throw 'WebView2 recovery failed' }
       - name: Run Windows native and real CLI integration tests
         if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
