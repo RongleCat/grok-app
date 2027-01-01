@@ -1,11 +1,6 @@
 import { useCallback, useMemo, useRef } from "react";
 import type { CustomProvider } from "@/lib/api/providers";
-
-export type DraftComposerRoute = {
-  providerId: string;
-  modelId: string;
-  effort: string;
-};
+import type { DraftComposerRoute } from "@/lib/api/session";
 
 type ProviderChipSetters = {
   setProviderActiveSource: (source: string) => void;

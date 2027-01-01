@@ -2140,12 +2140,50 @@ pub fn create_session_with_policy(
     scheduled: bool,
     permission_policy: Option<String>,
 ) -> Result<SessionMeta, String> {
+    create_session_from_draft(project_id, title, scheduled, permission_policy, None)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftComposerRoute {
+    pub provider_id: String,
+    pub model_id: String,
+    pub effort: String,
+}
+
+/// Commit the explicit provider and model with the new row. No connect or
+/// workspace binding may observe an intermediate row on the global route.
+pub fn create_session_from_draft(
+    project_id: Option<String>,
+    title: Option<String>,
+    scheduled: bool,
+    permission_policy: Option<String>,
+    draft_route: Option<DraftComposerRoute>,
+) -> Result<SessionMeta, String> {
     // Unassigned chats stay orphan (`None`) and appear under Default workspace.
     // Agent cwd falls back to `{app_data}/workspaces/general` at connect time.
     let _ = ensure_general_workspace_dir();
     let project_id = project_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.as_str() != GENERAL_PROJECT_ID);
+    let (provider_id, model_id, effort) = if let Some(route) = draft_route {
+        let ssh = match project_id.as_deref() {
+            Some(pid) => load_projects()
+                .into_iter()
+                .find(|p| p.id == pid)
+                .ok_or("session_move_not_found")?
+                .is_ssh_remote(),
+            None => false,
+        };
+        let provider = crate::providers::provider_id_to_persist(ssh, Some(&route.provider_id))
+            .ok_or("invalid_draft_route")?;
+        if route.model_id.trim().is_empty() || route.effort.trim().is_empty() {
+            return Err("invalid_draft_route".into());
+        }
+        (Some(provider), Some(route.model_id), Some(route.effort))
+    } else {
+        (None, None, None)
+    };
     let permission_policy = permission_policy
         .filter(|v| !v.trim().is_empty())
         .filter(|_| {
@@ -2167,10 +2205,10 @@ pub fn create_session_with_policy(
         agent_session_id: None,
         created_at: now,
         updated_at: now,
-        model_id: None,
+        model_id,
         archived: false,
         pinned: false,
-        effort: None,
+        effort,
         mode: None,
         permission_policy,
         json_schema: None,
@@ -2188,7 +2226,7 @@ pub fn create_session_with_policy(
         workspace_id: None,
         workspace_root_snapshot: None,
         workspace_capability: None,
-        provider_id: None,
+        provider_id,
         source: None,
     };
     update_sessions_index({
@@ -2206,6 +2244,15 @@ pub fn create_session_with_policy(
 
 pub fn update_session_meta(meta: &SessionMeta) -> Result<(), String> {
     update_session_index_row(meta).map(|_| ())
+}
+
+/// A journal flush can finish after a move, reconnect or delete. It owns only
+/// the activity timestamp, never the old folder, provider or resume binding.
+pub(crate) fn touch_session(id: &str, at: DateTime<Utc>) -> Result<(), String> {
+    update_session_row(id, |row| {
+        row.updated_at = row.updated_at.max(at);
+        Ok(())
+    })
 }
 
 /// Keep composer-owned choices made during the handshake. Other fields
@@ -2549,8 +2596,8 @@ pub fn set_session_system_prompt_override(
 /// chats to a project added later. Clearing (`None`) returns the chat to
 /// Default workspace; agent cwd still uses the general workspace directory.
 ///
-/// Internal / fork-restore path: does **not** clear `agent_session_id` or
-/// worktree meta. User-facing sidebar/chip moves must use
+/// Internal / fork-restore path: keeps the source `agent_session_id` for
+/// ACP fork but discards the old checkout. User-facing sidebar/chip moves use
 /// [`move_session_to_project`].
 pub fn set_session_project(id: &str, project_id: Option<String>) -> Result<SessionMeta, String> {
     let pid = normalize_move_project_id(project_id);
@@ -2573,7 +2620,7 @@ fn normalize_move_project_id(project_id: Option<String>) -> Option<String> {
 
 /// Refuse a user-facing move target that is missing, untrusted, or whose
 /// folder is gone. Orphan (`None`) ensures the general workspace dir exists.
-fn validate_move_target(pid: &Option<String>) -> Result<(), String> {
+fn validate_move_target(pid: &Option<String>) -> Result<String, String> {
     if let Some(pid) = pid {
         let projects = load_projects();
         let Some(proj) = projects.iter().find(|x| x.id.as_str() == pid.as_str()) else {
@@ -2585,10 +2632,10 @@ fn validate_move_target(pid: &Option<String>) -> Result<(), String> {
         if !proj.path_ok && !proj.is_ssh_remote() {
             return Err("session_move_path_missing".into());
         }
+        Ok(proj.path.clone())
     } else {
-        let _ = ensure_general_workspace_dir();
+        general_workspace_path_string()
     }
-    Ok(())
 }
 
 /// No-write pre-flight for a user-facing move.
@@ -2599,6 +2646,7 @@ fn validate_move_target(pid: &Option<String>) -> Result<(), String> {
 #[derive(Debug)]
 pub struct SessionMovePrecheck {
     pub cwd_changes: bool,
+    pub work_dir: String,
 }
 
 pub fn precheck_session_move(
@@ -2606,13 +2654,14 @@ pub fn precheck_session_move(
     project_id: Option<String>,
 ) -> Result<SessionMovePrecheck, String> {
     let pid = normalize_move_project_id(project_id);
-    validate_move_target(&pid)?;
+    let work_dir = validate_move_target(&pid)?;
     let current = load_sessions_index()
         .into_iter()
         .find(|s| s.id == id)
         .ok_or_else(|| format!("session not found: {id}"))?;
     Ok(SessionMovePrecheck {
         cwd_changes: current.project_id.as_deref() != pid.as_deref(),
+        work_dir,
     })
 }
 
@@ -2641,10 +2690,20 @@ fn apply_session_project(
         if reset_agent_identity {
             s.agent_session_id = None;
             s.fork_agent_session = false;
-            s.worktree_path = None;
-            s.worktree_branch = None;
-            s.is_worktree_session = false;
+            s.fork_rewind_prompt_index = None;
         }
+        // session_cwd prefers a linked checkout to the project directory.
+        // Never let a source checkout override a newly restored sibling.
+        s.worktree_path = None;
+        s.worktree_branch = None;
+        s.is_worktree_session = false;
+        // A workspace carries the old project's sandbox and extra write roots.
+        // Keep an explicit opt-out, otherwise let connect bind the new default.
+        if s.workspace_id.as_deref() != Some(crate::workspace_store::UNBOUND_WORKSPACE_ID) {
+            s.workspace_id = None;
+        }
+        s.workspace_root_snapshot = None;
+        s.workspace_capability = None;
         s.updated_at = Utc::now();
         Ok(s.clone())
     })
@@ -2994,6 +3053,7 @@ pub fn fork_session(
     )?;
     // Inherit composer prefs from source so the fork feels continuous.
     meta.model_id = source.model_id.clone();
+    meta.provider_id = source.provider_id.clone();
     meta.effort = source.effort.clone();
     meta.mode = source.mode.clone();
     // Worktree linkage follows the source project/cwd story.
@@ -5620,6 +5680,40 @@ mod tests {
             assert_eq!(saved.theme, "dark");
             assert_eq!(saved.permission_policy, "accept_edits");
             assert_eq!(saved.composer_prefs_scope, "project");
+        });
+    }
+
+    #[test]
+    fn first_draft_persists_the_route_before_workspace_binding_or_connect() {
+        with_temp_app_home("draft-route", |_| {
+            let draft = |provider: &str| {
+                serde_json::from_value::<DraftComposerRoute>(serde_json::json!({
+                    "providerId": provider, "modelId": "chosen", "effort": "high"
+                }))
+                .unwrap()
+            };
+            let create = |provider: &str| {
+                create_session_from_draft(
+                    None,
+                    None,
+                    false,
+                    Some("ask".into()),
+                    Some(draft(provider)),
+                )
+            };
+            assert!(create(" ").is_err());
+            assert!(load_sessions_index().is_empty());
+            let meta = create("test-relay").unwrap();
+            let bound =
+                crate::workspace_store::bind_default_workspace_if_unbound(&meta.id).unwrap();
+            let rows = load_sessions_index();
+            assert_eq!(rows.len(), 1);
+            for row in [&meta, &bound, &rows[0]] {
+                assert_eq!(row.provider_id.as_deref(), Some("test-relay"));
+                assert_eq!(row.model_id.as_deref(), Some("chosen"));
+                assert_eq!(row.effort.as_deref(), Some("high"));
+                assert_eq!(row.permission_policy.as_deref(), Some("ask"));
+            }
         });
     }
 

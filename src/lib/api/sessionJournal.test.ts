@@ -6,6 +6,14 @@ import { pollSessionJournal, sessionCreate, sessionMessages } from "./session";
 
 afterEach(() => vi.resetAllMocks());
 
+it("sends a selected provider, model and effort in the same call as draft creation", async () => {
+  const draftRoute = { providerId: "local", modelId: "chosen", effort: "high" };
+  await sessionCreate("app", "draft", { permissionPolicy: "ask", draftRoute });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("session_create", {
+    projectId: "app", title: "draft", scheduled: false, permissionPolicy: "ask", draftRoute,
+  });
+});
+
 it("supplies a permission only for a draft that explicitly picked it", async () => {
   await sessionCreate("a", "draft", { permissionPolicy: "ask" });
   expect(invoke).toHaveBeenLastCalledWith("session_create", {

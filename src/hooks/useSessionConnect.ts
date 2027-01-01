@@ -72,11 +72,7 @@ export type SessionConnectHost = {
   sessionJsonSchemaRef: MutableRefObject<string | null>;
   draftPermission?: (view: ViewFocus, projectId: string | null) => PermissionPolicyId | undefined;
   /** Provider picked on a chat that has no row yet. Stamped before connect. */
-  draftComposerRouteRef: MutableRefObject<{
-    providerId: string;
-    modelId: string;
-    effort: string;
-  } | null>;
+  draftComposerRouteRef: MutableRefObject<api.DraftComposerRoute | null>;
   currentViewFocus: () => ViewFocus;
   syncViewedTurnClock: (sessionId: string) => void;
   setLocalError: (msg: string | null) => void;
@@ -229,8 +225,11 @@ export function useSessionConnect(opts: {
         }
       }
       // Identify this draft before waiting on another connect claim. A new
-      // draft in the same project must not supply this request's policy.
+      // draft in the same project must not supply this request's route or policy.
       const originView = h.currentViewFocus();
+      const draftRoute = !preferredId && !originView.sessionId && api.isTauri()
+        ? h.draftComposerRouteRef.current ?? undefined
+        : undefined;
       const permissionPolicy = !preferredId && !originView.sessionId
         ? h.draftPermission?.(originView, connectProject?.id ?? null)
         : undefined;
@@ -288,8 +287,19 @@ export function useSessionConnect(opts: {
           const meta = (await api.sessionCreate(
             connectProject?.id,
             h.tr("session.new"),
-            permissionPolicy ? { permissionPolicy } : undefined,
-          )) as { id: string; title?: string };
+            permissionPolicy || draftRoute ? { permissionPolicy, draftRoute } : undefined,
+          )) as { id: string; title?: string } & Partial<api.DraftComposerRoute>;
+          // An older host can silently ignore a new command argument. Never
+          // send an explicitly routed prompt through the global provider.
+          if (
+            draftRoute &&
+            (meta.providerId !== draftRoute.providerId ||
+              meta.modelId !== draftRoute.modelId ||
+              meta.effort !== draftRoute.effort)
+          ) {
+            await api.sessionDelete(meta.id).catch(() => {});
+            throw new Error("invalid_draft_route");
+          }
           sessionId = meta.id;
           const materializedKey = queueSessionKey(sessionId);
           if (!heldConnectKeys.has(materializedKey)) {
@@ -318,6 +328,13 @@ export function useSessionConnect(opts: {
             heldConnectKeys.delete(connectKey);
             heldConnectKeys.add(materializedKey);
           }
+          if (
+            draftRoute &&
+            h.draftComposerRouteRef.current === draftRoute &&
+            isSameView(originView, h.currentViewFocus())
+          ) {
+            h.draftComposerRouteRef.current = null;
+          }
           // Creation confirms an empty journal. A failed first connect must
           // not fall back to a permanent "loading history" placeholder.
           sessionTranscriptStore.finishJournalLoad(meta.id);
@@ -342,21 +359,6 @@ export function useSessionConnect(opts: {
             migrateDraftTurnClock(h.turnStartedAtBySessionRef.current, meta.id)
           ) {
             h.syncViewedTurnClock(meta.id);
-          }
-          const pendingRoute = h.draftComposerRouteRef.current;
-          if (pendingRoute && api.isTauri()) {
-            h.draftComposerRouteRef.current = null;
-            try {
-              await api.composerPrefsSet({
-                sessionId: meta.id,
-                projectId: connectProject?.id ?? null,
-                providerId: pendingRoute.providerId,
-                modelId: pendingRoute.modelId,
-                effort: pendingRoute.effort,
-              });
-            } catch {
-              /* connect still follows the global route if the stamp fails */
-            }
           }
           const pendingSchema = h.sessionJsonSchemaRef.current?.trim() || "";
           if (
@@ -474,7 +476,8 @@ export function useSessionConnect(opts: {
             h.viewingSessionIdRef.current === preferredId) ||
           isSameView(originView, h.currentViewFocus())
         ) {
-          h.setLocalError(String(e));
+          const reason = e instanceof Error ? e.message : String(e);
+          h.setLocalError(reason === "invalid_draft_route" ? h.tr("prov.err.validation") : String(e));
         }
         return null;
       } finally {

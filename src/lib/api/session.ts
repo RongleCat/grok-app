@@ -664,16 +664,27 @@ export async function cliSessionDelete(
   });
 }
 
+export type DraftComposerRoute = {
+  providerId: string;
+  modelId: string;
+  effort: string;
+};
+
 export async function sessionCreate(
   projectId?: string,
   title?: string,
-  opts?: { scheduled?: boolean; permissionPolicy?: PermissionPolicyId },
+  opts?: {
+    scheduled?: boolean;
+    permissionPolicy?: PermissionPolicyId;
+    draftRoute?: DraftComposerRoute;
+  },
 ) {
   return invoke("session_create", {
     projectId: projectId ?? null,
     title: title ?? null,
     scheduled: opts?.scheduled ?? false,
     permissionPolicy: opts?.permissionPolicy ?? null,
+    ...(opts?.draftRoute && { draftRoute: opts.draftRoute }),
   });
 }
 

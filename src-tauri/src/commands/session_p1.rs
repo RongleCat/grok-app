@@ -813,12 +813,14 @@ pub async fn session_create(
     title: Option<String>,
     scheduled: Option<bool>,
     permission_policy: Option<String>,
+    draft_route: Option<store::DraftComposerRoute>,
 ) -> Result<SessionMeta, String> {
-    let meta = store::create_session_with_policy(
+    let meta = store::create_session_from_draft(
         project_id,
         title,
         scheduled.unwrap_or(false),
         permission_policy,
+        draft_route,
     )?;
     let id = meta.id.clone();
     Ok(crate::workspace_store::bind_default_workspace_if_unbound(&id).unwrap_or(meta))
@@ -1044,13 +1046,8 @@ pub async fn session_set_project(
     id: String,
     project_id: Option<String>,
 ) -> Result<SessionMeta, String> {
-    let meta = store::set_session_project(&id, project_id)?;
-    // If this session is live, drop ACP so next send reconnects with new cwd.
-    let snap = mgr.snapshot();
-    if snap.session_id.as_deref() == Some(meta.id.as_str()) {
-        let _ = mgr.disconnect(app).await;
-    }
-    Ok(meta)
+    mgr.rebind_session_project(Some(&app), &id, project_id, true)
+        .await
 }
 
 /// User-facing move: confirm already happened in the UI.
@@ -1062,35 +1059,8 @@ pub async fn session_move_to_project(
     id: String,
     project_id: Option<String>,
 ) -> Result<SessionMeta, String> {
-    // Validate the target and detect no-ops *before* killing the agent —
-    // a refused or same-project move must not cost this chat its live ACP
-    // process and agent_session_id.
-    let plan = store::precheck_session_move(&id, project_id.clone())?;
-    if !plan.cwd_changes {
-        return store::move_session_to_project(&id, project_id);
-    }
-    if mgr.session_is_busy(&id) {
-        return Err("session_move_busy".into());
-    }
-    mgr.drop_session_agent(&app, &id).await;
-    let meta = store::move_session_to_project(&id, project_id)?;
-    let work_dir = meta
-        .project_id
-        .as_deref()
-        .and_then(|pid| {
-            store::load_projects()
-                .into_iter()
-                .find(|p| p.id == pid)
-                .map(|p| p.path)
-        })
-        .or_else(|| store::general_workspace_path_string().ok())
-        .unwrap_or_default();
-    let _ = crate::remote_im::retarget_bindings_for_app_session(
-        &meta.id,
-        meta.project_id.clone(),
-        &work_dir,
-    );
-    Ok(meta)
+    mgr.rebind_session_project(Some(&app), &id, project_id, false)
+        .await
 }
 
 /// Set session-only plugin directories (`--plugin-dir` at next spawn).

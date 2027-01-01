@@ -62,6 +62,76 @@ fn relocation_matches_windows_canonical_worktrees_without_touching_siblings() {
 }
 
 impl SessionManager {
+    /// A single chat can move to a different project even when its ACP is
+    /// parked. A plain disconnect would leave it available to direct sends.
+    pub(crate) async fn rebind_session_project(
+        &self,
+        app: Option<&AppHandle>,
+        id: &str,
+        project_id: Option<String>,
+        keep_fork_source: bool,
+    ) -> Result<SessionMeta, String> {
+        // Same lock order as send: let a rewind finish before locking focus.
+        let journal = self.post_turn_journal_lock(id);
+        let _journal = tokio::time::timeout(Duration::from_secs(5), journal.lock())
+            .await
+            .map_err(|_| "session_move_busy")?;
+        let _connect = self
+            .try_lock_connect(Duration::from_secs(5))
+            .await
+            .ok_or("session_move_busy")?;
+        let plan = store::precheck_session_move(id, project_id.clone())?;
+        if plan.cwd_changes {
+            let _handoff = self.focus_handoff.read();
+            // The parent may be idle while a child still writes in the old cwd.
+            if self.session_is_busy(id)
+                || self.pending_fast_sends.lock().contains_key(id)
+                || self
+                    .with_session_mut(id, |s| {
+                        s.acp.as_ref().is_some_and(|a| a.has_active_subagents())
+                    })
+                    .unwrap_or(false)
+                || self
+                    .parked
+                    .lock()
+                    .get(id)
+                    .is_some_and(|p| p.acp.has_active_subagents())
+            {
+                return Err("session_move_busy".into());
+            }
+        }
+        // Commit before detaching: a refused or failed move must leave the
+        // original process usable. No turn can open until detach completes.
+        let meta = if keep_fork_source {
+            store::set_session_project(id, project_id)?
+        } else {
+            store::move_session_to_project(id, project_id)?
+        };
+        if !plan.cwd_changes {
+            return Ok(meta);
+        }
+        self.detach_session_agent(id).await;
+        if let Some(s) = self
+            .inner
+            .lock()
+            .as_mut()
+            .filter(|s| s.app_session_id == id)
+        {
+            s.meta.clone_from(&meta);
+            s.project_path = Some(plan.work_dir.clone());
+            s.allow_cache = Default::default();
+        }
+        if let Some(app) = app {
+            Self::emit_state(app, &self.snapshot());
+            crate::remote_im::retarget_bindings_for_app_session(
+                id,
+                meta.project_id.clone(),
+                &plan.work_dir,
+            );
+        }
+        Ok(meta)
+    }
+
     pub(crate) async fn relocate_project(
         &self,
         app: Option<&AppHandle>,

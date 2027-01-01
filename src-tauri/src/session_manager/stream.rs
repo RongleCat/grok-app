@@ -947,7 +947,7 @@ impl SessionManager {
             );
             return;
         }
-        if let Err(e) = store::update_session_meta(&meta) {
+        if let Err(e) = store::touch_session(&session_id, meta.updated_at) {
             tracing::warn!(
                 session = %session_id,
                 "stream session metadata update failed after journal append: {e}"
@@ -970,7 +970,7 @@ impl SessionManager {
                 "turn-boundary journal append failed: {e}"
             );
         }
-        if let Err(e) = store::update_session_meta(&pending.meta) {
+        if let Err(e) = store::touch_session(&pending.session_id, pending.meta.updated_at) {
             tracing::warn!(
                 session = %pending.session_id,
                 "turn-boundary metadata update failed: {e}"
@@ -1419,7 +1419,7 @@ impl SessionManager {
             tracing::error!("interjection journal append failed: {e}");
         }
         s.meta.updated_at = message.created_at;
-        if let Err(e) = store::update_session_meta(&s.meta) {
+        if let Err(e) = store::touch_session(&s.app_session_id, s.meta.updated_at) {
             tracing::warn!("interjection meta update failed: {e}");
         }
         if turn_active {

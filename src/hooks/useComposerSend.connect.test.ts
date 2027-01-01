@@ -9,8 +9,9 @@ import { createSessionConnectHost, useSessionConnect } from "./useSessionConnect
 
 vi.mock("@/lib/api", () => ({
   hasHost: () => true,
-  isTauri: () => false,
+  isTauri: vi.fn(() => false),
   sessionCreate: vi.fn(async () => ({ id: "new-chat" })),
+  sessionDelete: vi.fn(async () => undefined),
   sessionConnect: vi.fn(),
   sessionSend: vi.fn(),
   sessionAutoTitle: vi.fn(async () => ({})),
@@ -96,9 +97,69 @@ function setup(
 describe("first composer send during connection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.isTauri).mockReturnValue(false);
     vi.mocked(api.sessionConnect).mockResolvedValue(ready);
     vi.mocked(api.sessionSend).mockResolvedValue({ ...ready, state: "streaming" });
   });
+
+  const route = { providerId: "relay-a", modelId: "model-a", effort: "high" };
+
+  it.each(["another chat", "another draft"])("keeps the original route while opening %s", async (next) => {
+    vi.mocked(api.isTauri).mockReturnValue(true);
+    const { send, host } = setup();
+    host.draftComposerRouteRef.current = route;
+    host.draftPermission = () => "ask";
+    let finish!: () => void;
+    vi.mocked(api.sessionCreate).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ id: "new-chat", ...route });
+    }));
+    let pending!: Promise<boolean>;
+    await act(async () => { pending = send(); });
+    expect(api.sessionCreate).toHaveBeenCalledExactlyOnceWith(undefined, "session.new", {
+      permissionPolicy: "ask", draftRoute: route,
+    });
+    const other = next === "another draft" ? { ...route, providerId: "relay-b" } : null;
+    host.currentViewFocus = () => ({ sessionId: other ? null : "other", epoch: 2 });
+    host.draftComposerRouteRef.current = other;
+    await act(async () => {
+      finish();
+      expect(await pending).toBe(true);
+    });
+    expect(host.draftComposerRouteRef.current).toBe(other);
+    expect(api.sessionConnect).toHaveBeenCalledTimes(1);
+    expect(api.sessionSend).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.sessionSend).mock.calls[0][2]).toBe("new-chat");
+  });
+
+  it.each(["write failure", "missing provider", "wrong model"])(
+    "refuses an unconfirmed draft route after %s and retries only on demand", async (reason) => {
+      vi.mocked(api.isTauri).mockReturnValue(true);
+      const { send, host, claims, messages } = setup();
+      host.draftComposerRouteRef.current = route;
+      if (reason === "write failure") {
+        vi.mocked(api.sessionCreate).mockRejectedValueOnce(new Error("index write failed"));
+      } else {
+        vi.mocked(api.sessionCreate).mockResolvedValueOnce(reason === "wrong model"
+          ? { id: "unused", ...route, modelId: "wrong" }
+          : { id: "unused" });
+      }
+      await act(async () => { expect(await send()).toBe(false); });
+      expect(host.draftComposerRouteRef.current).toBe(route);
+      expect(host.setLocalError).toHaveBeenCalledWith(expect.stringContaining(
+        reason === "write failure" ? "index write failed" : "prov.err.validation",
+      ));
+      expect(api.sessionDelete).toHaveBeenCalledTimes(reason === "write failure" ? 0 : 1);
+      expect(api.sessionConnect).not.toHaveBeenCalled();
+      expect(api.sessionSend).not.toHaveBeenCalled();
+      expect(claims.size).toBe(0);
+      expect(messages()).toEqual([]);
+      vi.mocked(api.sessionCreate).mockResolvedValueOnce({ id: "new-chat", ...route });
+      await act(async () => { expect(await send()).toBe(true); });
+      expect(host.draftComposerRouteRef.current).toBeNull();
+      expect(api.sessionConnect).toHaveBeenCalledTimes(1);
+      expect(api.sessionSend).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not send text to a new chat opened during a pending preference change", async () => {
     const { host, send, effortApplyRef, messages, claims } = setup();

@@ -40,6 +40,193 @@ fn relocation_chat(id: &str, project: &store::Project) -> LiveSession {
 }
 
 #[test]
+fn restoring_a_fork_keeps_its_route_but_never_writes_in_the_source_checkout() {
+    with_relocation_project(|mgr, old, target| {
+        let new = store::add_project(target.clone(), true).unwrap();
+        let mut parent = relocation_chat("parent", &old).meta;
+        parent.provider_id = Some("custom-grok".into());
+        parent.worktree_path = Some(old.path.clone());
+        parent.worktree_branch = Some("old-branch".into());
+        parent.is_worktree_session = true;
+        parent.workspace_id = Some("old-roots".into());
+        parent.workspace_root_snapshot = Some(old.path.clone());
+        parent.workspace_capability = Some("extra_write_active".into());
+        store::save_sessions_index(&[parent]).unwrap();
+        let fork = store::fork_session("parent", None, None, true).unwrap();
+        assert_eq!(fork.worktree_path.as_ref(), Some(&old.path));
+        assert_eq!(fork.workspace_id.as_deref(), Some("old-roots"));
+        let bind = |pid| {
+            tauri::async_runtime::block_on(mgr.rebind_session_project(
+                None,
+                &fork.id,
+                Some(pid),
+                true,
+            ))
+            .unwrap()
+        };
+        let same = bind(old.id.clone());
+        assert!(same.is_worktree_session);
+        let moved = bind(new.id.clone());
+        assert_eq!(moved.provider_id.as_deref(), Some("custom-grok"));
+        assert_eq!(moved.agent_session_id.as_deref(), Some("parent"));
+        assert!(moved.fork_agent_session);
+        assert!(!moved.is_worktree_session);
+        assert!(moved.worktree_path.is_none() && moved.worktree_branch.is_none());
+        assert!(moved.workspace_id.is_none() && moved.workspace_root_snapshot.is_none());
+        assert!(moved.workspace_capability.is_none());
+        let cwd = crate::session_manager::connect::session_cwd(
+            Some(&new),
+            moved.worktree_path.as_deref(),
+            Some(&old.path),
+        )
+        .unwrap();
+        std::fs::write(std::path::Path::new(cwd).join("edited.txt"), "ok").unwrap();
+        assert!(std::path::Path::new(&target).join("edited.txt").is_file());
+        assert!(!std::path::Path::new(&old.path).join("edited.txt").exists());
+        let original = store::load_sessions_index()
+            .into_iter()
+            .find(|s| s.id == "parent")
+            .unwrap();
+        assert_eq!(original.worktree_path, Some(old.path));
+        assert_eq!(original.workspace_id.as_deref(), Some("old-roots"));
+    });
+}
+
+#[test]
+fn moving_a_live_chat_detaches_old_approvals_and_survives_a_late_stream_flush() {
+    with_relocation_project(|mgr, old, target| {
+        let new = store::add_project(target.clone(), true).unwrap();
+        let mut live = relocation_chat("live", &old);
+        live.allow_cache.allow("write".into());
+        live.meta.workspace_id = Some(crate::workspace_store::UNBOUND_WORKSPACE_ID.into());
+        live.meta.fork_rewind_prompt_index = Some(3);
+        store::save_sessions_index(&[live.meta.clone()]).unwrap();
+        let mut previous = relocation_chat("live", &old);
+        previous.stream_buf.push_str("last answer");
+        let pending =
+            SessionManager::prepare_stream_journal_flush(&mut previous, true, false).unwrap();
+        *mgr.inner.lock() = Some(live);
+        let moved = tauri::async_runtime::block_on(mgr.rebind_session_project(
+            None,
+            "live",
+            Some(new.id.clone()),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(mgr.snapshot().project_path, Some(target));
+        {
+            let slot = mgr.inner.lock();
+            let shell = slot.as_ref().unwrap();
+            assert!(shell.acp.is_none());
+            assert!(!shell.allow_cache.is_allowed("write"));
+        }
+        SessionManager::commit_stream_journal_flush(pending);
+        assert_eq!(store::load_messages("live")[0].content, "last answer");
+        let persisted = store::load_sessions_index().remove(0);
+        assert_eq!(persisted.project_id, Some(new.id));
+        assert_eq!(
+            persisted.workspace_id.as_deref(),
+            Some(crate::workspace_store::UNBOUND_WORKSPACE_ID)
+        );
+        assert!(persisted.agent_session_id.is_none());
+        assert!(persisted.fork_rewind_prompt_index.is_none());
+        assert_eq!(persisted.updated_at, moved.updated_at);
+    });
+}
+
+#[test]
+fn restoring_a_parked_chat_waits_for_children_and_invalidates_only_its_process() {
+    use crate::acp_client::{parse_subagent_update, AcpEvent};
+    with_relocation_project(|mgr, old, target| {
+        let new = store::add_project(target, true).unwrap();
+        let parked = relocation_chat("parked", &old);
+        let acp = parked.acp.as_ref().unwrap().clone();
+        let note = |kind| {
+            let Some(AcpEvent::Subagent(update)) =
+                parse_subagent_update(kind, &serde_json::json!({"subagent_id":"child"}))
+            else {
+                panic!("subagent update");
+            };
+            acp.note_subagent("parked", &update);
+        };
+        store::save_sessions_index(std::slice::from_ref(&parked.meta)).unwrap();
+        *mgr.inner.lock() = Some(parked);
+        mgr.try_park_live().unwrap();
+        *mgr.inner.lock() = Some(relocation_chat("other", &old));
+        let restore = || {
+            tauri::async_runtime::block_on(mgr.rebind_session_project(
+                None,
+                "parked",
+                Some(new.id.clone()),
+                true,
+            ))
+        };
+        note("subagent_spawned");
+        assert_eq!(restore().unwrap_err(), "session_move_busy");
+        assert!(mgr.parked.lock().contains_key("parked"));
+        assert_eq!(
+            store::load_sessions_index()[0].project_id.as_ref(),
+            Some(&old.id)
+        );
+        note("subagent_finished");
+        restore().unwrap();
+        assert!(mgr.unpark_to_live("parked").is_none());
+        assert_eq!(mgr.snapshot().session_id.as_deref(), Some("other"));
+        assert!(mgr
+            .inner
+            .lock()
+            .as_ref()
+            .unwrap()
+            .acp
+            .as_ref()
+            .unwrap()
+            .is_alive());
+    });
+}
+
+#[test]
+fn move_rechecks_background_turns_under_the_connect_guard_before_changing_folders() {
+    with_relocation_project(|mgr, old, target| {
+        let new = store::add_project(target, true).unwrap();
+        let background = relocation_chat("bg", &old);
+        store::save_sessions_index(std::slice::from_ref(&background.meta)).unwrap();
+        mgr.background.lock().insert("bg".into(), background);
+        tauri::async_runtime::block_on(async {
+            let guard = mgr.connect_lock.lock().await;
+            let bind = |id| mgr.rebind_session_project(None, "bg", Some(id), false);
+            let mut moving = Box::pin(bind(new.id.clone()));
+            tokio::select! {
+                biased;
+                _ = &mut moving => panic!("move passed a concurrent turn open"),
+                _ = tokio::task::yield_now() => {}
+            }
+            mgr.background
+                .lock()
+                .get_mut("bg")
+                .unwrap()
+                .prompt_in_flight = true;
+            drop(guard);
+            assert_eq!(moving.await.unwrap_err(), "session_move_busy");
+            assert!(bind(old.id.clone()).await.is_ok());
+            mgr.background
+                .lock()
+                .get_mut("bg")
+                .unwrap()
+                .prompt_in_flight = false;
+            mgr.pending_fast_sends.lock().insert("bg".into(), false);
+            assert_eq!(bind(new.id).await.unwrap_err(), "session_move_busy");
+            mgr.pending_fast_sends.lock().clear();
+            assert!(bind("missing-project".into()).await.is_err());
+        });
+        assert_eq!(
+            store::load_sessions_index()[0].project_id.as_ref(),
+            Some(&old.id)
+        );
+        assert!(mgr.background.lock()["bg"].acp.as_ref().unwrap().is_alive());
+    });
+}
+
+#[test]
 fn relocation_detaches_warm_and_live_and_rejects_a_stale_connect_hint() {
     with_relocation_project(|mgr, old, target| {
         let parked = relocation_chat("parked", &old);

@@ -7462,13 +7462,14 @@ export function AppWorkbench() {
         const title = /^(fork of|分叉：|分叉:)\s*/i.test(base)
           ? base
           : tr("session.forkTitleOf", { name: base || "chat" });
-        let meta: Awaited<ReturnType<typeof api.sessionFork>>;
+        let row: SessionRow;
         try {
-          meta = await api.sessionFork(source.id, {
+          const fork = await api.sessionFork(source.id, {
             throughUserPromptIndex: opts?.throughUserPromptIndex ?? null,
             title,
             forkAgentSession: forkResolved.fork,
           });
+          row = mapSessionListRow(fork);
         } catch (e) {
           toastSessionForkSoftFail(e, {
             preferredKind: "fork_failed",
@@ -7477,15 +7478,13 @@ export function AppWorkbench() {
           return;
         }
 
-        // Rebind fork to the worktree project when restore-code succeeded.
-        let projectId = meta.projectId ?? source.projectId;
+        // The host omits cleared worktree fields. Merging either the source
+        // or the initial fork into the rebound row would restore its old cwd.
         if (restoredWorktree && bindProject?.id) {
           try {
-            const updated = await api.sessionSetProject(
-              meta.id,
-              bindProject.id,
+            row = mapSessionListRow(
+              await api.sessionSetProject(row.id, bindProject.id),
             );
-            projectId = updated.projectId ?? bindProject.id;
           } catch (e) {
             toastSessionForkSoftFail(e, {
               preferredKind: "bind_failed",
@@ -7493,7 +7492,6 @@ export function AppWorkbench() {
             });
             // Fall through: journal fork still exists on source project.
             bindProject = sourceProject;
-            projectId = meta.projectId ?? source.projectId;
             restoredWorktree = false;
           }
         }
@@ -7502,22 +7500,7 @@ export function AppWorkbench() {
         setForkRestoreCode(false);
         setForkCliSession(false);
         await refreshSessions();
-        const row = normalizeSessionRow({
-          ...source,
-          ...(meta as SessionRow),
-          id: meta.id,
-          title: meta.title || title,
-          projectId,
-          updatedAt: meta.updatedAt || new Date().toISOString(),
-          modelId: meta.modelId ?? source.modelId ?? null,
-          effort: source.effort ?? null,
-          archived: meta.archived,
-          pinned: !!(meta as SessionRow).pinned,
-          scheduled: meta.scheduled,
-          agentSessionId:
-            (meta as SessionRow).agentSessionId ??
-            (forkResolved.fork ? forkResolved.sourceAgentId : null),
-        });
+        const projectId = row.projectId;
         const proj =
           (projectId
             ? projects.find((p) => p.id === projectId) ?? null
