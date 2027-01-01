@@ -1758,6 +1758,7 @@ export function AppWorkbench() {
     onMenuClose: () => setShowUserMenu(false),
   });
   const [modelId, setModelId] = useState(DEFAULT_MODEL_ID);
+  const [providerActiveSource, setProviderActiveSource] = useState<string>("official");
   const [effort, setEffort] = useState(DEFAULT_EFFORT);
   const [mode, setMode] = useState("agent");
   const modeRef = useRef(mode);
@@ -5286,14 +5287,9 @@ export function AppWorkbench() {
     session.state !== "awaiting_permission";
 
   /** Idle gate for fork / duplicate. Rewind itself is also allowed mid-turn. */
-  const canRewindSession =
-    canSend(session.state) &&
-    !connecting &&
-    !editSubmitting &&
-    !rewindBusy;
-  const canRewindNow =
-    canRewindSession ||
-    (canStop(session.state) && !connecting && !editSubmitting && !rewindBusy);
+  const rewindAvailable = !connecting && !editSubmitting && !rewindBusy;
+  const canRewindSession = rewindAvailable && canSend(session.state);
+  const canRewindNow = canRewindSession || (rewindAvailable && canStop(session.state));
 
   useEffect(() => {
     sessionGoalClear.flush(session.sessionId, session.state);
@@ -5303,10 +5299,12 @@ export function AppWorkbench() {
   const contextSlashRef = useRef<(announce: boolean) => void>(() => {});
   const {
     executeSend,
+    fastMode,
     send,
     clearComposerAfterSubmit,
     requestClearComposerDraft,
   } = useComposerSend({
+    speedTarget: { modelId, models: availableModels, source: providerActiveSource, profile: account?.profile },
     tr,
     session,
     sessions,
@@ -8794,8 +8792,6 @@ export function AppWorkbench() {
     };
   }, [contextUsage, messages, locale, currentModelWindow]);
   const sessionSpend = useSessionSpend(session.sessionId);
-  const [providerActiveSource, setProviderActiveSource] =
-    useState<string>("official");
   const [providerActiveId, setProviderActiveId] = useState<string | null>(null);
   const [modelPickBusy, setModelPickBusy] = useState(false);
   const modelPickBusyRef = useRef(false);
@@ -12441,6 +12437,7 @@ export function AppWorkbench() {
           >
           <WorkbenchComposerColumn
             account={account}
+            fastMode={fastMode}
             activeProject={activeProject}
             addProjectFromPicker={addProjectFromPicker}
             applyAtFile={applyAtFile}

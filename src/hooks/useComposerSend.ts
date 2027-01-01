@@ -92,6 +92,7 @@ import { classifyContextWindowSlashLine } from "@/lib/contextWindowCommand";
 import { classifyWorkflowSlashLine } from "@/lib/workflowSlash";
 import type { SessionConnectOptions } from "@/hooks/useSessionConnect";
 import type { ExecuteSendFromQueue } from "@/hooks/useSendQueue";
+import { useComposerFastMode, type SpeedTarget } from "./useComposerFastMode";
 
 type TFn = ReturnType<typeof createT>;
 
@@ -117,6 +118,7 @@ export type ComposerSendQueueApi = {
 };
 
 export type ComposerSendHost = {
+  speedTarget?: SpeedTarget;
   tr: TFn;
   session: SessionSnapshot;
   sessions: SessionRow[];
@@ -277,6 +279,7 @@ export function useComposerSend(host: ComposerSendHost) {
     setRecentPromptHistory,
     setAppDialog,
   } = host;
+  const speed = useComposerFastMode(host.speedTarget, currentViewFocus(), connecting);
 
 /**
  * Dispatch one user turn (optimistic UI + connect + session_send).
@@ -299,7 +302,16 @@ const executeSend = async (opts: {
   }
   const { storedDisplay, att, goalMode: useGoal, fromQueue } = opts;
   const quotesForSend = opts.quotes ?? [];
+  const originView = currentViewFocus();
   await awaitComposerSendBarrier(!!fromQueue, effortApplyRef.current);
+  // A provider write can outlive the tab that started this send. Leave the
+  // text in its original draft instead of sending it into the next chat.
+  // Queue flushes already carry their own explicit destination.
+  const afterBarrier = currentViewFocus();
+  if (opts.targetSessionId == null &&
+      (!isSameView(originView, afterBarrier) || originView.sessionId !== afterBarrier.sessionId)) {
+    return false;
+  }
   // Keep [[file:]] / [[url:]] segments so serializeForAgent emits @path.
   // parseStoredContent drops them to literal token text.
   const segments = parseStoredContentWithRefs(storedDisplay);
@@ -318,6 +330,7 @@ const executeSend = async (opts: {
           shellSessionId: session.sessionId,
         });
   let activeSendId = sendTargetId;
+  const fastMode = speed.forSend(sendTargetId);
   let sendKey = queueSessionKey(activeSendId);
   if (!claimSendForSession(sendTargetId)) return false;
   // A prior Stop may still be holding force_idle (Host lag). New turn owns Stop/Send.
@@ -330,6 +343,7 @@ const executeSend = async (opts: {
   // The draft claim moves before sessionConnect resolves. Follow it now so
   // an error or Stop during connection also cleans up the right chat.
   const onDraftMaterialized = (id: string) => {
+    if (!sendTargetId) speed.materialize(id);
     activeSendId = id;
     sendKey = queueSessionKey(id);
   };
@@ -340,7 +354,6 @@ const executeSend = async (opts: {
   // Draft sends have no id to compare, so pin them to the view they came from:
   // otherwise the optimistic bubbles / streaming state paint whatever *new*
   // draft the user opened in the meantime.
-  const originView = currentViewFocus();
   const viewingTarget = () =>
     isViewingSendTarget(originView, currentViewFocus(), activeSendId);
 
@@ -610,9 +623,18 @@ const executeSend = async (opts: {
     // re-focuses that chat (background/parked → live) before prompting, so a
     // warm connect racing this send cannot deliver it to another chat — and
     // a mid-send "new chat" still lets this turn complete.
+    const submit = () => {
+      if (fastMode?.enabled && !speed.isCurrentAccount()) {
+        throw new Error("FAST_MODE_NOT_APPLIED: account changed");
+      }
+      return api.sessionSend(agentText, journalDisplay, sessionId, att, fastMode);
+    };
     try {
-      await api.sessionSend(agentText, journalDisplay, sessionId, att);
+      await submit();
     } catch (sendErr) {
+      // Speed confirmation precedes journal creation, even if Stop won the
+      // race. The ordinary TURN_CANCELLED path assumes a committed user row.
+      if (String(sendErr).includes("FAST_MODE_NOT_APPLIED")) throw sendErr;
       // Stop / stall during Host vision/prepare: prompt never left.
       // Do not retry and do not treat as CONNECT_FAILED (P0-2).
       if (isTurnCancelledError(sendErr)) {
@@ -651,7 +673,7 @@ const executeSend = async (opts: {
       });
       if (reconnected !== sessionId) throw sendErr;
       if (!sendEpochCurrent()) return false;
-      await api.sessionSend(agentText, journalDisplay, sessionId, att);
+      await submit();
     }
     // Ghost heal / newer send superseded this await — do not re-dirty UI.
     if (!sendEpochCurrent()) return false;
@@ -693,9 +715,16 @@ const executeSend = async (opts: {
     }
     return true;
   } catch (e) {
-    if (!sendEpochCurrent()) return false;
+    const speedRejected = String(e).includes("FAST_MODE_NOT_APPLIED");
+    if (speedRejected) dropIds.add(userMessageId);
+    if (!sendEpochCurrent()) {
+      if (speedRejected && activeSendId) patchSessionMessages(activeSendId, stripOptimistic);
+      return false;
+    }
     failStrip();
-    if (viewingTarget()) setLocalError(String(e));
+    if (viewingTarget() && !isTurnCancelledError(e)) {
+      setLocalError(speedRejected ? tr("composer.fastFailed") : String(e));
+    }
     return false;
   } finally {
     if (sendEpochCurrent()) {
@@ -1023,6 +1052,7 @@ const send = async () => {
 
   return {
     executeSend,
+    fastMode: speed.control,
     send,
     persistComposerSubmitClear,
     resetComposerUiAfterSubmit,

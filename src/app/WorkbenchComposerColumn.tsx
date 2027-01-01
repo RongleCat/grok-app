@@ -61,6 +61,7 @@ import {
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ComposerModelMenu } from "@/components/ComposerModelMenu";
+import type { FastModeControl } from "@/hooks/useComposerFastMode";
 import { WorkbenchComposerShell } from "@/app/WorkbenchComposerShell";
 import { MultiRootWorkspaceModal } from "@/components/MultiRootWorkspaceModal";
 import { useMultiRootWorkspace } from "@/hooks/useMultiRootWorkspace";
@@ -68,6 +69,7 @@ import { isBoundWorkspaceId } from "@/lib/multiRootWorkspace";
 
 export type WorkbenchComposerColumnProps = {
   account: AccountStatus | null;
+  fastMode?: FastModeControl;
   activeProject: Project | null;
   addProjectFromPicker: (opts: { bindSession: boolean; autoTrust?: boolean | undefined; }) => Promise<void>;
   applyAtFile: (entry: ComposerAtFileEntry) => void;
@@ -702,6 +704,8 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                 >
                   <ComposerModelMenu
                     locale={locale}
+                    accountProfile={account?.profile}
+                    fastMode={p.fastMode}
                     modelId={modelId}
                     effort={effort}
                     models={availableModels}
@@ -741,6 +745,8 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                         "composer.contextWindowOfficialHint",
                       ),
                       advanced: tr("composer.advanced"),
+                      fast: tr("composer.fast"),
+                      fastHint: tr("composer.fastHint"),
                       effortHint: tr("composer.effortPanelHint"),
                       effortFaster: tr("composer.effortFaster"),
                       effortSmarter: tr("composer.effortSmarter"),

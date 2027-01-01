@@ -69,6 +69,15 @@
   box-sizing: border-box;
 }
 
+.cmm__speed small {
+  display: block;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+  margin-top: 2px;
+  white-space: normal;
+}
+
 .cmm__pop--model .cmm__row-val {
   max-width: 46%;
   flex: 1 1 auto;
@@ -193,6 +202,10 @@
 }
 
 .cmm__pop.cmm__pop--portal.cmm__pop--flyout {
+  /* A clamped flyout can cover the hub, even on desktop near a window edge. */
+  background: var(--menu-context-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   width: max-content;
   min-width: 168px;
   max-width: 220px;

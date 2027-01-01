@@ -58,6 +58,9 @@ pub struct AvailableModel {
     /// Per-model reasoning efforts from CLI `info.reasoning_efforts` (may be empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    /// Only present for a visible, verified boolean Fast option from ACP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_fast: Option<bool>,
     /// Model context window in tokens (live-merged from `initialize` first,
     /// then cache `info.totalContextTokens` / `info.context_window`).
     /// This is the catalog default, not the only size the model accepts.
@@ -185,6 +188,7 @@ fn insert_fallback_model(
             id: id.into(),
             label: label.into(),
             source: "official".into(),
+            supports_fast: None,
             is_default: false,
             reasoning_efforts: efforts,
             context_window: Some(OFFICIAL_FALLBACK_CONTEXT_WINDOW),
@@ -513,6 +517,7 @@ fn list_available_models_from_caches(
                     id,
                     label: parsed.label,
                     source: "official".into(),
+                    supports_fast: None,
                     is_default: false,
                     reasoning_efforts: parsed.reasoning_efforts,
                     context_window: parsed.context_window,
@@ -820,6 +825,7 @@ mod tests {
             id: "grok-4.7".into(),
             label: "Grok 4.7".into(),
             source: "official".into(),
+            supports_fast: None,
             is_default: false,
             reasoning_efforts: Vec::new(),
             context_window: grok.context_window,
@@ -834,6 +840,7 @@ mod tests {
             id: "grok-camel".into(),
             label: "Camel".into(),
             source: "official".into(),
+            supports_fast: None,
             is_default: false,
             reasoning_efforts: Vec::new(),
             context_window: Some(256_000),
@@ -875,6 +882,7 @@ mod tests {
             id: id.into(),
             label: id.into(),
             source: "official".into(),
+            supports_fast: None,
             is_default: false,
             reasoning_efforts: Vec::new(),
             context_window: Some(500_000),

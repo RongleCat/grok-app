@@ -1865,6 +1865,57 @@ mod recycle_tests {
         }
     }
 
+    #[test]
+    fn fast_preflight_fences_stopped_retuned_reconnected_or_replaced_sessions() {
+        let choice = || crate::acp_client::FastMode {
+            model_id: "grok-4.7".into(),
+            enabled: true,
+        };
+        let manager = SessionManager::new();
+        let mut chat = ready_session("a", "p", "agent-a", "official");
+        chat.backend = "grok_agent_stdio".into();
+        chat.model_id = Some("grok-4.7".into());
+        let client = AcpClient::test_stub(true);
+        chat.acp = Some(Arc::clone(&client));
+        *manager.inner.lock() = Some(chat);
+        assert!(manager.reserve_fast_send(None, choice()).is_err());
+        let mut send = manager.reserve_fast_send(Some("a"), choice()).unwrap();
+        send.bind().unwrap();
+        assert!(manager.reserve_fast_send(Some("a"), choice()).is_err());
+        assert!(manager.reserve_fast_send(Some("b"), choice()).is_ok());
+        // Switching tabs during the ACP round trip must not detach the
+        // target. Even the idle sweep must leave its binding reachable.
+        manager.try_park_live().unwrap();
+        manager.sweep_finished_background_to_parked();
+        assert!(manager.background.lock().contains_key("a"));
+        manager
+            .with_session_mut("a", |s| {
+                send.verify(s).unwrap();
+                s.model_id = Some("grok-4.6".into());
+                assert!(send.verify(s).is_err());
+                s.model_id = Some("grok-4.7".into());
+                s.meta.provider_id = Some("relay".into());
+                assert!(send.verify(s).is_err());
+                s.meta.provider_id = Some("official".into());
+                s.acp = Some(AcpClient::test_stub(true));
+                assert!(send.verify(s).is_err());
+                s.acp = Some(client);
+                s.meta.agent_session_id = Some("agent-b".into());
+                assert!(send.verify(s).is_err());
+                s.meta.agent_session_id = Some("agent-a".into());
+                send.verify(s).unwrap();
+                manager.cancel_fast_send("a");
+                assert!(send.verify(s).unwrap_err().starts_with("TURN_CANCELLED"));
+                assert!(!s.prompt_in_flight);
+                assert_eq!(s.fsm.state(), SessionState::Ready);
+            })
+            .unwrap();
+        drop(send);
+        assert!(manager.pending_fast_sends.lock().is_empty());
+        manager.sweep_finished_background_to_parked();
+        assert!(manager.parked.lock().contains_key("a"));
+    }
+
     fn seed_official_and_custom(mgr: &SessionManager, custom_is_live: bool) {
         let official = ready_session("sess-a", "proc-a", "agent-a", "official");
         let custom = ready_session("sess-b", "proc-b", "agent-b", "relay-b");

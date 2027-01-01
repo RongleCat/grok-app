@@ -558,8 +558,14 @@ impl SessionManager {
             return Ok(());
         }
 
-        // Busy (incl. open tools while FSM Ready) → background, never park/reclaim.
-        if Self::live_session_is_busy(s) {
+        // A speed check releases connect_lock while the agent replies. Keep
+        // its live binding reachable, even though no turn has started yet.
+        if Self::live_session_is_busy(s)
+            || self
+                .pending_fast_sends
+                .lock()
+                .contains_key(&s.app_session_id)
+        {
             let Some(live) = guard.take() else {
                 return Ok(());
             };
@@ -707,6 +713,7 @@ impl SessionManager {
         let mut bg = self.background.lock();
         let ready = bg.get(app_session_id).is_some_and(|s| {
             matches!(s.fsm.state(), SessionState::Ready)
+                && !self.pending_fast_sends.lock().contains_key(app_session_id)
                 && !s.prompt_in_flight
                 && s.streaming_message_id.is_none()
                 && s.open_tool_ids.is_empty()

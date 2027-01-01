@@ -46,6 +46,7 @@ fn auto_only() -> AvailableModelsResult {
             label: "Auto".into(),
             is_default: true,
             source: "official".into(),
+            supports_fast: None,
             reasoning_efforts: vec![],
             context_window: None,
             context_windows: vec![],
@@ -89,6 +90,7 @@ fn parse_state(result: &Value) -> Option<AvailableModelsResult> {
                 .into(),
             is_default: false,
             source: "official".into(),
+            supports_fast: acp_client::supports_fast_model(row).then_some(true),
             reasoning_efforts: parse_reasoning_efforts(&body),
             context_window: meta["totalContextTokens"].as_u64().filter(|n| *n > 0),
             context_windows: parse_context_windows(&body),
@@ -248,6 +250,20 @@ mod tests {
         assert_eq!(result.models[0].label, "Auto");
         assert!(result.models[0].context_window.is_none());
         assert!(result.models[0].reasoning_efforts.is_empty());
+    }
+
+    #[test]
+    fn only_live_boolean_fast_models_expose_the_wire_flag() {
+        let result = parse_state(&json!({"_meta":{"modelState":{"availableModels":[
+            {"modelId":"default"},{"modelId":"grok-4.7","_meta":{"modelOptions":[
+                {"id":"fast","kind":"boolean","values":[{"value":"true"},{"value":"false"}]}
+            ]}},{"modelId":"custom-name-fast"}
+        ]}}}))
+        .unwrap();
+        let rows = json!(result.models);
+        assert_eq!(rows[1]["supportsFast"], true);
+        assert!(rows[0].get("supportsFast").is_none());
+        assert!(rows[2].get("supportsFast").is_none());
     }
 
     #[test]

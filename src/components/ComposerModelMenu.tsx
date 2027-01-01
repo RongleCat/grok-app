@@ -15,6 +15,10 @@ import {
   type ReactNode,
 } from "react";
 import { ComposerModelChoices } from "./ComposerModelChoices";
+import type { AccountProfile } from "@/lib/api/account";
+import type { FastModeControl } from "@/hooks/useComposerFastMode";
+import { useVisibleOfficialModels } from "@/hooks/useOfficialModelVisibility";
+import { UiSwitch } from "./settings/shared";
 import { isComposerImeKeydown } from "@/lib/composerSendKey";
 import { createPortal } from "react-dom";
 import {
@@ -279,6 +283,8 @@ function MenuShell({
 /* ---------- Model + effort ---------- */
 
 export interface ComposerModelMenuProps {
+  accountProfile?: AccountProfile | null;
+  fastMode?: FastModeControl;
   modelId: string;
   effort: string;
   /** Live selectable models only (from Host catalog). */
@@ -317,6 +323,8 @@ export interface ComposerModelMenuProps {
     contextWindowOfficialHint: string;
     /** Codex simple-view slider + Advanced toggle. */
     advanced?: string;
+    fast?: string;
+    fastHint?: string;
     effortHint?: string;
     effortFaster?: string;
     effortSmarter?: string;
@@ -500,6 +508,8 @@ function EffortStopPicker({
 }
 
 export function ComposerModelMenu({
+  accountProfile,
+  fastMode,
   modelId,
   effort,
   models = GROK_BUILD_MODELS,
@@ -563,16 +573,20 @@ export function ComposerModelMenu({
     flyLeave.current = window.setTimeout(() => setHubFlyout(null), 140);
   };
   const modelList = models;
+  const visibleModels = useVisibleOfficialModels(
+    modelList, accountProfile, activeSource === "custom" ? null : modelId,
+  );
   const officialWindowChoices = contextWindowEditable
     ? []
     : selectableContextWindows(findModel(modelId, modelList));
   const groups = buildComposerModelGroups({
-    officialModels: modelList,
+    officialModels: visibleModels,
     providers,
     officialGroupTitle: labels.modelGroupOfficial,
   });
   const filteredGroups = filterComposerModelGroups(groups, modelQuery);
   const activeModel = findModel(modelId, modelList);
+  const speed = activeSource === "official" && activeModel?.supportsFast ? fastMode : undefined;
   const effortCatalog =
     activeSource === "custom" && channelEfforts && channelEfforts.length > 0
       ? effortsForModel(null, channelEfforts)
@@ -609,7 +623,7 @@ export function ComposerModelMenu({
     if (bodyH == null) return;
     const id = requestAnimationFrame(() => setBodyH(next));
     return () => cancelAnimationFrame(id);
-  }, [pane, modelMenu.open, bodyH]);
+  }, [pane, modelMenu.open, bodyH, !!speed, showEffort, labels.fastHint]);
 
   useLayoutEffect(() => {
     if (!hubFlyout || pane !== "advanced" || modelMenu.exiting) {
@@ -763,13 +777,15 @@ export function ComposerModelMenu({
   const eLabel = !showEffort ? "" : activeStop
     ? stopLabelFor(activeStop)
     : resolveEffortLabel(effort, effortCatalog, labels);
-  const triggerText = `${modelLabel} ${eLabel}`.trim();
+  const speedLabel = speed?.enabled ? labels.fast : "";
+  const chipText = (label: string) => [modelLabel, label, speedLabel].filter(Boolean).join(" ");
+  const triggerText = chipText(eLabel);
   const advancedLabel = labels.advanced ?? "Advanced";
   const tickLabels = pickerStops.map((s) => stopLabelFor(s));
   const fasterLabel = labels.effortFaster ?? labels.effortLow;
   const smarterLabel = labels.effortSmarter ?? labels.effortHigh;
   const widthCandidates = showEffort && tickLabels.length
-    ? [...new Set(tickLabels.map((label) => `${modelLabel} ${label}`.trim()))]
+    ? [...new Set(tickLabels.map(chipText))]
     : [triggerText];
 
   return (
@@ -793,8 +809,8 @@ export function ComposerModelMenu({
       triggerIcon={<IconBolt size={14} />}
       triggerText={triggerText}
       widthCandidates={widthCandidates}
-      ariaLabel={labels.model}
-      title={!showEffort ? modelLabel : `${labels.model}: ${modelLabel} · ${labels.effort}: ${eLabel}`}
+      ariaLabel={speedLabel ? `${labels.model} · ${speedLabel}` : labels.model}
+      title={speedLabel ? triggerText : !showEffort ? modelLabel : `${labels.model}: ${modelLabel} · ${labels.effort}: ${eLabel}`}
     >
       <div
         style={{
@@ -912,6 +928,24 @@ export function ComposerModelMenu({
                 <IconChevronRight size={14} />
               </span>
             </button>
+            {speed && labels.fast && (
+              <div
+                className="cmm__row cmm__speed"
+                onMouseEnter={() => setHubFlyout(null)}
+                onFocus={() => setHubFlyout(null)}
+              >
+                <span>
+                  {labels.fast}
+                  <small>{labels.fastHint}</small>
+                </span>
+                <UiSwitch
+                  label={[labels.fast, labels.fastHint].filter(Boolean).join(" · ")}
+                  checked={speed.enabled}
+                  disabled={speed.disabled}
+                  onChange={speed.onChange}
+                />
+              </div>
+            )}
             {applyNotes?.model ? (
               <div className="cmm__apply-note" role="note">
                 {applyNotes.model}

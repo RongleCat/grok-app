@@ -49,6 +49,26 @@ impl SessionManager {
         attachments: Option<Vec<MessageAttachmentStored>>,
         session_id: Option<String>,
     ) -> Result<SessionSnapshot, String> {
+        self.send_message_with_fast(app, text, display_text, attachments, session_id, None)
+            .await
+    }
+
+    pub(crate) async fn send_message_with_fast(
+        self: &Arc<Self>,
+        app: AppHandle,
+        text: String,
+        display_text: Option<String>,
+        attachments: Option<Vec<MessageAttachmentStored>>,
+        session_id: Option<String>,
+        fast_mode: Option<crate::acp_client::FastMode>,
+    ) -> Result<SessionSnapshot, String> {
+        let app_sid = session_id
+            .clone()
+            .or_else(|| self.inner.lock().as_ref().map(|s| s.app_session_id.clone()))
+            .ok_or("no active session")?;
+        let mut fast = fast_mode
+            .map(|choice| self.reserve_fast_send(session_id.as_deref(), choice))
+            .transpose()?;
         let text = text.trim().to_string();
         // Journal stores UI form when provided (skill / attached-chat tokens).
         // Do not wholesale-trim display: that drops leading/trailing blank lines the user
@@ -83,17 +103,13 @@ impl SessionManager {
 
         // Take this chat's lock first. A slow rewind in A must not hold
         // connect_lock while B is trying to open a turn.
-        let app_sid = session_id
-            .clone()
-            .or_else(|| self.inner.lock().as_ref().map(|s| s.app_session_id.clone()))
-            .ok_or("no active session")?;
         let journal_lock = self.post_turn_journal_lock(&app_sid);
         let journal_guard = journal_lock.lock().await;
         let (goal_cmd, request_text) = detach_current_goal_command(&stripped_text);
 
-        // Serialize against connect for the whole focus + turn-open window, so
-        // the slot cannot move between the target check and `begin_stream`.
-        let Some(_focus_guard) = self
+        // Serialize focus and turn-open with connect. A speed check releases
+        // this lock and verifies the same binding after reacquiring it.
+        let Some(mut focus_guard) = self
             .try_lock_connect(Duration::from_secs(CONNECT_WALL_CLOCK_SECS))
             .await
         else {
@@ -116,7 +132,26 @@ impl SessionManager {
             }
         }
 
+        if fast.is_none() {
+            fast = self.reserve_implicit_standard(&app_sid)?;
+        }
+        if let Some(send) = &mut fast {
+            send.bind()?;
+            // A cached standard send needs no RPC. Keep its original focus
+            // guard so switching chats cannot park it during a needless await.
+            if !send.standard_confirmed() {
+                drop(focus_guard);
+                send.apply().await?;
+                focus_guard = self
+                    .try_lock_connect(Duration::from_secs(5))
+                    .await
+                    .ok_or("FAST_MODE_NOT_APPLIED: session changed while checking speed")?;
+            }
+        }
         let open = self.with_session_mut(&app_sid, |s| {
+            if let Some(send) = &fast {
+                send.verify(s)?;
+            }
             if let Some(target) = session_id.as_deref() {
                 if s.app_session_id != target {
                     return Err(format!(
@@ -254,6 +289,9 @@ impl SessionManager {
                 self.emit_for_session(&app, &app_sid);
                 return Err(e);
             }
+            None if fast.is_some() => {
+                return Err("FAST_MODE_NOT_APPLIED: session binding lost".into());
+            }
             None => {
                 return Err(format!(
                     "{}: chat {app_sid} has no live agent process — reconnect and retry",
@@ -266,7 +304,8 @@ impl SessionManager {
         // side-channel performs network/CLI work (official vision can take
         // minutes). Keeping the guard here used to block every other chat's
         // connect/send path until that preparation completed.
-        drop(_focus_guard);
+        drop(fast);
+        drop(focus_guard);
         // Host side-channels before main model (vision first, then X). Emit tool
         // chips immediately so the UI shows waiting state instead of freezing.
         // Copy is non-technical (no `grok -p` / command lines in chip detail).
@@ -894,6 +933,7 @@ impl SessionManager {
                 .map(|s| s.app_session_id.clone())
                 .ok_or("no active session")?,
         };
+        self.cancel_fast_send(&target);
         // Handshake is not a turn. Stop / Retry must tear it down so the
         // user is not stuck on 连接中 until restart.
         let abort_handshake = self.with_session_mut(&target, |s| {

@@ -452,6 +452,36 @@ describe("composer chip portal pops", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("offers a keyboard-accessible speed switch only on supported official models", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const renderMenu = (source: string, enabled: boolean, supportsFast = true) => (
+      <ComposerModelMenu
+        modelId="grok-4.7"
+        models={[{ id: "grok-4.7", label: "Grok 4.7", supportsFast }]}
+        activeSource={source}
+        effort="high"
+        labels={{ ...modelLabels, advanced: "Advanced", fast: "Fast", fastHint: "May cost more" }}
+        fastMode={{ enabled, disabled: false, onChange }}
+        onEffort={vi.fn()}
+      />
+    );
+    const { rerender } = render(renderMenu("official", false));
+    await user.click(screen.getByRole("button", { name: "Model" }));
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    const toggle = screen.getByRole("switch", { name: /Fast.*May cost more/ });
+    toggle.focus();
+    await user.keyboard(" ");
+    expect(onChange).toHaveBeenCalledWith(true);
+    rerender(renderMenu("official", true));
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("button", { name: "Model · Fast" })).toBeTruthy();
+    rerender(renderMenu("custom", true));
+    expect(screen.queryByRole("switch")).toBeNull();
+    rerender(renderMenu("official", false, false));
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
   it("hides unsupported effort controls for Auto without hiding other choices", async () => {
     const user = userEvent.setup();
     const onModel = vi.fn();
@@ -606,20 +636,7 @@ describe("composer chip portal pops", () => {
         modelId="test-model"
         effort="high"
         labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
+          ...modelLabels,
           advanced: "Advanced",
         }}
         onEffort={vi.fn()}
@@ -664,20 +681,7 @@ describe("composer chip portal pops", () => {
         modelId="grok-4.6"
         effort="high"
         labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
+          ...modelLabels,
           advanced: "Advanced",
         }}
         onModel={onModel}
@@ -802,20 +806,7 @@ describe("composer chip portal pops", () => {
         modelId="test-model"
         effort="high"
         labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
+          ...modelLabels,
           advanced: "Advanced",
         }}
         onEffort={vi.fn()}
@@ -846,20 +837,7 @@ describe("composer chip portal pops", () => {
         contextWindowEditable
         onContextWindow={onContextWindow}
         labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
+          ...modelLabels,
           advanced: "Advanced",
         }}
         onEffort={vi.fn()}
@@ -908,20 +886,7 @@ describe("composer chip portal pops", () => {
         ]}
         onContextWindow={onContextWindow}
         labels={{
-          model: "Model",
-          effort: "Effort",
-          effortHigh: "High",
-          effortMedium: "Medium",
-          effortLow: "Low",
-          modelSearchPlaceholder: "Search models",
-          modelSearchEmpty: "No models",
-          modelGroupOfficial: "Official",
-          contextWindow: "Context window",
-          contextWindowOfficial: "official",
-          contextWindowCustom: "custom",
-          contextWindowPlaceholder: "tokens",
-          contextWindowSave: "Save",
-          contextWindowOfficialHint: "unknown",
+          ...modelLabels,
           advanced: "Advanced",
         }}
         onEffort={vi.fn()}

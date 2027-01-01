@@ -110,9 +110,8 @@ describe("composer column matches chat width", () => {
     expect(accessIdx).toBeGreaterThan(shellIdx);
     expect(app.indexOf("<ComposerModelMenu", modelIdx + 1)).toBe(-1);
     expect(modelMenu).toContain("cmm__stops");
-    expect(modelMenu).toMatch(
-      /const triggerText = `\$\{modelLabel\} \$\{eLabel\}`/,
-    );
+    expect(modelMenu).toContain("[modelLabel, label, speedLabel]");
+    expect(modelMenu).toContain("const triggerText = chipText(eLabel)");
     expect(modelMenu).toContain("pinParent");
     expect(modelMenu).not.toContain('className="cmm--effort"');
     // Opening the panel used to force the trigger shell to 280px, moving

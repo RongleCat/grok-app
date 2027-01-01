@@ -21,6 +21,8 @@ export function catalogOptions(
       source: model.source,
       isDefault: model.isDefault,
       supportsEffort: unified ? !!efforts?.length : undefined,
+      supportsFast: result.origin === "unified-acp" && model.source === "official"
+        && model.id !== "default" && model.supportsFast === true,
       reasoningEfforts: efforts?.length ? efforts : last?.reasoningEfforts,
       contextWindow: model.contextWindow && model.contextWindow > 0
         ? model.contextWindow : last?.contextWindow ?? null,

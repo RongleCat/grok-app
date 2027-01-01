@@ -18,10 +18,12 @@ vi.mock("@/lib/api", () => ({
 
 const ready: SessionSnapshot = { ...IDLE_SNAPSHOT, sessionId: "new-chat", state: "ready" };
 
-function setup() {
+function setup(speedTarget?: ComposerSendHost["speedTarget"]) {
   const host = createSessionConnectHost();
+  host.setLocalError = vi.fn();
   const hostRef = { current: host };
   const claims = host.sendInFlightBySessionRef.current;
+  const effortApplyRef = { current: Promise.resolve() };
   const epochs = host.sendEpochBySessionRef.current;
   const cache = host.messagesBySessionRef.current;
   const viewedKey = () => queueSessionKey(host.viewingSessionIdRef.current);
@@ -44,6 +46,7 @@ function setup() {
     // actual connect host's refs across draft creation, failure and retry.
     const composer: Partial<ComposerSendHost> = {
       ...host,
+      speedTarget,
       ensureConnected,
       sessions: [],
       skillInfos: [],
@@ -53,7 +56,7 @@ function setup() {
       automationSetupDraftRef: { current: false },
       automationSetupSessionsRef: { current: new Set<string>() },
       sendEpochRef: { current: 0 },
-      effortApplyRef: { current: Promise.resolve() },
+      effortApplyRef,
       sendQueueRef: {
         current: { migrateDraft: vi.fn(), enqueue: vi.fn(), releaseFlushHold: vi.fn() },
       },
@@ -83,7 +86,7 @@ function setup() {
   });
   const send = () =>
     result.current.executeSend({ storedDisplay: "hello", att: [], goalMode: false });
-  return { host, claims, epochs, messages, send };
+  return { host, claims, epochs, messages, send, result, effortApplyRef };
 }
 
 describe("first composer send during connection", () => {
@@ -92,6 +95,61 @@ describe("first composer send during connection", () => {
     vi.mocked(api.sessionConnect).mockResolvedValue(ready);
     vi.mocked(api.sessionSend).mockResolvedValue({ ...ready, state: "streaming" });
   });
+
+  it("does not send text to a new chat opened during a pending preference change", async () => {
+    const { host, send, effortApplyRef, messages, claims } = setup();
+    let finish!: () => void;
+    effortApplyRef.current = new Promise<void>((resolve) => { finish = resolve; });
+    await act(async () => {
+      const pending = send();
+      host.viewingSessionIdRef.current = "another-chat";
+      finish();
+      expect(await pending).toBe(false);
+    });
+    expect(claims.size).toBe(0);
+    expect(messages()).toEqual([]);
+    expect(api.sessionConnect).not.toHaveBeenCalled();
+    expect(api.sessionSend).not.toHaveBeenCalled();
+  });
+
+  it("carries an explicit speed through draft creation and a cold reconnect", async () => {
+    const { send, result } = setup({
+      modelId: "grok-4.7",
+      profile: { signedIn: true, userId: "alpha", email: null },
+      source: "official",
+      models: [{ id: "grok-4.7", label: "Grok", supportsFast: true }],
+    });
+    expect(result.current.fastMode?.enabled).toBe(false);
+    act(() => result.current.fastMode!.onChange(true));
+    vi.mocked(api.sessionSend).mockRejectedValueOnce(new Error("CONNECT_FAILED: no live agent process"));
+    await act(async () => { expect(await send()).toBe(true); });
+    expect(api.sessionSend).toHaveBeenCalledTimes(2);
+    for (const call of vi.mocked(api.sessionSend).mock.calls) {
+      expect(call[2]).toBe("new-chat");
+      expect(call[4]).toEqual({ modelId: "grok-4.7", enabled: true });
+    }
+    expect(result.current.fastMode?.enabled).toBe(true);
+  });
+
+  it.each(["FAST_MODE_NOT_APPLIED", "TURN_CANCELLED: FAST_MODE_NOT_APPLIED"])(
+    "restores the unsent draft without a duplicate bubble on %s", async (reason) => {
+      const { send, host, messages, claims } = setup({
+        modelId: "one", source: "official", models: [{ id: "one", label: "One", supportsFast: true }],
+      });
+      vi.mocked(api.sessionSend).mockRejectedValueOnce(new Error(reason));
+      await act(async () => { expect(await send()).toBe(false); });
+      expect(messages()).toEqual([]);
+      expect(claims.size).toBe(0);
+      expect(host.session.state).toBe("ready");
+      expect(api.sessionSend).toHaveBeenCalledTimes(1);
+      expect(api.sessionAutoTitle).not.toHaveBeenCalled();
+      if (reason.startsWith("TURN_CANCELLED")) {
+        expect(host.setLocalError).not.toHaveBeenCalledWith("composer.fastFailed");
+      } else {
+        expect(host.setLocalError).toHaveBeenCalledWith("composer.fastFailed");
+      }
+    },
+  );
 
   it("leaves the draft idle if creation fails before a session id exists", async () => {
     vi.mocked(api.sessionCreate).mockRejectedValueOnce(new Error("creation failed"));

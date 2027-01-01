@@ -74,8 +74,9 @@ pub async fn session_send(
     display_text: Option<String>,
     attachments: Option<Vec<store::MessageAttachmentStored>>,
     session_id: Option<String>,
+    fast_mode: Option<crate::acp_client::FastMode>,
 ) -> Result<SessionSnapshot, String> {
-    mgr.send_message(app, text, display_text, attachments, session_id)
+    mgr.send_message_with_fast(app, text, display_text, attachments, session_id, fast_mode)
         .await
 }
 

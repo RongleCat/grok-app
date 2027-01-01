@@ -17,6 +17,18 @@ describe("live CLI model capabilities", () => {
   it("does not resurrect a fully hidden catalog", () => {
     expect(catalogOptions({ ...result, models: [] }, prior)).toEqual([]);
   });
+  it("only offers speed for an explicit live official capability", () => {
+    const supported = { id: "grok-4.7", label: "Grok", source: "official", supportsFast: true };
+    const models = [
+      supported,
+      { ...supported, id: "default" },
+      { ...supported, source: "custom" },
+      { ...supported, supportsFast: undefined },
+    ];
+    const options = catalogOptions({ ...result, models, origin: "unified-acp" });
+    expect(options.map((m) => m.supportsFast)).toEqual([true, false, false, false]);
+    expect(catalogOptions({ ...result, models }, options)[0].supportsFast).toBe(false);
+  });
   it("retains the live 1.x window on an incomplete disk refresh", () => {
     expect(catalogOptions(result, prior)[0].contextWindow).toBe(500000);
   });

@@ -25,6 +25,8 @@ export interface ModelOption {
   source?: string;
   /** 2.x explicitly reports models without an adjustable reasoning effort. */
   supportsEffort?: boolean;
+  /** Only true when the active 2.x catalog advertises a Fast toggle. */
+  supportsFast?: boolean;
   /** Per-model reasoning efforts from CLI cache; empty/undefined → static fallback. */
   reasoningEfforts?: EffortOption[];
   /** Model context window in tokens (live-merged from `initialize`). Catalog default. */

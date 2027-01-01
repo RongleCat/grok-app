@@ -277,6 +277,7 @@ export interface AvailableModel {
   label: string;
   source: string;
   isDefault?: boolean;
+  supportsFast?: boolean;
   /** Per-model efforts from CLI models_cache; omit/empty → static fallback. */
   reasoningEfforts?: ReasoningEffort[];
   /** Model context window in tokens (live-merged from `initialize` first). */

@@ -23,6 +23,7 @@ mod connect;
 mod control;
 mod events;
 mod events_bg;
+mod fast_mode;
 mod fleet_emit;
 mod fork_trim;
 mod journal;
@@ -109,6 +110,8 @@ pub struct SessionManager {
     /// post-turn reconciliation. Retry sleeps never hold these locks, and one
     /// chat never delays another chat's send.
     pub(super) post_turn_journal_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Stop marks a pending speed check cancelled before the send owns a turn.
+    pub(super) pending_fast_sends: Mutex<HashMap<String, bool>>,
     /// Soft-respawn requested while the session was mid-turn (YOLO off,
     /// effort change, proxy, …). Flushed when the turn becomes idle so
     /// the next process picks up spawn flags (P0-5 / #598).
@@ -139,6 +142,7 @@ impl SessionManager {
             connect_holder: Mutex::new(None),
             connect_lock_busy_ticks: AtomicU32::new(0),
             post_turn_journal_locks: Mutex::new(HashMap::new()),
+            pending_fast_sends: Mutex::new(HashMap::new()),
             pending_soft_respawn: Mutex::new(HashMap::new()),
             pending_context_window: Mutex::new(None),
         }
@@ -146,6 +150,7 @@ impl SessionManager {
 
     /// Drop bookkeeping for a chat that no longer exists in the store.
     pub fn forget_deleted_session(&self, session_id: &str) {
+        self.cancel_fast_send(session_id);
         self.pending_soft_respawn.lock().remove(session_id);
         let kids: Vec<PendingAcpChild> = {
             let mut list = self.pending_children.lock();

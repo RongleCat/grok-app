@@ -268,6 +268,7 @@ pub async fn dispatch(
                 .ok_or_else(|| RpcError::bad_params("text required"))?;
             let display_text = param_string(&params, &["displayText", "display_text"]);
             let attachments = param_attachments(&params);
+            let fast_mode = param_fast_mode(&params)?;
             // Connect-before-send if client names a session that is not focused.
             let target = param_string(&params, &["sessionId", "session_id"]);
             if let Some(sid) = target.clone() {
@@ -286,7 +287,7 @@ pub async fn dispatch(
             // live slot between connect and send. Attachments land on the user
             // journal row so history reloads image/file cards.
             let snap = mgr
-                .send_message(app, text, display_text, attachments, target)
+                .send_message_with_fast(app, text, display_text, attachments, target, fast_mode)
                 .await
                 .map_err(RpcError::host)?;
             Ok(serde_json::to_value(snap).map_err(|e| RpcError::host(e.to_string()))?)
@@ -413,6 +414,32 @@ fn param_string(params: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn param_fast_mode(params: &Value) -> Result<Option<crate::acp_client::FastMode>, RpcError> {
+    params
+        .get("fastMode")
+        .or_else(|| params.get("fast_mode"))
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| RpcError::bad_params("FAST_MODE_NOT_APPLIED: invalid fastMode"))
+        })
+        .transpose()
+}
+
+#[test]
+fn mirror_fast_choice_is_typed_and_optional() {
+    assert!(param_fast_mode(&json!({})).unwrap().is_none());
+    assert!(param_fast_mode(&json!({"fastMode":null}))
+        .unwrap()
+        .is_none());
+    let choice = param_fast_mode(&json!({"fastMode":{"modelId":"m","enabled":false}}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(choice.model_id, "m");
+    assert!(!choice.enabled);
+    assert!(param_fast_mode(&json!({"fastMode":{"modelId":"m","enabled":"false"}})).is_err());
 }
 
 /// Optional file/image cards on `session.send` (camelCase wire shape).

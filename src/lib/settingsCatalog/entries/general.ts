@@ -33,8 +33,12 @@ export const GENERAL_ENTRIES: readonly SettingsEntry[] = [
     tab: "composer",
     anchorId: "settings-anchor-availableModels",
     labelKey: "settings.availableModels",
-    descKeys: ["settings.availableModelsDesc"],
-    keywords: ["models", "model list", "模型", "模型列表", "模型清單", "可用模型"],
+    descKeys: ["settings.availableModelsDesc", "settings.restoreAllModels"],
+    keywords: [
+      "models", "model list", "model visibility", "hide model", "hide models",
+      "show models", "restore models", "模型", "模型列表", "模型清單", "可用模型",
+      "隐藏模型", "隱藏模型", "显示模型", "顯示模型", "恢复全部模型", "恢復全部模型",
+    ],
   },
   {
     id: "general.composerMinRows",

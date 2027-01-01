@@ -18,6 +18,12 @@
 
 1.x Host 同时读取当前会话数据模式的 `GROK_HOME/models_cache.json` 与终端 `~/.grok/models_cache.json`，按有效 RFC3339 `fetched_at` 选择最新的完整目录。有效时间优先于缺失或无效时间；时间相同或两者均未知时保留当前 home 优先。模型、来源和刷新时间来自同一份快照，不合并旧目录，也不重新补齐最新目录已隐藏或移除的模型。损坏、缺失、空 `models` 的缓存跳过；没有可用快照才用静态兜底。最新快照若所有条目都标为隐藏，结果保持空。读取不改写共享配置，不递归扫描历史 `agent-proc` 目录。
 
+## 2.x 快速模式
+
+Grok Build 2.0.31 的速度选项与推理强度独立。输入框的模型菜单在「高级」里仅为明确支持的官方模型显示开关。用户按会话、模型选择，默认关闭，切换模型后恢复标准速度。账号更换和退出应用会清除选择。保留 1.x 的 Fast 模型，不向 2.x 添加旧 ID。自定义通道、Auto 和 CLI 隐藏的条目不提供该开关。
+
+以当前 ACP 进程初始化的 `_meta.modelState.availableModels` 为准。模型 `_meta.modelOptions` 中应有唯一的 `fast` 布尔选项并声明字符串值 `"true"` 和 `"false"`。桌面及镜像发送时，按会话 ID 和模型 ID 核对目标。通过 `session/set_config_option` 设置 `configId: "fast"`，同时核对返回的 `configOptions` 中 model 与 fast 的 currentValue。复用标准速度回执时，进程、会话和模型必须一致。后台任务和旧版客户端没有指定速度时，若当前官方模型支持快速模式，须确认已恢复标准速度。切换会话不打断正在确认的请求。旧版进程完全没有该能力时只允许标准速度。确认失败或期间停止发送，不写入用户消息，不提交推理。
+
 ## 上下文窗口
 
 CLI `models_cache.json` 的 `info.context_window` 是目录默认值（Grok 4.7 / Fast / 4.6 / 4.5 当前为 **256000**）。可选长度在 `info.context_windows`（当前 `[256000, 500000]`）。静态兜底与此相同。`initialize` 的 live 覆盖只改默认值，不抹掉列表。

@@ -116,12 +116,14 @@ export async function sessionSend(
   displayText?: string | null,
   sessionId?: string | null,
   attachments?: { path: string; name: string; isDir?: boolean }[] | null,
+  fastMode?: { modelId: string; enabled: boolean },
 ): Promise<SessionSnapshot> {
   return invoke("session_send", {
     text,
     displayText: displayText ?? null,
     sessionId: sessionId ?? null,
     attachments: attachments?.length ? attachments : null,
+    ...(fastMode && { fastMode }),
   });
 }
 

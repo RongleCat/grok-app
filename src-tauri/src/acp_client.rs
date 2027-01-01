@@ -472,6 +472,7 @@ pub struct AcpClient {
     /// `official` or the custom section id this process was spawned for.
     route_provider_id: String,
     effort: model_config::Effort,
+    fast: fast_mode::FastSettings,
     /// Agent `initialize` advertisement for rewind RPCs.
     /// `None` = unknown (try RPC); `Some(false)` = skip; `Some(true)` = call.
     rewind_supported: ParkingMutex<Option<bool>>,
@@ -576,6 +577,8 @@ impl Default for SpawnOptions {
     }
 }
 
+mod fast_mode;
+pub(crate) use fast_mode::{supports_fast_model, FastMode};
 mod model_config;
 mod prompt_result;
 mod rewind;
@@ -1383,6 +1386,7 @@ impl AcpClient {
             custom_route,
             route_provider_id,
             effort,
+            fast: fast_mode::FastSettings::default(),
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: ssh_alias.clone(),
             wsl_active: wsl_launch.is_some(),
@@ -1490,6 +1494,7 @@ impl AcpClient {
             custom_route: false,
             effort: model_config::Effort::default(),
             route_provider_id: crate::providers::SESSION_PROVIDER_OFFICIAL.to_string(),
+            fast: fast_mode::FastSettings::default(),
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: None,
             wsl_active: false,
@@ -1892,6 +1897,7 @@ impl AcpClient {
         // Stamp per-session so another chat on this process cannot extend
         // (or expire) this turn's grace window.
         let sid = session_update_owner(params);
+        self.fast.on_update(sid.as_deref(), params);
         self.touch_last_update(sid.as_deref(), Instant::now());
         // Multi-session routing: every update notification carries its
         // `sessionId` at params top level (Grok gateway envelope). Stamp the
@@ -2500,6 +2506,7 @@ impl AcpClient {
             custom_route: false,
             effort: model_config::Effort::default(),
             route_provider_id: crate::providers::SESSION_PROVIDER_OFFICIAL.to_string(),
+            fast: fast_mode::FastSettings::default(),
             rewind_supported: ParkingMutex::new(None),
             ssh_alias: None,
             wsl_active: false,
@@ -2582,6 +2589,7 @@ impl AcpClient {
         *self.rewind_supported.lock() = initialize_advertises_rewind(&init);
 
         self.effort.initialize(acp_agent_version, &init);
+        self.fast.initialize(&init);
         // Live per-model context windows are optional on older agents.
         let live_windows = parse_model_context_tokens(&init);
         if !self.custom_route
@@ -2828,6 +2836,7 @@ impl AcpClient {
                             .unwrap_or(rid)
                             .to_string();
                         info!("acp session/load ok sessionId={sid}");
+                        self.fast.observe_config(&sid, &result);
                         *self.agent_session_id.lock() = Some(sid.clone());
                         let model_id = result
                             .pointer("/models/currentModelId")
@@ -2879,6 +2888,7 @@ impl AcpClient {
             })?
             .to_string();
 
+        self.fast.observe_config(&sid, &result);
         *self.agent_session_id.lock() = Some(sid.clone());
         let model_id = result
             .pointer("/models/currentModelId")
@@ -3067,10 +3077,12 @@ impl AcpClient {
         }
         let sid = session_id.to_string();
         let params = model_config::params(&sid, model_id, context_window, effort);
+        self.fast.invalidate(Some(&sid));
         let result = self
             .request("session/set_model", params)
             .await
             .map_err(|e| format!("session/set_model: {e}"))?;
+        self.fast.observe_model(&sid, model_id, &result);
         // Best-effort: some agents echo currentModelId.
         if let Some(mid) = result
             .pointer("/models/currentModelId")
@@ -3194,6 +3206,10 @@ impl AcpClient {
         turn_id: Option<&str>,
     ) -> Result<(), AgentError> {
         self.stopped.store(false, Ordering::SeqCst);
+        // A CLI slash command can alter the current model's options.
+        if text.trim_start().starts_with('/') {
+            self.fast.invalidate(Some(session_id));
+        }
         let turn = turn_id.map(PromptTurn::new);
         self.request_prompt(wire_session_prompt_params(session_id, text), turn.clone())
             .await
