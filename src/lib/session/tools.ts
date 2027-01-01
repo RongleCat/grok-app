@@ -324,13 +324,17 @@ function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null 
   if (!isToolStepMessage(row)) return null;
   const tcid = toolCallIdOf(row);
   if (!tcid) return null;
-  const status = (row.toolStatus || "completed").toLowerCase();
   // Re-parse the journal body early: the persisted `kind` (machine tool name
   // like `read_file` / `enter_plan_mode`) lives here, and `row.toolKind` is
   // empty for history-loaded rows. Without this fallback, replayed tools lost
   // their typed icon/label and collapsed to bare “工具”.
   const raw = (row.content || "").trim();
   const parsed = raw.startsWith("tool_step|") ? parseToolStepContent(raw) : null;
+  // Raw journal rows may carry the outcome only in the header. Assuming
+  // success here turned a refused write into a completed edit on replay.
+  const status = (
+    row.toolStatus?.trim() || parsed?.status.trim() || (row.streaming ? "in_progress" : "completed")
+  ).toLowerCase();
   const toolKind =
     (row.toolKind || "").trim() ||
     (parsed?.kind || "").trim() ||
@@ -350,8 +354,7 @@ function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null 
     if (parsed.input && !input) input = parsed.input;
     if (parsed.output && !output) output = parsed.output;
   }
-  // History rows are terminal — compact before weaving into the assistant.
-  output = maybeCompactToolOutputForMemory(output, false);
+  output = maybeCompactToolOutputForMemory(output, !!row.streaming);
   return toolSegmentFromFields({
     toolCallId: tcid,
     title: toolStepDisplayTitle(row) || row.content || tcid,
@@ -362,7 +365,7 @@ function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null 
     input,
     output,
     meta: row.toolMeta,
-    streaming: false,
+    streaming: !!row.streaming,
     isError: !!row.isError || status === "failed" || status === "error",
     createdAt: row.createdAt,
     completedAt: row.toolCompletedAt,
@@ -864,12 +867,11 @@ export function syncTurnToolsIntoAssistant(
     if (m.role === "user") break;
     if (m.role === "assistant" && i > aIdx) break;
     if (!isToolStepMessage(m)) continue;
-    const tcid =
-      (m.toolCallId || "").trim() ||
-      (m.id.startsWith("tool-") ? m.id.slice(5) : m.id);
+    const tcid = toolCallIdOf(m);
     if (!tcid || have.has(tcid)) continue;
-    const title = toolStepDisplayTitle(m) || m.content || tcid;
-    const fam = hostToolFamilyKey(tcid, m.toolKind, title);
+    const toolSeg = toolSegmentFromMessageRow(m);
+    if (!toolSeg) continue;
+    const fam = hostToolFamilyKey(tcid, toolSeg.toolKind, toolSeg.title);
     // Skip host-family rows already inlined under another toolCallId.
     if (
       fam &&
@@ -881,23 +883,6 @@ export function syncTurnToolsIntoAssistant(
     ) {
       continue;
     }
-    const status = (m.toolStatus || "completed").toLowerCase();
-    const toolSeg = toolSegmentFromFields({
-      toolCallId: tcid,
-      title,
-      toolKind: m.toolKind,
-      status,
-      detail: m.toolDetail,
-      path: m.toolPath,
-      input: m.toolInput,
-      output: m.toolOutput,
-      meta: m.toolMeta,
-      streaming: !!m.streaming,
-      isError: !!m.isError || status === "failed" || status === "error",
-      createdAt: m.createdAt,
-      completedAt: m.toolCompletedAt,
-      fleetHint: m.fleetHint,
-    });
     have.add(tcid);
     if (i < aIdx) pre.push(toolSeg);
     else post.push(toolSeg);
@@ -1190,7 +1175,7 @@ export function isFailedToolStepMessage(m: ChatMessage): boolean {
   if (m.content?.startsWith("tool_step|")) {
     const p = parseToolStepContent(m.content);
     const s = (p?.status || "").toLowerCase();
-    return s === "failed" || s === "error" || s === "rejected";
+    return s === "failed" || s === "error" || s === "rejected" || s === "denied";
   }
   return false;
 }

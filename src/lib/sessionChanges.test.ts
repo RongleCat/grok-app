@@ -18,7 +18,12 @@ import {
   summarizeSessionChanges,
   type SessionFileChange,
 } from "./sessionChanges";
-import type { ChatMessage } from "./session";
+import {
+  isFailedToolStepMessage,
+  syncTurnToolsIntoAssistant,
+  weaveToolsIntoAssistantSegments,
+  type ChatMessage,
+} from "./session";
 
 describe("normalizePath", () => {
   it("unifies separators and strips trailing slash", () => {
@@ -284,6 +289,33 @@ describe("mergeSessionChange", () => {
 });
 
 describe("sessionChangesFromMessages", () => {
+  it.each(["denied", "rejected", "failed", "cancelled", "in_progress", "completed"])(
+    "keeps raw %s writes consistent before and after timeline projection",
+    (status) => {
+      const row: ChatMessage = {
+        id: "tool-w",
+        role: "tool",
+        content: `tool_step|${status}|write|Write\ninput:C:\\repo\\新建 文件.md`,
+      };
+      const messages: ChatMessage[] = [
+        { id: "u", role: "user", content: "edit" },
+        row,
+        { id: "a", role: "assistant", content: "done" },
+      ];
+      const expected = status === "completed" ? ["C:/repo/新建 文件.md"] : [];
+      for (const result of [
+        weaveToolsIntoAssistantSegments(messages),
+        syncTurnToolsIntoAssistant(messages, 2),
+      ]) {
+        expect(result[2]?.segments).toContainEqual(expect.objectContaining({
+          kind: "tool", status, toolKind: "write",
+        }));
+        expect(sessionChangesFromMessages(result).map((c) => c.path)).toEqual(expected);
+      }
+      expect(isFailedToolStepMessage(row)).toBe(["denied", "rejected", "failed"].includes(status));
+    },
+  );
+
   it("replays completed paths from input but ignores failed attempts", () => {
     expect(sessionChangesFromMessages([
       { id: "tool-1", role: "tool", content: "tool_step|denied|write|Write\ninput:denied.ts" },
