@@ -50,8 +50,9 @@ def focus_test_turn(platform, inspect_view, stream, turns):
 
 
 class RuntimeModel:
-    def __init__(self, project, relative=False, stream=False, focus_turn=None):
+    def __init__(self, project, relative=False, stream=False, focus_turn=None, large_output=False):
         self.stream = stream
+        self.large_output = large_output
         self.focus_turn = focus_turn
         if relative:
             project = Path(".")
@@ -110,6 +111,8 @@ class RuntimeModel:
             action = self.actions[self.step]
             self.step += 1
             return [(f"call_{self.call_offset + self.step}", *action)], None
+        if self.large_output:
+            return [], self.build_log(self.turns[-1])
         if self.stream and self.turns[-1] % 5 == 0:
             return [], self.rich_reply(self.turns[-1])
         return [], f"Round {self.turns[-1]} ready\n\n- **Desktop**\n- `local`\n"
@@ -122,7 +125,23 @@ class RuntimeModel:
                 f"| 模块 | 状态 | 记录 |\n| --- | --- | ---: |\n{table}\n"
                 f"```ts\nexport const turn = {turn};\n```\n\nEnd {turn}")
 
+    @staticmethod
+    def build_log(turn):
+        # The API previews the first 2000 characters. Keep the viewport's
+        # marker at the very end so a partially streamed row cannot pass.
+        lines = "".join(
+            f"12:{i // 60:02}:{i % 60:02}.{(i * 17) % 1000:03} INFO build[{turn:03}] worker={i % 8} "
+            f"target=packages/module-{i % 32:02}/src/component-{i:04}.tsx "
+            f"status=passed cache={'hit' if i % 3 else 'miss'} duration_ms={i % 800:03} "
+            f"chunks={1 + i % 12:02} output_bytes={turn * 500 + i:06}\n"
+            for i in range(640))
+        return f"Round {turn} build log\n\n### 检查结果\n\n```text\n{lines}```\n\nRound {turn} ready"
+
     def stream_chunks(self, text):
+        if self.large_output and text.startswith("Round "):
+            for start in range(0, len(text), 1024):
+                yield text[start:start + 1024], .015
+            return
         if not self.stream or not text.startswith("Round ") or "**检查结果**" not in text:
             yield text, 0
             return
@@ -138,6 +157,10 @@ class RuntimeModel:
         if len(replies) != len(self.turns):
             raise RuntimeError("Missing or duplicated assistant replies in journal")
         for turn, text in zip(self.turns, replies):
+            if self.large_output:
+                if text != self.build_log(turn):
+                    raise RuntimeError(f"Incomplete or misplaced build log on turn {turn}")
+                continue
             if (not text.startswith(f"Round {turn} ready")
                     or (turn % 5 == 0 and text != self.rich_reply(turn))):
                 raise RuntimeError(f"Incomplete or misplaced streamed reply on turn {turn}")
@@ -283,16 +306,17 @@ def seed_large_history(app, sid):
     return rows
 
 
-def check_large_history(app, sid, seed, turns):
-    rows = journal_rows(app, sid)
-    if rows[:len(seed)] != seed:
-        raise RuntimeError("Persisted history changed during the soak")
+def journal_transfers(app):
     stats = [tuple(map(int, line.split())) for line in
              (app / "journal-stats").read_text(encoding="ascii").splitlines()]
     # Older debug hosts report only the transfer type and row count.
     if any(len(row) not in (2, 6) for row in stats):
         raise RuntimeError("Malformed journal transfer stats")
-    full = sum(1 for delta, n, *_ in stats if not delta and n >= len(seed))
+    return stats
+
+
+def check_transfers(stats, min_rows, limit):
+    full = sum(1 for delta, n, *_ in stats if not delta and n >= min_rows)
     tails = sum(1 for delta, n, *_ in stats if delta and n > 0)
     transferred = sum(n for _, n, *_ in stats)
     print(f"Journal repair: full={full} appends={tails} transferred_rows={transferred}", flush=True)
@@ -302,9 +326,26 @@ def check_large_history(app, sid, seed, turns):
               f"append_after={sum(row[3] for row in details)} "
               f"boundary={sum(row[4] for row in details)} "
               f"max_host_read_ms={max(row[5] for row in details)}", flush=True)
-    if not full or not tails or transferred >= len(seed) * turns // 2:
+    if not full or not tails or transferred >= limit:
         raise RuntimeError("Missing journal reads or repeated full-history transfers")
+
+
+def check_large_history(app, sid, seed, turns):
+    rows = journal_rows(app, sid)
+    if rows[:len(seed)] != seed:
+        raise RuntimeError("Persisted history changed during the soak")
+    check_transfers(journal_transfers(app), len(seed), len(seed) * turns // 2)
     print("PASS history preserved and new turns repaired incrementally")
+
+
+def check_large_output(app, turns, checkpoint):
+    stats = journal_transfers(app)
+    # Two new rows per turn. Full reads at every turn transfer at least
+    # 2 + 4 + ... + 2N rows. Also require a real append above 8 MiB.
+    check_transfers(stats, 1, turns * (turns + 1) // 2)
+    if not any(delta and rows > 0 for delta, rows, *_ in stats[checkpoint:]):
+        raise RuntimeError("No incremental repair after the journal exceeded 8 MiB")
+    print("PASS large streamed replies repaired incrementally above 8 MiB")
 
 
 def check_profile(app):
@@ -701,6 +742,9 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
     start = time.monotonic()
     print(f"Desktop first turn submit at {start - startup:.1f}s", flush=True)
     missing = []
+    inspect_turns = {1, turns // 2, model.focus_turn, turns}
+    if model.large_output:
+        inspect_turns.update((turns // 4, turns * 3 // 4, turns - 10))
     for turn in range(1, turns + 1):
         check_alive(child)
         data = {"prompt": f"Desktop-loop-{turn}", "idempotencyKey": f"desktop-{turn}"}
@@ -714,6 +758,7 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
             raise RuntimeError("Idempotency mismatch")
         deadline = time.monotonic() + 90
         check_focus = turn == model.focus_turn
+        preview = f"Round {turn} build log" if model.large_output else f"Round {turn} ready"
         while True:
             time.sleep(.25)
             check_alive(child)
@@ -739,7 +784,7 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                     str(state.get("lastAssistantMessage")).startswith(f"Round {turn} ready")):
                 check_focus_stream(app, turn, call)
                 check_focus = False
-            if state["status"] == "idle" and f"Round {turn} ready" in str(state.get("lastAssistantMessage")):
+            if state["status"] == "idle" and preview in str(state.get("lastAssistantMessage")):
                 if check_focus:
                     raise RuntimeError("Missed the streaming window for focus checks")
                 if policy == "ask":
@@ -752,13 +797,19 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                 print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
             else:
                 print("PASS reused call_3 and call_4, CLI readbacks and all three files agree", flush=True)
-        if inspect_view and turn in (1, turns // 2, model.focus_turn, turns):
+        if inspect_view and turn in inspect_turns:
             try:
-                inspect_transcript(app, turn)
+                inspect_transcript(app, turn, timeout=20 if model.large_output else 8)
             except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                 detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
                 print(f"Desktop transcript check failed on turn {turn}: {detail}", flush=True)
                 missing.append(turn)
+        if model.large_output and turn == turns - 10:
+            size = (app / "sessions" / sid / "messages.json").stat().st_size
+            if size <= 8 * 1024 * 1024:
+                raise RuntimeError("Large output did not cross the 8 MiB replay limit")
+            checkpoint = len(journal_transfers(app))
+            print(f"Large output: {size} bytes on disk at turn {turn}, transfers={checkpoint}", flush=True)
         if turn % 25 == 0 or turn == turns:
             print(f"Turns {turn} / {turns}, elapsed {time.monotonic() - start:.1f}s", flush=True)
         time.sleep(.25)
@@ -766,7 +817,14 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
         raise RuntimeError("Lost or duplicate inference")
     time.sleep(10)
     check_alive(child)
-    if model.stream:
+    if model.large_output:
+        rows = journal_rows(app, sid)
+        model.check_replies(rows)
+        size = sum(len(r["content"].encode()) for r in rows
+                   if r.get("role") == "assistant" and r["content"].strip().startswith("Round "))
+        print(f"PASS {turns} streamed build logs, verified {size} reply bytes", flush=True)
+        check_large_output(app, turns, checkpoint)
+    elif model.stream:
         model.check_replies(journal_rows(app, sid))
         print(f"PASS {turns // 5} streamed Markdown replies of 16 chunks each, full journal bodies")
     if model.reuse_calls:
@@ -783,8 +841,11 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
     return missing
 
 
-def summarize(root, expected_version=None):
-    with next(root.glob("grok-wv2-*.csv")).open(encoding="utf-8-sig") as f:
+def summarize(root, expected_version=None, *, browser_limit_mib=None):
+    report = next(root.glob("grok-wv2-*.csv"), None)
+    if report is None:
+        raise RuntimeError("Missing WebView2 sampler report")
+    with report.open(encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
 
     # Recovery can leave the desktop and test session alive after an OOM.
@@ -835,6 +896,9 @@ def summarize(root, expected_version=None):
         mib = [v / 1048576 for v in samples.values()]
         print(f"{role}: {len(samples)} samples, {len(pids)} processes, {sorted(versions)}; "
               f"private MiB first={mib[0]:.1f} max={max(mib):.1f} last={mib[-1]:.1f}")
+    if browser_limit_mib is not None and any(
+            max(series.values()) >= browser_limit_mib for series, _ in browsers.values()):
+        raise RuntimeError(f"Browser private memory reached the {browser_limit_mib} MiB test limit")
 
 
 def run(args, root, policy):
@@ -847,7 +911,8 @@ def run(args, root, policy):
     sid = str(uuid.uuid4())
     focus_turn = focus_test_turn(os.name, args.inspect_transcript, args.stream, args.turns)
     model = (ConcurrentModel(project, sid) if args.concurrent_pairs else
-             RuntimeModel(project, relative=args.project_writes, stream=args.stream, focus_turn=focus_turn))
+             RuntimeModel(project, relative=args.project_writes, stream=args.stream, focus_turn=focus_turn,
+                          large_output=args.large_output))
     with (responses_relay(model) if args.project_writes else HARNESS["relay"](project, model)) as server:
         env = prepare(root, app, args.cli, sid, server.server_port,
                       project=project if args.project_writes else None, policy=policy)
@@ -855,6 +920,9 @@ def run(args, root, policy):
             model.seed(app)
         if args.large_history:
             seed = seed_large_history(app, sid)
+        if args.large_output:
+            (app / "journal-stats").touch()
+        if args.large_history or args.large_output:
             env["GROK_APP_TEST_JOURNAL"] = "1"
         if args.fixed_webview2:
             env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = str(Path(args.fixed_webview2[0]).resolve())
@@ -906,10 +974,12 @@ def run(args, root, policy):
                     except subprocess.TimeoutExpired:
                         sampler.kill()
                         sampler.wait()
-        if sampler:
-            if sampler.returncode:
-                raise RuntimeError("WebView2 sampler failed")
-            summarize(root, args.fixed_webview2[1] if args.fixed_webview2 else None)
+                    if sampler.returncode:
+                        raise RuntimeError("WebView2 sampler failed")
+                    # Keep peak diagnostics even when a turn or journal check
+                    # failed before completion. Only the large-output soak has a limit.
+                    summarize(root, args.fixed_webview2[1] if args.fixed_webview2 else None,
+                              browser_limit_mib=1024 if args.large_output else None)
         if missing:
             raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
@@ -940,6 +1010,8 @@ if __name__ == "__main__":
                         help="Send tables and code in 16 timed chunks every fifth turn")
     parser.add_argument("--large-history", action="store_true",
                         help="Seed over 8 MiB and 8192 rows, verify on-disk history and repair transfers")
+    parser.add_argument("--large-output", action="store_true",
+                        help="Stream about 100 KiB of build logs per reply, verify rendering and journal repair")
     parser.add_argument("--inspect-transcript", action="store_true",
                         help="Check rendering with --features desktop-viewport-test. On Windows, "
                              "--stream and at least 10 turns also minimize and restore the test window")
@@ -952,6 +1024,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.large_history and (not args.inspect_transcript or args.turns < 8):
         parser.error("--large-history requires --inspect-transcript and at least eight turns")
+    if args.large_output and (args.large_history or args.stream or not args.inspect_transcript or args.turns < 100):
+        parser.error("--large-output requires --inspect-transcript, >=100 turns and no other stream/history mode")
     if args.concurrent_pairs is not None and (args.concurrent_pairs <= 0 or args.stream or
             args.inspect_transcript or args.fixed_webview2 or args.disable_gpu_compositing):
         parser.error("--concurrent-pairs requires a positive count and no soak options")

@@ -30,6 +30,45 @@ class RuntimeCleanupTest(unittest.TestCase):
 
 
 class LargeJournalTest(unittest.TestCase):
+    def test_build_logs_cross_replay_limit_and_only_expose_the_viewport_marker_at_the_end(self):
+        model = runtime["RuntimeModel"](Path("workspace"), large_output=True)
+        model.step = len(model.actions)
+        rows = []
+        size = 0
+        for turn in range(1, 101):
+            actions, text = model.respond({"messages": [{"role": "user", "content": f"Desktop-loop-{turn}"}]})
+            self.assertFalse(actions)
+            chunks = list(model.stream_chunks(text))
+            self.assertGreater(len(chunks), 90)
+            self.assertTrue(all(0 < len(s) <= 1024 and delay > 0 for s, delay in chunks))
+            self.assertTrue(text.startswith(f"Round {turn} build log"))
+            self.assertNotIn(f"Round {turn} ready", text[:-1])
+            self.assertTrue(text.endswith(f"Round {turn} ready"))
+            size += len(text.encode())
+            if turn == 90:
+                self.assertGreater(size, 8 * 1024 * 1024)
+            rows.append(dict(role="assistant", content="".join(s for s, _ in chunks)))
+        self.assertLess(size, 15 * 1024 * 1024)
+        model.check_replies(rows)
+        rows[90]["content"] = rows[90]["content"].replace("status=passed", "status=failed", 1)
+        with self.assertRaisesRegex(RuntimeError, "build log on turn 91"):
+            model.check_replies(rows)
+
+    def test_build_logs_require_incremental_reads_after_replay_limit(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            app = Path(root)
+            stats = app / "journal-stats"
+            check = runtime["check_large_output"]
+            early = "0 8 0 0 0 12\n" + "1 2 1 1 1 23\n" * 89
+            stats.write_text(early + "1 2 1 1 1 34\n", encoding="ascii")
+            check(app, 100, 90)
+            stats.write_text(early + "1 0\n0 208\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "after the journal exceeded"):
+                check(app, 100, 90)
+            stats.write_text("0 100\n" * 90 + "1 2\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "full-history"):
+                check(app, 100, 90)
+
     def test_requires_preserved_prefix_and_real_appends(self):
         with tempfile.TemporaryDirectory() as root:
             app = Path(root)
@@ -379,7 +418,7 @@ class DesktopRuntimeTest(unittest.TestCase):
                         [350, 1, 1, 700, 5021, 1, 0]):
             self.assertFalse(check(invalid, 350))
 
-    def summarize_browsers(self, browsers, *, expected=None, version="155"):
+    def summarize_browsers(self, browsers, *, expected=None, version="155", limit=None):
         rows = ["Sample,Role,PID,PrivateBytes,FileVersion,StartUtc"]
         for index, instances in enumerate(browsers, start=1):
             rows += [f"{index},app,1,4096,0.2.54,start", f"{index},renderer,2,4096,155,start"]
@@ -388,8 +427,14 @@ class DesktopRuntimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
             root = Path(tmp)
             (root / "grok-wv2-test.csv").write_text("\n".join(rows), encoding="utf-8-sig")
-            summarize(root, expected)
+            summarize(root, expected, browser_limit_mib=limit)
             return output.getvalue()
+
+    def test_large_output_checks_the_peak_of_each_browser_even_if_memory_drops(self):
+        samples = [[(42, "a", 80)], [(42, "a", 1024)], [(42, "a", 90)]]
+        with self.assertRaisesRegex(RuntimeError, "1024 MiB test limit"):
+            self.summarize_browsers(samples, limit=1024)
+        self.summarize_browsers([[(42, "a", 650), (43, "b", 700)]] * 2, limit=1024)
 
     def test_fixed_version_needs_a_live_match(self):
         samples = [[(42, "a", 80)], [(42, "a", 81)]]

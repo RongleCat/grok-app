@@ -154,6 +154,20 @@ jobs:
         run: |
           python -u scripts/test-webview-recovery.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --allow-browser-exit
           if ($LASTEXITCODE -ne 0) { throw 'WebView2 recovery failed' }
+      - name: Check WebView2 private memory and repair during 100 large streamed replies
+        if: ${{ !cancelled() && matrix.suite == 'webview' && (!inputs.compare_155 || steps.fixed.outcome == 'success') && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
+        timeout-minutes: 22
+        shell: pwsh
+        env:
+          FIXED_DIR: ${{ steps.fixed.outputs.path }}
+          FIXED_VERSION: ${{ steps.fixed.outputs.version }}
+        run: |
+          $runtimeArgs = @()
+          if ($env:FIXED_DIR) {
+            $runtimeArgs = @('--fixed-webview2', $env:FIXED_DIR, $env:FIXED_VERSION)
+          }
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 100 --large-output --inspect-transcript --disable-gpu-compositing @runtimeArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Large streamed output soak failed' }
       - name: Run Windows native and real CLI integration tests
         if: ${{ !cancelled() && matrix.suite == 'windows' && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
         shell: pwsh
