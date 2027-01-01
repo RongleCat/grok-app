@@ -29,6 +29,18 @@ New chats in a project inherit that project's multi-root workspace so extra-root
 
 In shared mode, check the selected provider each time a workspace is bound or its agent starts. A named profile in the user's `~/.grok/sandbox.toml` must cover all write roots in its own `read_write` list. Custom providers also require the same profile and grants in the app's agent home. Missing or malformed profiles leave extra folders available for context only. Do not rewrite shared configuration. The process may add its session storage paths only to its private copy. Compare full paths and preserve the case of directory names, including on Windows.
 
+## First send and moving a conversation
+
+Capture the draft provider, model, effort and permission at send time. The Host commits the explicit route in `session_create` before binding the workspace or connecting. A mismatched result stops the send and leaves the draft available for retry. A later selection in another tab belongs to its own draft.
+
+The restore-code fork uses `session_set_project` to keep the parent context for a CLI fork. A user move uses `session_move_to_project` to clear the agent identity. Both paths serialize with connects and reject a running turn or active child before changing folders. A cross-project rebind drops the old checkout and workspace snapshot, keeps the provider and leaves the files in both projects untouched. Use the returned session row when opening it. Late journal writes only advance the activity timestamp.
+
+## Investigating an apparent missing edit
+
+In a session diagnostic export, start with `host/tool_summary.json`. This file contains only the current permission mode, presence of a user turn, and counts for the latest turn. Share this file separately when possible. The full zip includes private conversation text, code, paths and logs. Review those before sharing.
+
+A completed tool step records the CLI result. Verify changes in the actual checkout. A shell command can write files independently, and a missing terminal event leaves a tool unconfirmed. The current permission mode may have changed since the recorded turn.
+
 ## Reopening and navigating a live conversation
 
 Wait for window role, settings and the session index before making the one-time restore decision. A selection or draft that the user started during boot wins. Avoid saving the temporary empty composer before hydration.

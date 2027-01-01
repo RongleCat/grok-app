@@ -109,7 +109,7 @@ export const koDoctor = {
   "doctor.cliUpdate": "CLI 업데이트",
   "doctor.cliUpdateHint": "설정 → 런타임 / 정보와 같은 검사입니다(`grok update --check`, 채널 전환은 설정).",
   "doctor.supportZip": "지원 zip",
-  "doctor.supportZipHint": "마스킹된 Doctor 보고서, 앱/CLI 버전, 최근 로그(비밀 없음). 전체 채팅 저널: 세션 → 진단 패키지 내보내기.",
+  "doctor.supportZipHint": "민감한 정보를 가린 보고서와 버전, 최근 로그가 포함됩니다. 공유 전에 내용을 확인하세요. 전체 대화는 세션 메뉴에서 내보낼 수 있습니다.",
   "doctor.supportZipDone": "지원 zip을 저장했습니다",
   "doctor.supportZipFail": "지원 zip을 만들지 못했습니다",
   "doctor.reset": "앱 데이터 재설정",

@@ -468,6 +468,11 @@ export function DoctorModal({
         ? JSON.stringify(report.raw ?? report, null, 2)
         : null;
       const res = await api.exportSupportBundle(payload);
+      if (res?.cancelled) return;
+      if (!res?.ok || !res.path) {
+        setError(t("doctor.supportZipFail"));
+        return;
+      }
       setStatusMsg(`${t("doctor.supportZipDone")}: ${res.path}`);
     } catch (e) {
       const soft = resolveSupportBundleSoftFail(e);

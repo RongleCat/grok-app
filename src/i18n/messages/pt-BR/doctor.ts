@@ -109,7 +109,7 @@ export const ptBRDoctor = {
   "doctor.cliUpdate": "Atualizações da CLI",
   "doctor.cliUpdateHint": "A mesma verificação de Configurações → Runtime / Sobre (`grok update --check`; troca de canal em Configurações).",
   "doctor.supportZip": "Zip de suporte",
-  "doctor.supportZipHint": "Relatório do Doctor redigido, versões do app/CLI e logs recentes (sem segredos). Diários completos do chat: sessão → Exportar pacote de diagnóstico.",
+  "doctor.supportZipHint": "Inclui o relatório com dados sensíveis ocultos, versões e registros recentes. Revise antes de compartilhar. Exporte a conversa completa pelo menu da sessão.",
   "doctor.supportZipDone": "Zip de suporte salvo",
   "doctor.supportZipFail": "Não foi possível montar o zip de suporte",
   "doctor.reset": "Redefinir dados do app",

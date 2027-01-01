@@ -818,6 +818,7 @@ export function useSessionExportText(opts: {
       showToast(tr("session.exportBundle"), 2500);
       try {
         const res = await api.exportSessionBundle(id);
+        if (res?.cancelled) return;
         if (res?.ok && res.path) {
           showToast(tr("session.exportBundleDone"), 4000);
         } else {
@@ -847,6 +848,7 @@ export function useSessionExportText(opts: {
       }
       try {
         const res = await api.sessionTraceExport(id, { localOnly });
+        if (res?.cancelled) return;
         if (res?.ok && res.path) {
           const row = sessions.find((s) => s.id === id);
           const uploaded = res.uploaded === true;

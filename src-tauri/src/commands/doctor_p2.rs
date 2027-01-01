@@ -63,108 +63,180 @@ pub async fn export_bytes_save(
             .add_filter(&filter, &ext_refs)
             .save_file();
 
-        let Some(path) = dest else {
-            return Ok(serde_json::json!({
-                "ok": false,
-                "cancelled": true,
-                "path": serde_json::Value::Null,
-            }));
-        };
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create parent dir: {e}"))?;
-        }
-        std::fs::write(&path, &bytes).map_err(|e| format!("write file: {e}"))?;
-
-        let path_s = path.display().to_string();
-        let _ = crate::process_util::reveal_in_file_manager(&path);
-
-        Ok(serde_json::json!({
-            "ok": true,
-            "cancelled": false,
-            "path": path_s,
-        }))
+        finish_export(dest, |path| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+            }
+            write_export_atomic(path, |file| std::io::copy(&mut bytes.as_slice(), file))
+        })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Save dialog + reveal. Always runs rfd/copy on a blocking thread so async
-/// commands (export bundle/trace) do not hang on macOS when the dialog needs
-/// main-thread affinity via spawn_blocking.
+/// Keep both dialog and disk I/O off the async runtime. The temporary
+/// archive belongs to this job, including if the caller stops waiting.
 async fn save_and_reveal_file(
-    tmp: std::path::PathBuf,
-    dialog_title: &str,
-    fallback_name: &str,
-    filter_name: &str,
-    extensions: &[&str],
+    tmp: tempfile::TempPath,
+    title: &'static str,
+    name: &str,
+    filter: &'static str,
+    extensions: &'static [&'static str],
 ) -> Result<serde_json::Value, String> {
-    let dialog_title = dialog_title.to_string();
-    let fallback_name = fallback_name.to_string();
-    let filter_name = filter_name.to_string();
-    let extensions: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
-
+    let name = name.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        save_and_reveal_file_blocking(
-            tmp,
-            &dialog_title,
-            &fallback_name,
-            &filter_name,
-            &extensions,
-        )
+        let dest = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(&name)
+            .add_filter(filter, extensions)
+            .save_file();
+        save_temporary_export(tmp, dest)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn save_and_reveal_file_blocking(
-    tmp: std::path::PathBuf,
-    dialog_title: &str,
-    fallback_name: &str,
-    filter_name: &str,
-    extensions: &[String],
+fn save_temporary_export(
+    tmp: tempfile::TempPath,
+    dest: Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value, String> {
-    let suggested = tmp
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(fallback_name)
-        .to_string();
-    let ext_refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
-    let dest = rfd::FileDialog::new()
-        .set_title(dialog_title)
-        .set_file_name(&suggested)
-        .add_filter(filter_name, &ext_refs)
-        .save_file();
+    finish_export(dest, move |path| {
+        write_export_atomic(path, move |out| {
+            std::io::copy(&mut std::fs::File::open(&tmp)?, out)
+        })
+    })
+}
 
-    let final_path = if let Some(dest) = dest {
-        std::fs::copy(&tmp, &dest).map_err(|e| format!("copy archive: {e}"))?;
-        let _ = std::fs::remove_file(&tmp);
-        dest
-    } else {
-        // User cancelled: keep temp zip and still return path so UI can open it.
-        tmp
-    };
-
-    let path_s = final_path.display().to_string();
-    // Cheap metadata only — never read archive contents into the App.
-    let size_bytes = std::fs::metadata(&final_path).ok().map(|m| m.len());
-    // Reveal is best-effort and must never block export/close. Fire-and-forget
-    // via shared helper (correct Windows explorer flags / Linux ShowItems).
-    {
-        let reveal_path = final_path.clone();
-        let _ = std::thread::Builder::new()
-            .name("reveal-export".into())
-            .spawn(move || {
-                let _ = crate::process_util::reveal_in_file_manager(&reveal_path);
-            });
+/// Stage on the destination filesystem. Dropping the temporary file also
+/// cleans up partial copies and failed persists without truncating the target.
+fn write_export_atomic(
+    dest: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<u64>,
+) -> Result<u64, String> {
+    let parent = dest.parent().ok_or("missing export directory")?;
+    let mut staging =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("create export: {e}"))?;
+    let size = write(staging.as_file_mut()).map_err(|e| format!("write export: {e}"))?;
+    if size == 0 {
+        return Err("export payload is empty".into());
     }
+    staging
+        .as_file()
+        .sync_all()
+        .map_err(|e| format!("sync export: {e}"))?;
+    staging
+        .persist(dest)
+        .map_err(|e| format!("save export: {}", e.error))?;
+    Ok(size)
+}
+
+/// Defer all side effects, including running a potentially uploading CLI,
+/// until the user accepts the destination. Reveal only a committed file.
+fn finish_export(
+    dest: Option<std::path::PathBuf>,
+    save: impl FnOnce(&std::path::Path) -> Result<u64, String>,
+) -> Result<serde_json::Value, String> {
+    let Some(path) = dest else {
+        return Ok(serde_json::json!({ "ok": false, "cancelled": true, "path": null }));
+    };
+    let size = save(&path)?;
+    let path_s = path.display().to_string();
+    let _ = std::thread::Builder::new()
+        .name("reveal-export".into())
+        .spawn(move || {
+            let _ = crate::process_util::reveal_in_file_manager(&path);
+        });
 
     Ok(serde_json::json!({
         "ok": true,
+        "cancelled": false,
         "path": path_s,
-        "sizeBytes": size_bytes,
+        "sizeBytes": size,
     }))
+}
+
+#[cfg(test)]
+mod export_save_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn cancelled_export_drops_its_source_and_skips_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let source = tmp.to_path_buf();
+        let result = save_temporary_export(tmp, None).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"ok": false, "cancelled": true, "path": null})
+        );
+        assert!(!source.exists());
+        let trace = finish_export(None, |_| panic!("must not start the CLI")).unwrap();
+        assert_eq!(trace, result);
+    }
+
+    #[test]
+    fn partial_or_empty_export_preserves_the_existing_file_and_removes_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("archive.zip");
+        fs::write(&dest, "original").unwrap();
+        assert!(write_export_atomic(&dest, |out| {
+            out.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .is_err());
+        assert!(write_export_atomic(&dest, |_| Ok(0)).is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_persist_removes_both_owned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("directory");
+        fs::create_dir(&dest).unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        file.write_all(b"diagnostic data").unwrap();
+        assert!(save_temporary_export(file.into_temp_path(), Some(dest.clone())).is_err());
+        assert!(dest.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn trace_prefers_the_requested_archive_and_never_removes_cli_fallbacks() {
+        let user = tempfile::tempdir().unwrap();
+        let existing = user.path().join("existing.tar.gz");
+        let dest = user.path().join("saved.tar.gz");
+        fs::write(&existing, b"external").unwrap();
+        let response = serde_json::json!({ "local_path": existing });
+        let dir = cli_export_workspace().unwrap();
+        let requested = dir.path().join("trace.tar.gz");
+        let missing = serde_json::json!({ "remote_url": "private-value" });
+        let error = copy_trace_archive(&requested, Some(&missing), &dest).unwrap_err();
+        assert!(!error.contains("private-value"));
+        assert!(!dest.exists());
+        assert_eq!(
+            copy_trace_archive(&requested, Some(&response), &existing).unwrap(),
+            8
+        );
+        assert_eq!(
+            copy_trace_archive(&requested, Some(&response), &dest).unwrap(),
+            8
+        );
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "external");
+        fs::write(&requested, b"owned").unwrap();
+        assert_eq!(
+            copy_trace_archive(&requested, Some(&response), &dest).unwrap(),
+            5
+        );
+        drop(dir);
+        assert!(!requested.exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "owned");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "external");
+    }
 }
 
 /// Wipe App data under the data root (sessions, projects, settings).

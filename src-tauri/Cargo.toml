@@ -71,6 +71,8 @@ hex = "0.4"
 rfd = "0.15"
 window-vibrancy = "0.6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+regex = "1"
 # OS secret store: macOS Keychain / Windows Credential Manager / Linux Secret Service.
 # No default features — enable platform stores explicitly; file fallback lives in secrets.rs.
 keyring = { version = "3.6", features = [

@@ -264,3 +264,227 @@ fn session_bundle_includes_messages_without_secrets() {
     std::env::remove_var("GROK_APP_HOME");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn support_log_tail_can_start_inside_a_multibyte_character() {
+    let path = std::env::temp_dir().join(format!("grok-app-tail-{}.log", uuid::Uuid::new_v4()));
+    let text = "旧的记录\n最近一条\n";
+    fs::write(&path, text).unwrap();
+    let tail = read_capped_text(&path, text.len() as u64 - 1);
+    fs::remove_file(path).unwrap();
+    let tail = tail.unwrap();
+    assert!(tail.ends_with("最近一条\n"));
+    assert!(!tail.contains('�'));
+}
+
+#[test]
+fn support_zip_keeps_valid_json_and_redacts_the_decoded_payload() {
+    let _guard = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grok-app-bundle-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(
+        root.join("settings.json"),
+        r#"{"sessionDataMode":"independent","proxyUrl":"http://user:samplePW@proxy.test"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("logs/app.log"),
+        "标记\nAuthorization: Bearer sampleBearer.token.123\n记录  完毕\n",
+    )
+    .unwrap();
+    let previous = std::env::var_os("GROK_APP_HOME");
+    std::env::set_var("GROK_APP_HOME", &root);
+    let written = write_support_bundle(
+        r#"{"checks":[{"apiKey":"sampleKey","message":"two  spaces","nested":"sk-proj-sample-000111222333444555"}]}"#,
+        None,
+    );
+    match previous {
+        Some(value) => std::env::set_var("GROK_APP_HOME", value),
+        None => std::env::remove_var("GROK_APP_HOME"),
+    }
+    fs::remove_dir_all(root).unwrap();
+    let path = written.unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    for index in 0..ar.len() {
+        let mut entry = ar.by_index(index).unwrap();
+        let mut raw = String::new();
+        entry.read_to_string(&mut raw).unwrap();
+        for private in [
+            "sampleKey",
+            "samplePW",
+            "sampleBearer",
+            "000111222333444555",
+        ] {
+            assert!(!raw.contains(private), "credential in {}", entry.name());
+        }
+        if entry.name().ends_with(".json") {
+            let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if entry.name() == "doctor.json" {
+                assert_eq!(data["checks"][0]["message"], "two  spaces");
+            }
+        }
+        if entry.name() == "logs/app.log" {
+            assert!(raw.starts_with("标记\n"));
+            assert!(raw.ends_with("记录  完毕\n"));
+        }
+    }
+}
+
+#[test]
+fn oversized_unicode_timeline_keeps_whole_signals_and_cleans_tempfiles() {
+    let _guard = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut bundle = Bundle::with_redactor(Redactor::default()).unwrap();
+    let other = Bundle::with_redactor(Redactor::default())
+        .unwrap()
+        .finish()
+        .unwrap();
+    let abandoned = other.to_path_buf();
+    let row = serde_json::json!({"kind":"timeout","title":"超时".repeat(4000)});
+    let mut input = serde_json::json!({"kind":"stall_timeline","signals":vec![row;18]}).to_string();
+    while input.is_char_boundary(MAX_STALL_TIMELINE_BYTES) {
+        input.insert(0, ' ');
+    }
+    bundle.timeline(&input).unwrap();
+    let path = bundle.finish().unwrap();
+    let saved = path.to_path_buf();
+    assert_ne!(abandoned, saved);
+    drop(other);
+    assert!(!abandoned.exists());
+    {
+        let mut ar = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let entry = ar.by_name("stall-timeline.json").unwrap();
+        assert!(entry.size() as usize <= MAX_STALL_TIMELINE_BYTES);
+        let result: serde_json::Value = serde_json::from_reader(entry).unwrap();
+        assert_eq!(result["truncated"], true);
+        let kept = result["signals"].as_array().unwrap().len();
+        assert!((1..18).contains(&kept));
+        assert_eq!(result["count"], kept);
+    }
+    drop(path);
+    assert!(!saved.exists());
+}
+
+#[test]
+fn agent_trail_skips_links_and_masks_complete_jsonl_records() {
+    let _guard = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("trail");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("token.txt"), "private").unwrap();
+    fs::write(
+        dir.join("events.jsonl"),
+        "{\"n\":1,\"access_token\":\"private\"}\n{\"n\":2}\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(temp.path(), dir.join("linked")).unwrap();
+        std::os::unix::fs::symlink(dir.join("token.txt"), dir.join("other.log")).unwrap();
+        fs::write(dir.join("..\\outside.txt"), "private").unwrap();
+    }
+    let mut bundle = Bundle::with_redactor(Redactor::default()).unwrap();
+    append_agent_session_files(&mut bundle, &dir).unwrap();
+    let path = bundle.finish().unwrap();
+    let mut ar = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(ar.len(), 1);
+    let mut raw = String::new();
+    ar.by_name("agent/events.jsonl")
+        .unwrap()
+        .read_to_string(&mut raw)
+        .unwrap();
+    assert!(!raw.contains("private"));
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows[0]["n"], 1);
+    assert_eq!(rows[1]["n"], 2);
+}
+
+#[test]
+fn only_current_turn_tool_outcomes_enter_the_content_free_summary() {
+    let entry = |role: &str, body: &str| store::ChatMessageStored {
+        id: "private_id".into(),
+        role: role.into(),
+        content: body.into(),
+        created_at: chrono::Utc::now(),
+        thought: None,
+        is_error: false,
+        attachments: None,
+        marker: (role == "tool").then(|| "tool_step".to_string()),
+    };
+    let messages = [
+        entry("user", "old private prompt"),
+        entry("tool", "tool_step|completed|Write|private.txt"),
+        entry("user", "private prompt"),
+        entry("assistant", "tool_step|completed|Write|private.txt"),
+        entry("tool", "tool_step|completed|Read|private/edit.ts"),
+        entry("tool", "tool_step|rejected|Write|private.txt"),
+        entry("tool", "tool_step|failed|Edit|private.txt"),
+        entry("tool", "tool_step|canceled|apply_patch|private.txt"),
+        entry("tool", "tool_step|pending|Write|private.txt"),
+        entry("tool", "tool_step|private|private|private.txt"),
+    ];
+    let summary = tool_summary::last_turn(&messages, "private");
+    assert!(!summary.to_string().contains("private"));
+    assert_eq!(summary["recordedToolSteps"], 6);
+    assert_eq!(
+        summary["recordedEditSteps"],
+        serde_json::json!({
+            "completed":0,"denied":1,"failed":1,"cancelled":1,"unconfirmed":1
+        })
+    );
+}
+
+#[test]
+fn corrupt_journal_snapshot_preserves_the_original_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("messages.json");
+    assert_eq!(journal_snapshot(&path).1, "missing");
+    fs::write(&path, b"\xff[unfinished").unwrap();
+    assert_eq!(journal_snapshot(&path).1, "invalid");
+    assert_eq!(fs::read(&path).unwrap(), b"\xff[unfinished");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn session_trail_stays_below_the_selected_home() {
+    let _guard = crate::paths::APP_HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let previous = std::env::var_os("GROK_APP_HOME");
+    std::env::set_var("GROK_APP_HOME", temp.path());
+    let root = paths::resolve_agent_grok_home("independent").join("sessions");
+    let good = root.join("working").join("valid-id");
+    fs::create_dir_all(&good).unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(outside.join("private-id")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    let lookup = |id: &str| agent_trail_dir(id, None, "independent");
+    let valid = lookup("valid-id");
+    let invalid = [
+        "private-id",
+        "..",
+        r"..\outside",
+        "../outside",
+        outside.to_str().unwrap(),
+    ]
+    .iter()
+    .any(|id| lookup(id).is_some());
+    match previous {
+        Some(value) => std::env::set_var("GROK_APP_HOME", value),
+        None => std::env::remove_var("GROK_APP_HOME"),
+    }
+    assert_eq!(valid, Some(good.canonicalize().unwrap()));
+    assert!(!invalid);
+}

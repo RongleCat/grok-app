@@ -182,8 +182,9 @@ export async function cliDoctorFix(id: string) {
 
 export interface SupportBundleResult {
   ok: boolean;
-  path: string;
-  /** Optional file size in bytes (cheap host `stat` after save). */
+  cancelled?: boolean;
+  path: string | null;
+  /** Bytes copied into the saved file, when reported by the host. */
   sizeBytes?: number;
 }
 

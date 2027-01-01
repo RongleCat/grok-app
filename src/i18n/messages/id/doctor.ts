@@ -109,7 +109,7 @@ export const idDoctor = {
   "doctor.cliUpdate": "Pembaruan CLI",
   "doctor.cliUpdateHint": "Pemeriksaan yang sama dengan Pengaturan → Runtime / Tentang (`grok update --check`; ganti saluran di Pengaturan).",
   "doctor.supportZip": "Zip dukungan",
-  "doctor.supportZipHint": "Laporan Doctor yang disunting, versi aplikasi/CLI, dan log terbaru (tanpa rahasia). Jurnal obrolan penuh: sesi → Ekspor paket diagnostik.",
+  "doctor.supportZipHint": "Berisi laporan dengan data sensitif disamarkan, versi, dan log terbaru. Periksa sebelum dibagikan. Ekspor transkrip lengkap dari menu sesi.",
   "doctor.supportZipDone": "Zip dukungan disimpan",
   "doctor.supportZipFail": "Zip dukungan tidak dapat dibuat",
   "doctor.reset": "Atur ulang data aplikasi",

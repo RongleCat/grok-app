@@ -692,6 +692,11 @@ export function ReliabilityCenterModal({
       });
       // Host builds Doctor when null; UI does not invent a doctor payload.
       const res = await api.exportSupportBundle(null, stallJson);
+      if (res?.cancelled) return;
+      if (!res?.ok || !res.path) {
+        setErrorMsg(t("doctor.supportZipFail"));
+        return;
+      }
       setStatusMsg(`${t("doctor.supportZipDone")}: ${res.path}`);
     } catch (e) {
       const soft = resolveSupportBundleSoftFail(e);
@@ -775,9 +780,14 @@ export function ReliabilityCenterModal({
     setErrorMsg(null);
     try {
       const res = await api.auditLedgerExport(auditExportFilter);
+      if (res?.cancelled) return;
+      if (!res?.ok || !res.path) {
+        setErrorMsg(t("reliability.audit.exportFail"));
+        return;
+      }
       setStatusMsg(
         t("reliability.audit.exportDone", {
-          path: res.path ?? "",
+          path: res.path,
         }),
       );
     } catch (e) {

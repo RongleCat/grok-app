@@ -109,7 +109,7 @@ export const jaDoctor = {
   "doctor.cliUpdate": "CLI の更新",
   "doctor.cliUpdateHint": "設定 → ランタイム / このアプリについて と同じ確認です（`grok update --check`。チャネル切替は設定内）。",
   "doctor.supportZip": "サポート zip",
-  "doctor.supportZipHint": "秘匿済みのドクターレポート、アプリ / CLI バージョン、最近のログ（シークレットなし）。完全なチャット記録は: セッション → 診断パッケージを書き出し。",
+  "doctor.supportZipHint": "機密情報を伏せたレポート、バージョン、最近のログを含みます。共有前に内容をご確認ください。会話全体はセッションメニューから書き出せます。",
   "doctor.supportZipDone": "サポート zip を保存しました",
   "doctor.supportZipFail": "サポート zip を作成できませんでした",
   "doctor.reset": "アプリデータをリセット",

@@ -109,7 +109,7 @@ export const zhTWDoctor = {
   "doctor.cliUpdate": "CLI 更新",
   "doctor.cliUpdateHint": "與設定 → 執行環境 / 關於相同（`grok update --check`；通道切換在設定中）。",
   "doctor.supportZip": "支援包",
-  "doctor.supportZipHint": "脫敏後的 Doctor 報告、應用/CLI 版本與近期日誌（不含金鑰）。完整工作階段紀錄：工作階段 → 匯出完整診斷包。",
+  "doctor.supportZipHint": "診斷包包含已遮蔽敏感資訊的報告、版本和近期記錄。分享前請檢查內容。完整記錄可從對話選單匯出。",
   "doctor.supportZipDone": "支援包已儲存",
   "doctor.supportZipFail": "無法產生支援包",
   "doctor.reset": "重設應用資料",

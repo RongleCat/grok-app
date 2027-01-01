@@ -109,7 +109,7 @@ export const frDoctor = {
   "doctor.cliUpdate": "Mises à jour CLI",
   "doctor.cliUpdateHint": "Même contrôle que Réglages → Exécution / À propos (`grok update --check` ; changement de canal dans Réglages).",
   "doctor.supportZip": "Zip de support",
-  "doctor.supportZipHint": "Rapport Doctor masqué, versions app/CLI et journaux récents (pas de secrets). Journaux de chat complets : session → Exporter le paquet de diagnostic.",
+  "doctor.supportZipHint": "Contient le rapport expurgé, les versions et les journaux récents. Vérifiez le contenu avant de le partager. Exportez la conversation complète depuis le menu de la session.",
   "doctor.supportZipDone": "Zip de support enregistré",
   "doctor.supportZipFail": "Impossible de créer le zip de support",
   "doctor.reset": "Réinitialiser les données de l’app",

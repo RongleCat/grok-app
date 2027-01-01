@@ -109,7 +109,7 @@ export const deDoctor = {
   "doctor.cliUpdate": "CLI-Updates",
   "doctor.cliUpdateHint": "Gleiche Prüfung wie Einstellungen → Runtime / Info (`grok update --check`; Kanalwechsel in den Einstellungen).",
   "doctor.supportZip": "Support-Zip",
-  "doctor.supportZipHint": "Redigierter Doctor-Bericht, App-/CLI-Versionen und letzte Logs (keine Geheimnisse). Volle Chat-Journale: Sitzung → Diagnose-Paket exportieren.",
+  "doctor.supportZipHint": "Enthält den bereinigten Bericht, Versionsangaben und aktuelle Protokolle. Vor dem Teilen prüfen. Den vollständigen Verlauf können Sie im Sitzungsmenü exportieren.",
   "doctor.supportZipDone": "Support-Zip gespeichert",
   "doctor.supportZipFail": "Support-Zip konnte nicht gebaut werden",
   "doctor.reset": "App-Daten zurücksetzen",

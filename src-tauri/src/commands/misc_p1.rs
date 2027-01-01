@@ -1427,25 +1427,21 @@ pub async fn audit_ledger_export(
     filter: Option<crate::audit_ledger::AuditLedgerFilter>,
 ) -> Result<serde_json::Value, String> {
     let filter = filter.unwrap_or_default();
-    let text = tauri::async_runtime::spawn_blocking(move || {
-        crate::audit_ledger::export_redacted_jsonl_filtered(&filter)
-    })
-    .await
-    .map_err(|e| format!("audit_ledger_export: {e}"))?;
-    if text.trim().is_empty() {
-        return Err("audit ledger is empty".into());
-    }
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let name = format!("grok-app-audit-ledger-{stamp}.jsonl");
-    let tmp_dir = std::env::temp_dir();
-    let tmp = tmp_dir.join(&name);
-    tauri::async_runtime::spawn_blocking({
-        let tmp = tmp.clone();
-        let text = text.clone();
-        move || std::fs::write(&tmp, text).map_err(|e| format!("write temp: {e}"))
+    let tmp = tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        let text = crate::audit_ledger::export_redacted_jsonl_filtered(&filter);
+        if text.trim().is_empty() {
+            return Err("audit ledger is empty".to_string());
+        }
+        let mut file = tempfile::NamedTempFile::new().map_err(|e| format!("create temp: {e}"))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("write temp: {e}"))?;
+        Ok(file.into_temp_path())
     })
     .await
     .map_err(|e| format!("audit_ledger_export: {e}"))??;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let name = format!("grok-app-audit-ledger-{stamp}.jsonl");
 
     save_and_reveal_file(
         tmp,

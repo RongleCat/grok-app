@@ -109,7 +109,7 @@ export const zhDoctor = {
   "doctor.cliUpdate": "CLI 更新",
   "doctor.cliUpdateHint": "与设置 → 运行环境 / 关于相同（`grok update --check`；通道切换在设置中）。",
   "doctor.supportZip": "支持包",
-  "doctor.supportZipHint": "脱敏后的 Doctor 报告、应用/CLI 版本与近期日志（不含密钥）。完整会话记录：会话 → 导出完整诊断包。",
+  "doctor.supportZipHint": "诊断包包含脱敏报告、版本和近期日志。分享前请检查内容。完整记录可从会话菜单导出。",
   "doctor.supportZipDone": "支持包已保存",
   "doctor.supportZipFail": "无法生成支持包",
   "doctor.reset": "重置应用数据",

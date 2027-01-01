@@ -109,7 +109,7 @@ export const enDoctor = {
   "doctor.cliUpdate": "CLI updates",
   "doctor.cliUpdateHint": "Same check as Settings → Runtime / About (`grok update --check`; channel switch in Settings).",
   "doctor.supportZip": "Support zip",
-  "doctor.supportZipHint": "Redacted Doctor report, app/CLI versions, and recent logs (no secrets). Full chat journals: session → Export diagnostic package.",
+  "doctor.supportZipHint": "Includes the redacted report, versions and recent logs. Review before sharing. Export the full transcript from the session menu.",
   "doctor.supportZipDone": "Support zip saved",
   "doctor.supportZipFail": "Could not build support zip",
   "doctor.reset": "Reset app data",

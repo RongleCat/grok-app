@@ -109,7 +109,7 @@ export const itDoctor = {
   "doctor.cliUpdate": "Aggiornamenti CLI",
   "doctor.cliUpdateHint": "Stesso controllo di Impostazioni → Runtime / Informazioni (`grok update --check`; cambio canale in Impostazioni).",
   "doctor.supportZip": "Zip di supporto",
-  "doctor.supportZipHint": "Report Doctor oscurato, versioni app/CLI e log recenti (senza segreti). Journal completi della chat: sessione → Esporta pacchetto diagnostico.",
+  "doctor.supportZipHint": "Include il rapporto con i dati sensibili oscurati, le versioni e i log recenti. Verifica il contenuto prima di condividerlo. Esporta la conversazione completa dal menu della sessione.",
   "doctor.supportZipDone": "Zip di supporto salvato",
   "doctor.supportZipFail": "Impossibile creare lo zip di supporto",
   "doctor.reset": "Reimposta i dati dell’app",

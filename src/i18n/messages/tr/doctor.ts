@@ -109,7 +109,7 @@ export const trDoctor = {
   "doctor.cliUpdate": "CLI güncellemeleri",
   "doctor.cliUpdateHint": "Ayarlar → Çalışma zamanı / Hakkında ile aynı denetim (`grok update --check`; kanal değişimi Ayarlar'da).",
   "doctor.supportZip": "Destek zip'i",
-  "doctor.supportZipHint": "Gizlenmiş Tanılama raporu, uygulama/CLI sürümleri ve son günlükler (gizli bilgi yok). Tam sohbet günlükleri için: oturum → Tanılama paketini dışa aktar.",
+  "doctor.supportZipHint": "Hassas bilgileri gizlenmiş rapor, sürümler ve son günlükler dahildir. Paylaşmadan önce içeriği kontrol edin. Tüm konuşmayı oturum menüsünden dışa aktarın.",
   "doctor.supportZipDone": "Destek zip'i kaydedildi",
   "doctor.supportZipFail": "Destek zip'i oluşturulamadı",
   "doctor.reset": "Uygulama verilerini sıfırla",

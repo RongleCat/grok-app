@@ -109,7 +109,7 @@ export const filDoctor = {
   "doctor.cliUpdate": "Mga update ng CLI",
   "doctor.cliUpdateHint": "Parehong check sa Mga setting → Runtime / Tungkol (`grok update --check`; palitan ang channel sa Mga setting).",
   "doctor.supportZip": "Zip ng suporta",
-  "doctor.supportZipHint": "Naka-redact na ulat ng Doctor, mga bersyon ng app/CLI, at mga kamakailang log (walang sikreto). Buong journal ng chat: session → I-export ang diagnostic package.",
+  "doctor.supportZipHint": "Kasama ang ulat na may nakatagong sensitibong data, mga bersyon at kamakailang log. Suriin bago ibahagi. I-export ang buong usapan mula sa menu ng session.",
   "doctor.supportZipDone": "Na-save ang support zip",
   "doctor.supportZipFail": "Hindi magawa ang support zip",
   "doctor.reset": "I-reset ang data ng app",

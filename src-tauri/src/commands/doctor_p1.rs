@@ -874,14 +874,6 @@ pub async fn export_session_bundle(
     .await
 }
 
-/// Export the Grok Build CLI session trace (`grok trace <agent_id>`).
-///
-/// - `local_only` (default **true** for safety): when true, pass `--local` so the
-///   CLI only writes a local archive. When false, omit `--local` so the CLI may
-///   also upload (network).
-/// - Resolves `agent_session_id` from live/parked runtime or session meta.
-/// - Opens a save dialog for the `.tar.gz` and reveals the file.
-/// - Returns `{ ok, path, sizeBytes?, uploaded?, localOnly }` — never secrets/URLs.
 /// Export a CLI-linked session transcript via `grok export <agentSessionId> [OUTPUT]`.
 ///
 /// Resolves `agent_session_id` from live/parked runtime or session meta.
@@ -915,16 +907,16 @@ pub async fn session_cli_export(
 
 const CLI_EXPORT_TIMEOUT_SECS: u64 = 60;
 
-fn session_cli_export_blocking(
+fn export_agent_session_id(
     session_id: &str,
     live_agent_session_id: Option<&str>,
-) -> Result<serde_json::Value, String> {
+) -> Result<String, String> {
     let meta = store::load_sessions_index()
         .into_iter()
         .find(|s| s.id == session_id)
         .ok_or_else(|| format!("session not found: {session_id}"))?;
 
-    let agent_sid = live_agent_session_id
+    live_agent_session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -938,8 +930,29 @@ fn session_cli_export_blocking(
         .ok_or_else(|| {
             "No agent session linked. Start a conversation first so the App has an agent session id."
                 .to_string()
-        })?;
+        })
+}
 
+// The CLI expects a nonexistent output file. A private per-call directory
+// also keeps concurrent exports of the same session independent.
+fn cli_export_workspace() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("grok-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|e| format!("create export directory: {e}"))
+}
+
+fn run_export_cli(
+    action: &str,
+    timeout_secs: u64,
+    args: impl FnOnce(&mut tokio::process::Command),
+) -> Result<String, String> {
     let settings = store::load_settings();
     let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
     let Some(cli_path) = probe.path.filter(|_| probe.found) else {
@@ -947,93 +960,49 @@ fn session_cli_export_blocking(
     };
     let grok_home = crate::paths::resolve_agent_grok_home(&settings.session_data_mode);
 
-    let short: String = agent_sid.chars().take(8).collect();
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let tmp = std::env::temp_dir().join(format!("grok-export-{short}-{stamp}.md"));
-    let tmp_s = tmp.to_string_lossy().to_string();
-
-    // `grok export <SESSION_ID> [OUTPUT]` — positional output path (not -o).
-    let args = vec![
-        "export".to_string(),
-        agent_sid.clone(),
-        tmp_s.clone(),
-    ];
-
-    let mut cmd = std::process::Command::new(&cli_path);
-    cmd.args(&args);
-    cmd.env("GROK_HOME", &grok_home);
-    crate::process_util::apply_no_window_std(&mut cmd);
+    let mut cmd = tokio::process::Command::new(cli_path);
+    cmd.arg(action).env("GROK_HOME", grok_home);
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    crate::process_util::apply_no_window_tokio(&mut cmd);
     if let Some(path_env) = crate::process_util::enriched_path_env() {
         cmd.env("PATH", path_env);
     }
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        store::redact_text(&format!("Failed to run grok export: {e}"))
-    })?;
-    let started = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(CLI_EXPORT_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if started.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!(
-                        "grok export timed out after {CLI_EXPORT_TIMEOUT_SECS}s"
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&tmp);
-                return Err(store::redact_text(&format!(
-                    "Failed to run grok export: {e}"
-                )));
-            }
-        }
-    };
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_end(&mut stdout_buf);
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_end(&mut stderr_buf);
-    }
-    let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
-    let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
-
-    if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        let msg = if !stderr.is_empty() {
-            stderr
+    args(&mut cmd);
+    // Called only on the blocking pool. Drain both pipes while the CLI runs
+    // and shut it down on timeout before discarding the private workspace.
+    let output = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output()).await
+    })
+    .map_err(|_| format!("grok {action} timed out after {timeout_secs}s"))?
+    .map_err(|e| store::redact_text(&format!("Failed to run grok {action}: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = if !stderr.trim().is_empty() {
+            stderr.trim()
         } else if !stdout.is_empty() {
-            stdout
+            &stdout
         } else {
-            "grok export failed".into()
+            return Err(format!("grok {action} failed"));
         };
-        return Err(store::redact_text(&msg)
-            .trim()
-            .chars()
-            .take(1200)
-            .collect());
+        return Err(store::redact_text(message).chars().take(1200).collect());
     }
+    Ok(stdout)
+}
 
-    // Prefer the file we asked for; fall back to stdout (CLI may print MD when path fails).
+fn session_cli_export_blocking(
+    session_id: &str,
+    live_agent_session_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let agent_sid = export_agent_session_id(session_id, live_agent_session_id)?;
+    let dir = cli_export_workspace()?;
+    let tmp = dir.path().join("transcript.md");
+    let stdout = run_export_cli("export", CLI_EXPORT_TIMEOUT_SECS, |cmd| {
+        cmd.arg(&agent_sid).arg(&tmp);
+    })?;
     let markdown = if tmp.is_file() {
-        let body = std::fs::read_to_string(&tmp).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            store::redact_text(&format!("Failed to read grok export output: {e}"))
-        })?;
-        let _ = std::fs::remove_file(&tmp);
-        body
+        std::fs::read_to_string(&tmp)
+            .map_err(|e| store::redact_text(&format!("Failed to read grok export output: {e}")))?
     } else if !stdout.is_empty() {
         stdout
     } else {
@@ -1052,9 +1021,8 @@ fn session_cli_export_blocking(
     }))
 }
 
-/// Export the Grok Build CLI session trace (`grok trace <agent_id> --local`).
-/// Resolves `agent_session_id` from live/parked runtime or session meta.
-/// Opens a save dialog for the `.tar.gz` and reveals the file.
+/// Select a destination before running `grok trace`. Only an explicit
+/// `local_only: false` permits the CLI to upload an archive.
 #[tauri::command]
 pub async fn session_trace_export(
     session_id: String,
@@ -1126,134 +1094,35 @@ fn session_trace_export_blocking(
     live_agent_session_id: Option<&str>,
     local_only: bool,
 ) -> Result<serde_json::Value, String> {
-    let meta = store::load_sessions_index()
-        .into_iter()
-        .find(|s| s.id == session_id)
-        .ok_or_else(|| format!("session not found: {session_id}"))?;
-
-    let agent_sid = live_agent_session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            meta.agent_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        })
-        .ok_or_else(|| {
-            "No agent session linked. Start a conversation first so the App has an agent session id."
-                .to_string()
-        })?;
-
-    let settings = store::load_settings();
-    let probe = cli_probe::probe_cli(settings.manual_cli_path.as_deref());
-    let Some(cli_path) = probe.path.filter(|_| probe.found) else {
-        return Err("Grok Build CLI not found".into());
-    };
-    let grok_home = crate::paths::resolve_agent_grok_home(&settings.session_data_mode);
-
+    let agent_sid = export_agent_session_id(session_id, live_agent_session_id)?;
     let short: String = agent_sid.chars().take(8).collect();
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let tmp = std::env::temp_dir().join(format!("grok-trace-{short}-{stamp}.tar.gz"));
-    let tmp_s = tmp.to_string_lossy().to_string();
-
-    // `grok trace <id>` uploads unless `--local`. Default App path keeps `--local`.
-    let mut args = vec!["trace".to_string(), agent_sid.clone()];
-    if local_only {
-        args.push("--local".to_string());
-    }
-    args.push("-o".to_string());
-    args.push(tmp_s.clone());
-    args.push("--json".to_string());
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new(&cli_path);
-        cmd.args(&args);
-        cmd.env("GROK_HOME", &grok_home);
-        crate::process_util::apply_no_window_std(&mut cmd);
-        if let Some(path_env) = crate::process_util::enriched_path_env() {
-            cmd.env("PATH", path_env);
-        }
-        let _ = tx.send(cmd.output());
-    });
-
-    let timeout_secs = if local_only {
-        TRACE_EXPORT_TIMEOUT_SECS
-    } else {
-        TRACE_EXPORT_UPLOAD_TIMEOUT_SECS
-    };
-    let output = match rx.recv_timeout(std::time::Duration::from_secs(timeout_secs)) {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return Err(store::redact_text(&format!("Failed to run grok trace: {e}")));
-        }
-        Err(_) => {
-            return Err(format!("grok trace timed out after {timeout_secs}s"));
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
+    let dest = rfd::FileDialog::new()
+        .set_title("Save session trace")
+        .set_file_name(format!("grok-trace-{short}.tar.gz"))
+        .add_filter("Trace archive", &["tar.gz", "gz", "tgz"])
+        .save_file();
+    let mut uploaded = false;
+    let mut result = finish_export(dest, |path| {
+        let dir = cli_export_workspace()?;
+        let tmp = dir.path().join("trace.tar.gz");
+        let timeout = if local_only {
+            TRACE_EXPORT_TIMEOUT_SECS
         } else {
-            "grok trace failed".into()
+            TRACE_EXPORT_UPLOAD_TIMEOUT_SECS
         };
-        return Err(store::redact_text(&msg)
-            .trim()
-            .chars()
-            .take(1200)
-            .collect());
-    }
-
-    let cli_json = serde_json::from_str::<serde_json::Value>(&stdout).ok();
-    // Only claim uploaded when we intentionally allowed network upload.
-    let uploaded = !local_only && trace_cli_reports_uploaded(cli_json.as_ref());
-
-    // Prefer the archive we asked for; fall back to JSON local_path from CLI.
-    let archive = if tmp.is_file() {
-        tmp
-    } else {
-        let from_json = cli_json.as_ref().and_then(|v| {
-            v.get("local_path")
-                .and_then(|p| p.as_str())
-                .map(std::path::PathBuf::from)
-        });
-        match from_json {
-            Some(p) if p.is_file() => p,
-            _ => {
-                let detail = if !stdout.is_empty() {
-                    store::redact_text(&stdout)
-                } else {
-                    "archive file not created".into()
-                };
-                return Err(format!(
-                    "grok trace succeeded but archive missing: {}",
-                    detail.trim().chars().take(400).collect::<String>()
-                ));
+        let stdout = run_export_cli("trace", timeout, |cmd| {
+            cmd.arg(&agent_sid);
+            if local_only {
+                cmd.arg("--local");
             }
-        }
-    };
-
-    let suggested = format!("grok-trace-{short}.tar.gz");
-    // Already on a blocking thread (session_trace_export spawns us).
-    let mut result = save_and_reveal_file_blocking(
-        archive,
-        "Save session trace",
-        &suggested,
-        "Trace archive",
-        &["tar.gz".into(), "gz".into(), "tgz".into()],
-    )?;
+            cmd.arg("-o").arg(&tmp).arg("--json");
+        })?;
+        let cli_json = serde_json::from_str::<serde_json::Value>(&stdout).ok();
+        uploaded = !local_only && trace_cli_reports_uploaded(cli_json.as_ref());
+        copy_trace_archive(&tmp, cli_json.as_ref(), path)
+    })?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert("localOnly".into(), serde_json::json!(local_only));
-        // Paths-only history may note uploaded=true; never attach remote URLs.
         if uploaded {
             obj.insert("uploaded".into(), serde_json::json!(true));
         }
@@ -1261,3 +1130,29 @@ fn session_trace_export_blocking(
     Ok(result)
 }
 
+fn copy_trace_archive(
+    requested: &std::path::Path,
+    cli_json: Option<&serde_json::Value>,
+    dest: &std::path::Path,
+) -> Result<u64, String> {
+    // Only the caller's private directory belongs to us. A CLI fallback
+    // may point to an existing user file. Never unlink it or expose its JSON.
+    let source = if requested.is_file() {
+        requested
+    } else {
+        cli_json
+            .and_then(|value| value.get("local_path")?.as_str())
+            .map(std::path::Path::new)
+            .filter(|path| path.is_file())
+            .ok_or("grok trace succeeded but archive missing")?
+    };
+    if source == dest {
+        let size = source.metadata().map_err(|e| e.to_string())?.len();
+        return (size > 0)
+            .then_some(size)
+            .ok_or_else(|| "export payload is empty".into());
+    }
+    write_export_atomic(dest, |out| {
+        std::io::copy(&mut std::fs::File::open(source)?, out)
+    })
+}
