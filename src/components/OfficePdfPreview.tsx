@@ -8,12 +8,16 @@ import { useMemo, useState } from "react";
 import { Document, Page, pdfjs } from "react-pdf";
 import { createT, type Locale } from "@/i18n";
 import { Tip } from "@/components/ui/tooltip";
+import { pdfjsAssetOptions } from "@/lib/pdfjsAssets";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+/** Module constant: a new `options` object makes react-pdf reload the file. */
+const PDF_OPTIONS = pdfjsAssetOptions(import.meta.env.BASE_URL);
 
 export interface OfficePdfPreviewProps {
   buffer: ArrayBuffer;
@@ -106,6 +110,7 @@ export function OfficePdfPreview({
       <div className="office-preview__pdf-scroll">
         <Document
           file={pdfFile}
+          options={PDF_OPTIONS}
           onLoadSuccess={(d) => {
             setPdfPages(d.numPages);
             setPdfPage(1);

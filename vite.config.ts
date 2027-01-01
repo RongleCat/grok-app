@@ -3,7 +3,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
 import tailwindcss from "@tailwindcss/vite";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { resolveAppDisplayVersion } from "./src/lib/appDisplayVersion";
@@ -12,6 +12,7 @@ import {
   isKatexFallbackFontAsset,
   stripKatexFallbackFontSrc,
 } from "./src/lib/katexFontTrim";
+import { PDFJS_ASSETS_DIR, isPdfjsAsset } from "./src/lib/pdfjsAssets";
 
 const host = process.env.TAURI_DEV_HOST;
 const root = path.resolve(__dirname);
@@ -71,8 +72,40 @@ function katexWoff2Only(): Plugin {
   };
 }
 
+// CMaps + JPEG 2000 decoder for the PDF preview, see src/lib/pdfjsAssets.ts.
+function pdfjsAssets(): Plugin {
+  const pkg = path.join(root, "node_modules/pdfjs-dist");
+  return {
+    name: "pdfjs-assets",
+    configureServer(server) {
+      server.middlewares.use(`/${PDFJS_ASSETS_DIR}`, (req, res, next) => {
+        const file = (req.url ?? "").replace(/^\/|\?.*$/g, "");
+        if (!isPdfjsAsset(file)) return next();
+        res.setHeader(
+          "Content-Type",
+          file.endsWith(".js") ? "text/javascript" : "application/octet-stream",
+        );
+        res.end(readFileSync(path.join(pkg, file)));
+      });
+    },
+    generateBundle() {
+      for (const dir of ["cmaps", "wasm"]) {
+        for (const name of readdirSync(path.join(pkg, dir))) {
+          const file = `${dir}/${name}`;
+          if (!isPdfjsAsset(file)) continue;
+          this.emitFile({
+            type: "asset",
+            fileName: `${PDFJS_ASSETS_DIR}/${file}`,
+            source: readFileSync(path.join(pkg, file)),
+          });
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(() => ({
-  plugins: [react(), tailwindcss(), katexWoff2Only()],
+  plugins: [react(), tailwindcss(), katexWoff2Only(), pdfjsAssets()],
   define: {
     "import.meta.env.VITE_GROK_DISPLAY_VERSION": JSON.stringify(
       grokDisplayVersion(),
