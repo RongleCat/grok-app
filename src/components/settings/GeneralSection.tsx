@@ -56,6 +56,7 @@ import {
 } from "@/lib/todoGate";
 import {
   COMPOSER_PREFS_SCOPES,
+  isValidPrefsScope,
   PERMISSION_POLICIES,
 } from "@/lib/grokCatalog";
 import type { ComposerPrefsScope, PermissionPolicyId } from "@/lib/grokCatalog";
@@ -95,6 +96,12 @@ import {
   buildOpenTargetSelectOptions,
   resolveOpenEditorEmptyState,
 } from "@/lib/openEditorHonesty";
+
+const PREFS_SCOPE_LABELS = {
+  global: "settings.prefsScope.global",
+  project: "settings.prefsScope.project",
+  session: "settings.prefsScope.session",
+} as const;
 
 export function GeneralSection() {
   const directorEnabled = useDirectorSettingEnabled();
@@ -291,15 +298,7 @@ export function GeneralSection() {
                     onChange={(v) => onPrefsScope(v as ComposerPrefsScope)}
                     options={COMPOSER_PREFS_SCOPES.map((s) => ({
                       value: s,
-                      label: t(
-                        (
-                          {
-                            global: "settings.prefsScope.global",
-                            project: "settings.prefsScope.project",
-                            session: "settings.prefsScope.session",
-                          } as const
-                        )[s],
-                      ),
+                      label: t(PREFS_SCOPE_LABELS[s]),
                     }))}
                   />
                 </div>
@@ -457,7 +456,10 @@ export function GeneralSection() {
                 <div className="settings-row__text">
                   <div className="settings-row__label">
                     <IconShield size={16} />
-                    {t("settings.permissionDeep")}
+                    <span className="settings-row__label-text">
+                      {t("settings.permissionDeep")}
+                      {isValidPrefsScope(prefsScope) && ` · ${t(PREFS_SCOPE_LABELS[prefsScope])}`}
+                    </span>
                   </div>
                   <div className="settings-row__desc">
                     {t("settings.permissionDeepDesc")}

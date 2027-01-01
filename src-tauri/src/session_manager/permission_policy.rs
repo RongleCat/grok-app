@@ -2,7 +2,7 @@
 //! change how it handles the next approval while a turn is still running.
 use std::collections::HashMap;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use super::{LiveSession, SessionManager};
 use crate::{
@@ -11,6 +11,11 @@ use crate::{
 };
 
 impl SessionManager {
+    /// Each window resolves its own project, session and unsent draft.
+    pub(crate) fn notify_permission_policy_changed(app: &AppHandle) {
+        let _ = app.emit("session://permission-policy-changed", ());
+    }
+
     /// A connect can be in the middle of publishing a new binding. Wait for
     /// it, then read the latest committed choices once for the whole pool.
     pub async fn refresh_permission_policies(&self, app: &AppHandle) {
@@ -22,6 +27,7 @@ impl SessionManager {
         // Both send and connect check the pending flag under connect_lock.
         // Reaping a slow CLI must not block other chats from starting.
         drop(connect);
+        Self::notify_permission_policy_changed(app);
         for session_id in changed {
             self.flush_pending_soft_respawn(app, &session_id).await;
         }

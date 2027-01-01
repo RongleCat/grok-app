@@ -124,9 +124,10 @@ pub async fn settings_set(
     let schedules_launch_agent_flip =
         prev.schedules_launch_agent != settings.schedules_launch_agent;
 
-    // The permissions Select has its own scoped command. A Settings
-    // snapshot opened earlier must not overwrite a more recent choice.
-    settings.permission_policy = store::save_settings_form(&settings).await?;
+    // Only the dedicated commands can change these fields or broadcast
+    // their updates. Return the values observed inside the transaction.
+    (settings.permission_policy, settings.composer_prefs_scope) =
+        store::save_settings_form(&settings).await?;
 
     if official_aux_inject_flip || session_data_mode_changed {
         let _ =
@@ -327,6 +328,21 @@ pub async fn composer_prefs_resolve(
     ))
 }
 
+#[tauri::command]
+pub async fn composer_prefs_scope_set(
+    app: tauri::AppHandle,
+    scope: String,
+) -> Result<String, String> {
+    let (saved, changed) =
+        tauri::async_runtime::spawn_blocking(move || store::set_composer_prefs_scope(&scope))
+            .await
+            .map_err(|e| e.to_string())??;
+    if changed {
+        SessionManager::notify_permission_policy_changed(&app);
+    }
+    Ok(saved)
+}
+
 /// Persist composer fields at the configured memory scope + apply live.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -443,18 +459,20 @@ pub async fn session_set_policy(
     policy: String,
     project_id: Option<String>,
     session_id: Option<String>,
+    expected_scope: Option<String>,
 ) -> Result<store::ComposerPrefs, String> {
     // A null session is the draft in the requesting window. The live
     // process may still belong to another chat, even another project.
-    let prefs = store::save_composer_prefs(
-        project_id.as_deref(),
-        session_id.as_deref(),
-        None,
-        None,
-        None,
-        Some(policy),
-        None,
-    )?;
+    let prefs = tauri::async_runtime::spawn_blocking(move || {
+        store::save_scoped_permission(
+            project_id.as_deref(),
+            session_id.as_deref(),
+            &policy,
+            expected_scope.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if prefs.source != "draft" {
         mgr.refresh_permission_policies(&app).await;
     }

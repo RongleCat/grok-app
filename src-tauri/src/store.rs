@@ -49,6 +49,9 @@ pub struct ComposerPrefs {
     pub effort: String,
     pub mode: String,
     pub permission_policy: String,
+    /// Settings edits this tier. The composer above still uses narrower overrides.
+    #[serde(default)]
+    pub scope_permission_policy: String,
     /// Scope that was used when resolving (after reading settings).
     pub scope: String,
     /// Which layer supplied the values. A draft permission must travel with session_create.
@@ -66,6 +69,7 @@ impl Default for ComposerPrefs {
             effort: "xhigh".into(),
             mode: "agent".into(),
             permission_policy: "ask".into(),
+            scope_permission_policy: "ask".into(),
             scope: "global".into(),
             source: "global".into(),
             provider_id: None,
@@ -1138,7 +1142,7 @@ pub fn load_settings() -> AppSettings {
             "settings migration: normalized proxyMode to {}",
             s.proxy_mode
         );
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: installs that already stored keys in keychain before the opt-in
     // keep keychain mode so keys remain reachable without a silent loss.
@@ -1146,7 +1150,7 @@ pub fn load_settings() -> AppSettings {
         let disk = crate::secrets::load_secrets_disk_only();
         if disk.keychain_has_official || disk.keychain_has_relay {
             s.store_api_keys_in_keychain = true;
-            let _ = write_json(&settings_file(), &s);
+            let _ = save_settings(&s);
         }
     }
     // One-time: installs predating the multi-session rework persisted the old
@@ -1162,10 +1166,10 @@ pub fn load_settings() -> AppSettings {
         );
         s.max_concurrent_agents = next;
         s.pool_size_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     } else if !s.pool_size_migrated {
         s.pool_size_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: stream stall soft window 120/180 → 600 (10 min). Installs that
     // only ever stored the product default must not keep false-stalling; a
@@ -1181,10 +1185,10 @@ pub fn load_settings() -> AppSettings {
         );
         s.stream_stall_seconds = next;
         s.stream_stall_default_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     } else if !s.stream_stall_default_migrated {
         s.stream_stall_default_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: product default is draft new-chat on launch (not restore last).
     // Prior builds defaulted reopen_last_session=true, so existing settings
@@ -1193,7 +1197,7 @@ pub fn load_settings() -> AppSettings {
         s.reopen_last_session = false;
         s.startup_new_chat_default_migrated = true;
         tracing::info!("settings migration: reopenLastSession → false (start on new chat)");
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: Grok Build 1.0 effort default medium → high. Unset / empty /
     // legacy product default medium lift to high; deliberate low/high/max kept.
@@ -1207,7 +1211,7 @@ pub fn load_settings() -> AppSettings {
             s.effort = Some(next);
         }
         s.effort_default_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: official catalog default grok-4.5 → grok-4.6. Unset / empty /
     // legacy product default grok-4.5 lift; deliberate other ids kept.
@@ -1221,7 +1225,7 @@ pub fn load_settings() -> AppSettings {
             s.model_id = Some(next);
         }
         s.official_model_default_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: official catalog default grok-4.6 → grok-4.7. Unset / empty /
     // the previous product default grok-4.6 lift. Explicit grok-4.5, Fast,
@@ -1241,7 +1245,7 @@ pub fn load_settings() -> AppSettings {
             s.model_id = Some(next);
         }
         s.official_model_47_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: official 4.6 product effort high → xhigh. Unset / empty / the
     // previous product default high lift; deliberate low/medium/max stay.
@@ -1258,12 +1262,12 @@ pub fn load_settings() -> AppSettings {
             }
         }
         s.official_effort_xhigh_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     if !s.official_effort_xhigh_rows_migrated {
         migrate_official_effort_xhigh_rows(s.model_id.as_deref());
         s.official_effort_xhigh_rows_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: factory UI locale `en` → `system` so Chinese (and other)
     // OS languages apply on first launch / existing installs that never
@@ -1278,7 +1282,7 @@ pub fn load_settings() -> AppSettings {
             s.locale = next;
         }
         s.locale_follow_system_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     // One-time: product workflows default off → on (CLI ≥0.2.111 / 1.0).
     // Only lifts false → true once; users who turn it off again stay off.
@@ -1290,7 +1294,7 @@ pub fn load_settings() -> AppSettings {
                 crate::agent_workflows::sync_workflows_to_agent_profile(&s.session_data_mode, true);
         }
         s.workflows_default_migrated = true;
-        let _ = write_json(&settings_file(), &s);
+        let _ = save_settings(&s);
     }
     s
 }
@@ -1441,35 +1445,65 @@ pub fn clamp_effort_for_model(model_id: &str, effort: &str) -> String {
     effort.to_string()
 }
 
+/// A settings snapshot may predate a policy or scope change in another
+/// window. Only dedicated controls own these fields, including during
+/// migrations, auto-saves and rollback.
 pub fn save_settings(s: &AppSettings) -> Result<(), String> {
-    let _ = ensure_app_dirs();
-    let mut normalized = s.clone();
-    normalize_proxy_settings(&mut normalized);
-    write_json(&settings_file(), &normalized)
+    save_settings_snapshot(s).map(|_| ())
 }
 
-/// The full Settings form and unrelated composer saves can hold a stale
-/// permissionPolicy. Only explicit permission changes may replace that field.
-/// Read and write under one lock so a concurrent chip change survives too.
-pub(crate) fn save_settings_preserving_permission(s: &AppSettings) -> Result<String, String> {
-    let _ = ensure_app_dirs();
-    let path = settings_file();
-    crate::store_lock::with_exclusive_lock(&path, || {
-        let current: AppSettings = read_for_update(&path)?;
+fn save_settings_snapshot(s: &AppSettings) -> Result<(String, String), String> {
+    update_settings(|current| {
         let mut next = s.clone();
         normalize_proxy_settings(&mut next);
-        next.permission_policy = current.permission_policy;
-        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
-        crate::store_lock::write_bytes_replace(&path, &bytes)?;
-        Ok(next.permission_policy)
+        next.permission_policy
+            .clone_from(&current.permission_policy);
+        next.composer_prefs_scope
+            .clone_from(&current.composer_prefs_scope);
+        *current = next;
+        (
+            current.permission_policy.clone(),
+            current.composer_prefs_scope.clone(),
+        )
     })
 }
 
-pub async fn save_settings_form(s: &AppSettings) -> Result<String, String> {
+pub(crate) fn update_settings<R>(edit: impl FnOnce(&mut AppSettings) -> R) -> Result<R, String> {
+    let _ = ensure_app_dirs();
+    let path = settings_file();
+    crate::store_lock::with_exclusive_lock(&path, || {
+        let mut current: AppSettings = read_for_update(&path)?;
+        let result = edit(&mut current);
+        let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+        crate::store_lock::write_bytes_replace(&path, &bytes)?;
+        Ok(result)
+    })
+}
+
+pub async fn save_settings_form(s: &AppSettings) -> Result<(String, String), String> {
     let s = s.clone();
-    tokio::task::spawn_blocking(move || save_settings_preserving_permission(&s))
+    tokio::task::spawn_blocking(move || save_settings_snapshot(&s))
         .await
         .map_err(|e| format!("settings save task failed: {e}"))?
+}
+
+// A policy pick can end up writing a project or session, not settings.
+// Serialize the scope check through that write across all desktop windows.
+static COMPOSER_SCOPE_CHANGE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn set_composer_prefs_scope(raw: &str) -> Result<(String, bool), String> {
+    let scope = ComposerPrefsScope::parse(raw);
+    if raw != scope.as_str() {
+        return Err("invalid composer scope".into());
+    }
+    let _guard = COMPOSER_SCOPE_CHANGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    update_settings(|settings| {
+        let changed = ComposerPrefsScope::parse(&settings.composer_prefs_scope) != scope;
+        settings.composer_prefs_scope = scope.as_str().into();
+        (settings.composer_prefs_scope.clone(), changed)
+    })
 }
 
 /// Async-context variant of [`load_settings`]. The settings file sits behind
@@ -3453,14 +3487,24 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
     let proj = project_id.and_then(|id| load_projects().into_iter().find(|p| p.id == id));
 
     // Permission: always cascade (independent of model memory scope).
+    let trusted = project_id.map(|_| proj.as_ref().is_some_and(|p| p.trusted));
+    let project_policy = proj.as_ref().and_then(|p| p.permission_policy.as_deref());
     let permission_policy = effective_permission_policy(
         &g_policy,
-        project_id.map(|_| proj.as_ref().is_some_and(|p| p.trusted)),
-        proj.as_ref().and_then(|p| p.permission_policy.as_deref()),
+        trusted,
+        project_policy,
         sess.as_ref().and_then(|s| s.permission_policy.as_deref()),
-    )
+    );
+    let scope_permission_policy = match scope {
+        ComposerPrefsScope::Global => effective_permission_policy(&g_policy, None, None, None),
+        ComposerPrefsScope::Project => {
+            effective_permission_policy(&g_policy, trusted, project_policy, None)
+        }
+        ComposerPrefsScope::Session => permission_policy,
+    }
     .as_str()
     .to_string();
+    let permission_policy = permission_policy.as_str().to_string();
 
     // Effort: always cascade session → project → global, like permission and
     // unlike model. Reasoning effort is a per-chat decision — under the default
@@ -3484,6 +3528,7 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
             effort,
             mode: g_mode,
             permission_policy,
+            scope_permission_policy,
             scope: scope.as_str().into(),
             source: "global".into(),
             provider_id: None,
@@ -3500,6 +3545,7 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
                         .map(|m| non_plan_mode(&m))
                         .unwrap_or(g_mode),
                     permission_policy,
+                    scope_permission_policy,
                     scope: scope.as_str().into(),
                     source: "project".into(),
                     provider_id: None,
@@ -3510,6 +3556,7 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
                     effort,
                     mode: g_mode,
                     permission_policy,
+                    scope_permission_policy,
                     scope: scope.as_str().into(),
                     source: "global".into(),
                     provider_id: None,
@@ -3536,6 +3583,7 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
                     effort,
                     mode: s.mode.filter(|x| !x.is_empty()).unwrap_or(p_mode),
                     permission_policy,
+                    scope_permission_policy,
                     scope: scope.as_str().into(),
                     source: "session".into(),
                     provider_id: None,
@@ -3546,6 +3594,7 @@ pub fn resolve_composer_prefs(project_id: Option<&str>, session_id: Option<&str>
                     effort,
                     mode: p_mode,
                     permission_policy,
+                    scope_permission_policy,
                     scope: scope.as_str().into(),
                     source: if proj.is_some() { "project" } else { "global" }.into(),
                     provider_id: None,
@@ -3715,6 +3764,40 @@ fn save_composer_permission(
     Ok(None)
 }
 
+pub(crate) fn save_scoped_permission(
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    policy: &str,
+    expected_scope: Option<&str>,
+) -> Result<ComposerPrefs, String> {
+    let _guard = COMPOSER_SCOPE_CHANGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let settings: AppSettings = read_for_update(&settings_file())?;
+    let scope = ComposerPrefsScope::parse(&settings.composer_prefs_scope);
+    if expected_scope.is_some_and(|expected| expected != scope.as_str()) {
+        return Err("composer_scope_changed".into());
+    }
+    let draft = save_composer_permission(project_id, session_id, scope, policy)?;
+    Ok(resolve_with_draft(project_id, session_id, draft))
+}
+
+fn resolve_with_draft(
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    draft: Option<String>,
+) -> ComposerPrefs {
+    let mut prefs = resolve_composer_prefs(project_id, session_id);
+    if let Some(value) = draft {
+        if prefs.scope == "session" {
+            prefs.scope_permission_policy.clone_from(&value);
+        }
+        prefs.permission_policy = value;
+        prefs.source = "draft".into();
+    }
+    prefs
+}
+
 /// Persist a partial composer prefs update at the configured scope.
 pub fn save_composer_prefs(
     project_id: Option<&str>,
@@ -3736,14 +3819,7 @@ pub fn save_composer_prefs(
     } else {
         None
     };
-    let resolved = || {
-        let mut prefs = resolve_composer_prefs(project_id, session_id);
-        if let Some(value) = draft {
-            prefs.permission_policy = value;
-            prefs.source = "draft".into();
-        }
-        prefs
-    };
+    let resolved = || resolve_with_draft(project_id, session_id, draft);
     if model_id.is_none() && effort.is_none() && mode.is_none() {
         return Ok(resolved());
     }
@@ -3785,7 +3861,7 @@ pub fn save_composer_prefs(
             if let Some(v) = sticky_mode(mode) {
                 s.mode = v;
             }
-            save_settings_preserving_permission(&s)?;
+            save_settings(&s)?;
         }
         ComposerPrefsScope::Project => {
             let pid = project_id.filter(|s| !s.is_empty());
@@ -3815,7 +3891,7 @@ pub fn save_composer_prefs(
             if let Some(v) = sticky_mode(mode) {
                 s.mode = v;
             }
-            save_settings_preserving_permission(&s)?;
+            save_settings(&s)?;
         }
         ComposerPrefsScope::Session => {
             let sid = session_id.filter(|s| !s.is_empty());
@@ -3849,7 +3925,7 @@ pub fn save_composer_prefs(
                     if let Some(v) = sticky_mode(mode) {
                         s.mode = v;
                     }
-                    save_settings_preserving_permission(&s)?;
+                    save_settings(&s)?;
                 }
             } else {
                 let mut s = load_settings();
@@ -3862,7 +3938,7 @@ pub fn save_composer_prefs(
                 if let Some(v) = sticky_mode(mode) {
                     s.mode = v;
                 }
-                save_settings_preserving_permission(&s)?;
+                save_settings(&s)?;
             }
         }
     }
@@ -5510,6 +5586,72 @@ mod tests {
     }
 
     #[test]
+    fn permission_scope_rejects_stale_picks_and_survives_old_settings_forms() {
+        with_temp_app_home("scope-change", |_| {
+            let mut stale = load_settings();
+            let chat = create_session(None, None, false).unwrap();
+            assert_eq!(
+                set_composer_prefs_scope("session").unwrap(),
+                ("session".into(), true)
+            );
+            assert!(!set_composer_prefs_scope("session").unwrap().1);
+            assert!(set_composer_prefs_scope("invalid").is_err());
+            let draft = save_scoped_permission(None, None, "auto", Some("session")).unwrap();
+            assert_eq!(draft.source, "draft");
+            assert_eq!(draft.scope_permission_policy, "auto");
+            assert_eq!(load_settings().permission_policy, "ask");
+            set_composer_prefs_scope("global").unwrap();
+            let error =
+                save_scoped_permission(None, Some(&chat.id), "always_approve", Some("session"))
+                    .unwrap_err();
+            assert_eq!(error, "composer_scope_changed");
+            assert_eq!(load_settings().permission_policy, "ask");
+            assert!(load_sessions_index()[0].permission_policy.is_none());
+
+            save_scoped_permission(None, None, "accept_edits", None).unwrap();
+            set_composer_prefs_scope("project").unwrap();
+            stale.theme = "dark".into();
+            assert_eq!(
+                save_settings_snapshot(&stale).unwrap(),
+                ("accept_edits".into(), "project".into())
+            );
+            save_settings(&stale).unwrap();
+            let saved = load_settings();
+            assert_eq!(saved.theme, "dark");
+            assert_eq!(saved.permission_policy, "accept_edits");
+            assert_eq!(saved.composer_prefs_scope, "project");
+        });
+    }
+
+    #[test]
+    fn permission_settings_show_the_selected_tier_without_narrower_overrides() {
+        with_temp_app_home("scope-display", |_| {
+            save_scoped_permission(None, None, "always_approve", Some("global")).unwrap();
+            let mut project = sample_project("project", false, Utc::now());
+            project.permission_policy = Some("auto".into());
+            write_json(&projects_file(), &vec![project]).unwrap();
+            let chat =
+                create_session_with_policy(Some("project".into()), None, false, Some("ask".into()))
+                    .unwrap();
+            for (scope, expected) in [
+                ("global", "always_approve"),
+                ("project", "auto"),
+                ("session", "ask"),
+            ] {
+                set_composer_prefs_scope(scope).unwrap();
+                let prefs = resolve_composer_prefs(None, Some(&chat.id));
+                assert_eq!(prefs.scope_permission_policy, expected);
+                assert_eq!(prefs.permission_policy, "ask");
+            }
+            set_composer_prefs_scope("project").unwrap();
+            set_project_permission_policy("project", None).unwrap();
+            let inherited = resolve_composer_prefs(None, Some(&chat.id));
+            assert_eq!(inherited.scope_permission_policy, "always_approve");
+            assert_eq!(inherited.permission_policy, "ask");
+        });
+    }
+
+    #[test]
     fn permission_scope_uses_the_bound_project_and_never_relaxes_untrusted_chats() {
         with_temp_app_home("project-policy", |_| {
             let settings = AppSettings {
@@ -5517,7 +5659,7 @@ mod tests {
                 permission_policy: "ask".into(),
                 ..AppSettings::default()
             };
-            save_settings(&settings).unwrap();
+            write_json(&settings_file(), &settings).unwrap();
             let trusted = sample_project("trusted", false, Utc::now());
             let mut untrusted = sample_project("untrusted", false, Utc::now());
             untrusted.trusted = false;
@@ -5582,7 +5724,7 @@ mod tests {
                 permission_policy: "dont_ask".into(),
                 ..AppSettings::default()
             };
-            save_settings(&settings).unwrap();
+            write_json(&settings_file(), &settings).unwrap();
             let a = create_session_with_policy(None, None, false, Some("always_approve".into()))
                 .unwrap();
             assert_eq!(
@@ -5616,10 +5758,7 @@ mod tests {
             pick_permission(None, None, "accept_edits");
             let mut stale = settings;
             stale.mode = "ask".into();
-            assert_eq!(
-                save_settings_preserving_permission(&stale).unwrap(),
-                "accept_edits"
-            );
+            assert_eq!(save_settings_snapshot(&stale).unwrap().0, "accept_edits");
             assert_eq!(load_settings().permission_policy, "accept_edits");
             assert_eq!(load_settings().mode, "ask");
             assert_eq!(
@@ -5637,7 +5776,7 @@ mod tests {
                 permission_policy: "ask".into(),
                 ..AppSettings::default()
             };
-            save_settings(&settings).unwrap();
+            write_json(&settings_file(), &settings).unwrap();
             let existing = create_session(None, None, false).unwrap();
             let draft = pick_permission(None, None, "accept_edits");
             assert_eq!(draft.source, "draft");
@@ -5655,7 +5794,7 @@ mod tests {
             assert_eq!(load_settings().permission_policy, "ask");
 
             settings.composer_prefs_scope = "global".into();
-            save_settings(&settings).unwrap();
+            write_json(&settings_file(), &settings).unwrap();
             let mut project = sample_project("project", false, Utc::now());
             project.permission_policy = Some("always_approve".into());
             write_json(&projects_file(), &vec![project]).unwrap();

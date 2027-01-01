@@ -623,34 +623,23 @@ pub fn save_agent_config_edit(
         apply_patch_to_toml(existing, &patch)
     })?;
 
-    // Mirror App settings so spawn flags / UI toggles stay aligned.
-    // Only the original four keys have AppSettings counterparts.
-    let mut s = settings;
-    let mut settings_dirty = false;
-    if let Some(policy) = selected_policy {
-        if s.permission_policy != policy {
-            s.permission_policy = policy.to_string();
-            settings_dirty = true;
-        }
-    }
-    if let Some(en) = patch.subagents_enabled {
-        if s.subagents_enabled != en {
-            s.subagents_enabled = en;
-            settings_dirty = true;
-        }
-    }
-    if let Some(en) = patch.memory_enabled {
-        if s.experimental_memory != en {
-            s.experimental_memory = en;
-            settings_dirty = true;
-        }
-    }
-    if settings_dirty {
-        if selected_policy.is_some() {
-            store::save_settings(&s)?;
-        } else {
-            store::save_settings_preserving_permission(&s)?;
-        }
+    // Merge the dirty fields into the latest snapshot. A concurrent
+    // change of composer scope belongs to the other window.
+    if selected_policy.is_some()
+        || patch.subagents_enabled.is_some()
+        || patch.memory_enabled.is_some()
+    {
+        store::update_settings(|s| {
+            if let Some(policy) = selected_policy {
+                s.permission_policy = policy.into();
+            }
+            if let Some(en) = patch.subagents_enabled {
+                s.subagents_enabled = en;
+            }
+            if let Some(en) = patch.memory_enabled {
+                s.experimental_memory = en;
+            }
+        })?;
     }
 
     tracing::info!(

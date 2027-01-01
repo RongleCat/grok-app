@@ -298,6 +298,8 @@ export interface ComposerPrefs {
   effort: string;
   mode: string;
   permissionPolicy: string;
+  /** Settings shows the selected tier without narrower chat overrides. */
+  scopePermissionPolicy?: string;
   scope: string;
   source: string;
   /** `official` or a custom provider id. Missing on older chats. */
@@ -352,14 +354,19 @@ export async function settingsSet(settings: Record<string, unknown>) {
   return invoke<AppSettings>("settings_set", { settings });
 }
 
+export function composerPrefsScopeSet(scope: ComposerPrefsScope) {
+  return invoke<ComposerPrefsScope>("composer_prefs_scope_set", { scope });
+}
+
 /** Update live Host permission policy + persist at configured prefs scope. */
 export async function sessionSetPolicy(
   policy: string,
-  opts?: { projectId?: string | null; sessionId?: string | null },
+  opts?: { projectId?: string | null; sessionId?: string | null; expectedScope?: ComposerPrefsScope },
 ) {
   if (!isTauri()) return null;
   return invoke<ComposerPrefs>("session_set_policy", {
     policy,
+    expectedScope: opts?.expectedScope ?? null,
     projectId: opts?.projectId ?? null,
     sessionId: opts?.sessionId ?? null,
   });

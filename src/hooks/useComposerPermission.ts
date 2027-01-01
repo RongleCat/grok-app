@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { createT } from "@/i18n";
 import * as api from "@/lib/api";
 import type { AppDialog } from "@/lib/app/appDialogTypes";
@@ -14,11 +14,16 @@ import type { ViewFocus } from "@/lib/viewFocus";
 
 type PermissionTarget = ViewFocus & {
   projectId: string | null;
-  scope: ComposerPrefsScope;
   trusted: boolean;
 };
 
-type Choice = { target: PermissionTarget; policy: PermissionPolicyId };
+type Choice = { target: PermissionTarget; policy: PermissionPolicyId; scopePolicy: PermissionPolicyId };
+
+function fromPrefs(target: PermissionTarget, prefs: api.ComposerPrefs): Choice {
+  const policy = isValidPolicy(prefs.permissionPolicy) ? prefs.permissionPolicy : "ask";
+  const scoped = prefs.scopePermissionPolicy;
+  return { target, policy, scopePolicy: scoped && isValidPolicy(scoped) ? scoped : policy };
+}
 
 type Options = {
   activeProject: Project | null;
@@ -26,6 +31,7 @@ type Options = {
   currentViewFocus: () => ViewFocus;
   prefsScope: ComposerPrefsScope;
   setPrefsScope: (scope: ComposerPrefsScope) => void;
+  refreshProjects?: () => Promise<void>;
   effortApplyRef: RefObject<Promise<void>>;
   setAppDialog: (dialog: AppDialog) => void;
   tr: ReturnType<typeof createT>;
@@ -35,7 +41,7 @@ type Options = {
 /** The viewed chat owns permission changes. A draft has an epoch but no host id. */
 export function useComposerPermission({
   activeProject, shellSessionId, currentViewFocus, prefsScope, setPrefsScope,
-  effortApplyRef, setAppDialog, tr, showToastRef,
+  effortApplyRef, setAppDialog, tr, showToastRef, refreshProjects,
 }: Options) {
   const { sessionId: viewing, epoch } = currentViewFocus();
   const sessionId = viewing ?? shellSessionId;
@@ -43,16 +49,24 @@ export function useComposerPermission({
   const projectId = project?.id ?? null;
   const trusted = project?.trusted !== false;
   const target = useMemo<PermissionTarget>(
-    () => ({ sessionId, epoch, projectId, scope: prefsScope, trusted }),
-    [sessionId, epoch, projectId, prefsScope, trusted],
+    () => ({ sessionId, epoch, projectId, trusted }),
+    [sessionId, epoch, projectId, trusted],
   );
   const current = useRef<PermissionTarget | null>(target);
   const draft = useRef<Choice | null>(null);
+  const effective = useRef<Choice | null>(null);
   const [confirmed, setConfirmed] = useState<Choice | null>(null);
   const read = useRef(0);
   const writeVersion = useRef(0);
   const cancellation = useRef(0);
   const pending = useRef<Promise<boolean> | null>(null);
+  const scopeRef = useRef(prefsScope);
+  const refreshing = useRef<Promise<api.ComposerPrefs | null> | null>(null);
+
+  useLayoutEffect(() => {
+    scopeRef.current = prefsScope;
+    cancellation.current++;
+  }, [prefsScope]);
 
   useLayoutEffect(() => {
     current.current = target;
@@ -77,10 +91,21 @@ export function useComposerPermission({
     if (!stillHere() || request !== read.current) return null;
     const prefs = await api.composerPrefsResolve({ projectId, sessionId });
     if (!stillHere() || request !== read.current) return null;
-    const policy = isValidPolicy(prefs.permissionPolicy) ? prefs.permissionPolicy : "ask";
-    if (!draft.current) setConfirmed({ target, policy });
+    if (isValidPrefsScope(prefs.scope) && prefs.scope !== scopeRef.current) {
+      scopeRef.current = prefs.scope;
+      setPrefsScope(prefs.scope);
+    }
+    // A draft is a choice for this future chat, even if a second window
+    // changes where defaults will be stored.
+    const next = fromPrefs(target, prefs);
+    if (draft.current) {
+      next.policy = draft.current.policy;
+      if (prefs.scope === "session") next.scopePolicy = next.policy;
+    }
+    effective.current = next;
+    setConfirmed(next);
     return prefs;
-  }, [projectId, sessionId, stillHere, target]);
+  }, [projectId, sessionId, stillHere, target, setPrefsScope]);
 
   // Order writes with provider and effort changes. A send already waiting
   // on a failed permission change must not proceed with the previous policy.
@@ -104,11 +129,31 @@ export function useComposerPermission({
 
   // Advanced config can finish saving after the user opened another chat.
   // Re-read that view's effective policy, including narrower overrides.
-  const latestResolve = useRef(resolvePrefs);
-  useLayoutEffect(() => { latestResolve.current = resolvePrefs; }, [resolvePrefs]);
+  const latest = useRef({ resolvePrefs, refreshProjects });
+  useLayoutEffect(() => { latest.current = { resolvePrefs, refreshProjects }; });
   const refreshPolicy = useCallback(() => {
-    void latestResolve.current().catch((error) => showToastRef.current(String(error), 4000));
+    const request = latest.current.resolvePrefs();
+    refreshing.current = request;
+    void request.catch((error) => showToastRef.current(String(error), 4000)).finally(() => {
+      if (refreshing.current === request) refreshing.current = null;
+    });
   }, [showToastRef]);
+
+  useEffect(() => {
+    if (!api.isTauri()) return;
+    let stopped = false;
+    const registration = api.listen("session://permission-policy-changed", () => {
+      if (stopped) return;
+      refreshPolicy();
+      void latest.current.refreshProjects?.();
+    }).catch((error) => {
+      if (!stopped) showToastRef.current(String(error), 4000);
+    });
+    return () => {
+      stopped = true;
+      void registration.then((stop) => stop?.()).catch(console.warn);
+    };
+  }, [refreshPolicy, showToastRef]);
 
   const confirmYolo = useCallback((commit: () => void, valid: () => boolean = () => true) => {
     setAppDialog({
@@ -125,40 +170,54 @@ export function useComposerPermission({
     });
   }, [setAppDialog, tr]);
 
-  const applyPermissionPolicy = useCallback((next: PermissionPolicyId) => {
+  const applyPermissionPolicy = useCallback((next: PermissionPolicyId, settings = false) => {
     if (!isValidPolicy(next) || !stillHere()) return;
     if (!api.isTauri()) {
       showToastRef.current(tr("mirror.unsupported"), 4000);
       return;
     }
-    if (!target.trusted && next !== "ask") {
+    const globalDefault = settings && prefsScope === "global";
+    const broaderDefault = settings && prefsScope !== "session";
+    if (!globalDefault && !target.trusted && next !== "ask") {
       showToastRef.current(tr("project.trustFirst", { name: activeProject?.name ?? "" }), 4000);
       return;
     }
     const token = cancellation.current;
-    const relevant = () => stillHere() && token === cancellation.current;
+    const relevant = () => stillHere() && token === cancellation.current && scopeRef.current === prefsScope;
     const commit = () => {
       if (!relevant()) return;
       queueWrite(async () => {
         if (!relevant()) return;
-        const prefs = await api.sessionSetPolicy(next, { projectId, sessionId });
+        const prefs = await api.sessionSetPolicy(next, {
+          projectId: globalDefault ? null : projectId,
+          sessionId: broaderDefault ? null : sessionId,
+          expectedScope: prefsScope,
+        }).catch((error) => {
+          if (String(error) === "composer_scope_changed") throw tr("settings.prefsScopeChanged");
+          throw error;
+        });
         if (!relevant()) return;
         if (!prefs || !isValidPolicy(prefs.permissionPolicy)) throw new Error(tr("session.promptError.host"));
-        const choice = { target, policy: prefs.permissionPolicy };
+        if (broaderDefault) {
+          // The saved default can differ from the active chat's policy.
+          // Read this window's own target after the write queue drains.
+          refreshPolicy();
+          return;
+        }
+        const choice = fromPrefs(target, prefs);
         draft.current = !sessionId && prefs.source === "draft" ? choice : null;
+        effective.current = choice;
         setConfirmed(choice);
       });
     };
     if (next === "always_approve") confirmYolo(commit, relevant);
     else commit();
-  }, [activeProject?.name, confirmYolo, projectId, queueWrite, sessionId, showToastRef, stillHere, target, tr]);
+  }, [activeProject?.name, confirmYolo, prefsScope, projectId, queueWrite, refreshPolicy, sessionId, showToastRef, stillHere, target, tr]);
 
   const applyPrefsScope = useCallback((scope: ComposerPrefsScope) => {
     if (!isValidPrefsScope(scope)) return;
     queueWrite(async () => {
-      const settings = await api.settingsGet();
-      const saved = await api.settingsSet({ ...settings, composerPrefsScope: scope });
-      const effective = saved.composerPrefsScope ?? scope;
+      const effective = await api.composerPrefsScopeSet(scope);
       if (isValidPrefsScope(effective)) setPrefsScope(effective);
     });
   }, [queueWrite, setPrefsScope]);
@@ -168,12 +227,15 @@ export function useComposerPermission({
     cancellation.current++;
     if (!draft.current) return;
     draft.current = null;
+    effective.current = null;
     setConfirmed(null);
     void resolvePrefs().catch(() => {});
   }, [resolvePrefs, sessionId, stillHere]);
 
   return {
     policy: trusted && confirmed?.target === target ? confirmed.policy : "ask",
+    settingsPolicy: confirmed?.target === target ? confirmed.scopePolicy : "ask",
+    applySettingsPermission: (next: PermissionPolicyId) => applyPermissionPolicy(next, true),
     applyPermissionPolicy,
     confirmYolo,
     refreshPolicy,
@@ -187,8 +249,18 @@ export function useComposerPermission({
       const result = pending.current;
       // A new permission choice can arrive while the send waits on a
       // provider switch. Leave that text in the draft for the user to retry.
-      return async () => (!result || await result) && version === writeVersion.current &&
-        token === cancellation.current && stillHere();
+      return async () => {
+        if (result && !(await result)) return false;
+        const sync = refreshing.current;
+        if (sync) {
+          const prefs = await sync.catch(() => null);
+          if (!prefs || (refreshing.current && refreshing.current !== sync)) return false;
+        }
+        // The change can also have finished while the provider barrier was
+        // pending, before the send calls this guard.
+        if (!result && effective.current?.target === target && effective.current.policy !== confirmed?.policy) return false;
+        return version === writeVersion.current && token === cancellation.current && stillHere();
+      };
     },
     draftPermission(view: ViewFocus, project: string | null) {
       const choice = draft.current;

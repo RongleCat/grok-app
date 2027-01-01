@@ -11,6 +11,7 @@ import { AgentConfigEditPanel } from "./AgentConfigEditPanel";
 
 vi.mock("@/lib/api", () => ({
   isTauri: () => true,
+  listen: async () => () => {},
   agentConfigEditGet: vi.fn(),
   agentConfigEditSet: vi.fn(),
   composerPrefsResolve: vi.fn(),

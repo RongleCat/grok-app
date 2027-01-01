@@ -2384,7 +2384,7 @@ export function AppWorkbench() {
   const sessionProviderChip = useSessionProviderChip();
   const permission = useComposerPermission({
     activeProject, shellSessionId: session.sessionId, currentViewFocus, prefsScope, setPrefsScope,
-    effortApplyRef, setAppDialog, tr, showToastRef,
+    effortApplyRef, setAppDialog, tr, showToastRef, refreshProjects: () => refreshProjects(),
   });
   const { policy, applyPermissionPolicy, resolvePrefs } = permission;
 
@@ -4073,18 +4073,8 @@ export function AppWorkbench() {
 
     const commit = async () => {
       try {
-        const updated = (await api.projectSetPermissionPolicy(
-          proj.id,
-          next,
-        )) as Project;
-        await refreshProjects();
-        if (activeProject?.id === proj.id) {
-          setActiveProject((p) => p?.id === proj.id
-            ? { ...p, permissionPolicy: updated.permissionPolicy ?? null }
-            : p,
-          );
-          await resolvePrefs();
-        }
+        // Every window refreshes its own project list and effective policy.
+        await api.projectSetPermissionPolicy(proj.id, next);
       } catch (e) {
         setLocalError(String(e));
       }
@@ -11615,7 +11605,7 @@ export function AppWorkbench() {
         allowedTools={allowedTools}
         applyGlobalSandboxProfile={applyGlobalSandboxProfile}
         agentConfigActions={{ confirmYolo: permission.confirmYolo, onSaved: permission.refreshPolicy }}
-        applyPermissionPolicy={applyPermissionPolicy}
+        applyPermissionPolicy={permission.applySettingsPermission}
         applySkinChoice={applySkinChoice}
         applyThemeChoice={applyThemeChoice}
         applyThemeScheduleChoice={applyThemeScheduleChoice}
@@ -11676,7 +11666,7 @@ export function AppWorkbench() {
         permissionTimeoutSec={permissionTimeoutSec}
         phoneLayout={phoneLayout}
         planEnabled={planEnabled}
-        policy={policy}
+        policy={permission.settingsPolicy}
         prHubHighlightPr={prHubHighlightPr}
         preferredAgent={preferredAgent}
         prefsScope={prefsScope}

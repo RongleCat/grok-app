@@ -183,6 +183,13 @@ CLI enum（`grok --help`）：`default | acceptEdits | auto | dontAsk | bypassPe
 草稿，首次发送通过 `session_create` 的 `permissionPolicy` 写入新会话。
 取消草稿或切换工作区后丢弃。高级设置关闭 YOLO 时也必须退出绕过审批模式。
 
+设置页的默认权限读取 `scopePermissionPolicy`，只改当前记忆范围。比如在有
+单独审批要求的聊天里修改全局默认值，输入框仍显示该聊天的实际权限。
+记忆范围由 `composer_prefs_scope_set` 单独保存。输入框和设置页提交权限时
+都带上 `expectedScope`，范围过期时停止保存并提醒用户重新选择。
+持久化修改后，主窗口和分离窗口收到 `session://permission-policy-changed`，
+各自重新读取当前会话和项目权限，同一草稿已选的权限继续保留。
+
 ### Workflow 实时日志 + Goal 会话指示（1.0 GUI）
 
 | 面 | 行为 |

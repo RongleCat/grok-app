@@ -156,6 +156,7 @@ pub fn app_invoke_handler(
         commands::models_list_available,
         commands::agents_catalog,
         commands::composer_prefs_resolve,
+        commands::composer_prefs_scope_set,
         commands::composer_prefs_set,
         // ── Permission policy, privacy & codebase indexing ──
         commands::session_set_policy,
