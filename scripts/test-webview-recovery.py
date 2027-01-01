@@ -206,10 +206,12 @@ def run(args, root):
             # inherited working directory even after the host tree has stopped.
             with subprocess.Popen([str(args.app)], cwd=root.parent, env=env, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL) as child:
+                job = None
                 try:
+                    job = runtime["runtime_job"](child)
                     exercise(child, app, sid, project, model, data)
                 finally:
-                    runtime["stop_runtime"](child)
+                    runtime["stop_runtime"](child, job)
         finally:
             server.shutdown()
 

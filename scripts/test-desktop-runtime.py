@@ -1032,9 +1032,14 @@ def run(args, root, policy):
             env["GROK_APP_TEST_FOCUS"] = "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         sampler = None
-        with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
+        # The sampler writes beside its script. Neither it nor a lingering
+        # WebView2 helper should inherit the profile as a working directory.
+        cwd = root.parent if os.name == "nt" and not args.project_writes else root
+        with subprocess.Popen([str(args.app)], cwd=cwd, env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as child:
+            job = None
             try:
+                job = runtime_job(child)
                 if args.concurrent_pairs:
                     model.exercise(child, app, args.concurrent_pairs)
                     if os.name == "nt":
@@ -1044,7 +1049,7 @@ def run(args, root, policy):
                     script = shutil.copy(HERE / "Sample-GrokWebView2.ps1", root)
                     sampler = subprocess.Popen(["powershell.exe", "-NoProfile", "-File", script,
                                                 "-AppPid", str(child.pid), "-DurationSeconds", "1800",
-                                                "-IntervalSeconds", "3"], cwd=root)
+                                                "-IntervalSeconds", "3"], cwd=root.parent)
                 missing = exercise(child, app, sid, project, model,
                                    2 if args.project_writes else args.turns, policy, args.inspect_transcript, switches)
                 if args.switch_history and (len(switches) != args.turns // 10 or
@@ -1062,7 +1067,7 @@ def run(args, root, policy):
                     check_no_webview_recovery(app)
             finally:
                 server.shutdown()
-                stop_runtime(child)
+                stop_runtime(child, job)
                 if sampler:
                     try:
                         sampler.wait(timeout=15)
@@ -1080,7 +1085,78 @@ def run(args, root, policy):
             raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
 
-def stop_runtime(child):
+def runtime_job(child):
+    """Own the disposable process tree even after a WebView2 parent exits."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class JobAccounting(ctypes.Structure):
+        _fields_ = [
+            ("user_time", ctypes.c_longlong), ("kernel_time", ctypes.c_longlong),
+            ("period_user", ctypes.c_longlong), ("period_kernel", ctypes.c_longlong),
+            ("faults", wintypes.DWORD), ("total", wintypes.DWORD),
+            ("active", wintypes.DWORD), ("terminated", wintypes.DWORD),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel.TerminateJobObject.restype = wintypes.BOOL
+    kernel.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                  wintypes.DWORD, ctypes.c_void_p)
+    kernel.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    # Popen keeps the exact process handle alive. Do not reopen by PID or
+    # enumerate unrelated desktop processes on the runner.
+    if not kernel.AssignProcessToJobObject(job, int(child._handle)):
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(job)
+        raise ctypes.WinError(error)
+
+    def finish():
+        try:
+            if not kernel.TerminateJobObject(job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # JobObjectBasicAccountingInformation. Termination can return
+            # before the last helper has released its directory handles.
+            counts = JobAccounting()
+            deadline = time.monotonic() + 8
+            while True:
+                if not kernel.QueryInformationJobObject(job, 1, ctypes.byref(counts),
+                                                        ctypes.sizeof(counts), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not counts.active:
+                    print(f"PASS Windows test job released all {counts.total} processes", flush=True)
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{counts.active} test processes still running")
+                time.sleep(.05)
+        finally:
+            kernel.CloseHandle(job)
+
+    return finish
+
+
+def stop_runtime(child, job=None):
+    if job is not None:
+        # A replaced browser's helpers need not be descendants of any
+        # current PID. They are still members of our private job.
+        try:
+            job()
+            child.wait(timeout=8)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            stop_runtime(child)
+            raise
     # Only target this live Popen while its process handle is still held.
     # Stopping the host alone leaves the CLI and WebView2 holding profile locks.
     if child.poll() is not None:

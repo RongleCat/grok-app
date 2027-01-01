@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -19,6 +20,41 @@ summarize = runtime["summarize"]
 
 
 class RuntimeCleanupTest(unittest.TestCase):
+    def test_private_job_is_reaped_even_when_the_desktop_has_already_exited(self):
+        child, finish = Mock(), Mock()
+        child.poll.return_value = 0
+        with patch("subprocess.run") as task:
+            runtime["stop_runtime"](child, finish)
+            finish.assert_called_once_with()
+            child.wait.assert_called_once_with(timeout=8)
+            task.assert_not_called()
+            with self.assertRaises(OSError):
+                runtime["stop_runtime"](child, Mock(side_effect=OSError("job failure")))
+            task.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows job object")
+    def test_windows_job_releases_a_helper_after_its_parent_has_exited(self):
+        # Synchronize on stdin so the parent cannot exit before assignment.
+        # The helper inherits a real Windows working-directory lock.
+        root = Path(tempfile.mkdtemp(prefix="desktop-job-"))
+        script = ("import subprocess,sys; sys.stdin.readline(); "
+                  "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                  "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)")
+        try:
+            with subprocess.Popen([sys.executable, "-c", script], cwd=root, stdin=subprocess.PIPE) as child:
+                job = None
+                try:
+                    job = runtime["runtime_job"](child)
+                    child.communicate(b"go\n", timeout=10)
+                    self.assertEqual(child.returncode, 0)
+                    with self.assertRaises(PermissionError):
+                        root.rmdir()
+                finally:
+                    runtime["stop_runtime"](child, job)
+        finally:
+            runtime["cleanup_runtime"](root)
+        self.assertFalse(root.exists())
+
     def test_stop_runtime_targets_only_the_live_windows_host_tree(self):
         stop = runtime["stop_runtime"]
         windows = SimpleNamespace(name="nt", path=os.path, environ={"SystemRoot": "test-windows"})
@@ -46,6 +82,7 @@ class RuntimeCleanupTest(unittest.TestCase):
         recovery = runpy.run_path(str(Path(__file__).with_name("test-webview-recovery.py")))
         run = recovery["run"]
         stop = Mock()
+        job = Mock()
         server = Mock()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "disposable"
@@ -53,14 +90,17 @@ class RuntimeCleanupTest(unittest.TestCase):
             relay = Mock(return_value=contextlib.nullcontext(server))
             fail = Mock(side_effect=RuntimeError("simulated failed check"))
             with patch.dict(run.__globals__, exercise=fail), patch("subprocess.Popen") as launch, \
-                    patch.dict(recovery["runtime"], prepare=Mock(return_value=env), stop_runtime=stop), \
+                    patch.dict(recovery["runtime"], prepare=Mock(return_value=env), stop_runtime=stop,
+                               runtime_job=job), \
                     patch.dict(recovery["runtime"]["HARNESS"], relay=relay):
                 with self.assertRaisesRegex(RuntimeError, "simulated failed check"):
                     run(Mock(app="desktop", cli="cli"), root)
             self.assertEqual(launch.call_args.kwargs["cwd"], Path(temp))
             self.assertEqual(fail.call_args.args[3], root / "app/workspaces/general")
             self.assertEqual(fail.call_args.args[5], root / "WebView2")
-            stop.assert_called_once_with(launch.return_value.__enter__.return_value)
+            child = launch.return_value.__enter__.return_value
+            job.assert_called_once_with(child)
+            stop.assert_called_once_with(child, job.return_value)
             server.shutdown.assert_called_once()
 
     def test_windows_directory_locks_retry_only_for_a_bounded_time(self):
