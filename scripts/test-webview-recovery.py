@@ -201,14 +201,15 @@ def run(args, root):
         env.update(GROK_APP_TEST_VIEWPORT="1", GROK_APP_TEST_RECOVERY="1")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
+            # The hosted runner's temp directory is outside both the checkout
+            # and this profile. Helpers from an exited browser can retain their
+            # inherited working directory even after the host tree has stopped.
+            with subprocess.Popen([str(args.app)], cwd=root.parent, env=env, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL) as child:
                 try:
                     exercise(child, app, sid, project, model, data)
                 finally:
-                    if child.poll() is None:
-                        child.terminate()
-                        child.wait(timeout=10)
+                    runtime["stop_runtime"](child)
         finally:
             server.shutdown()
 

@@ -4,9 +4,12 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
@@ -16,6 +19,68 @@ summarize = runtime["summarize"]
 
 
 class RuntimeCleanupTest(unittest.TestCase):
+    def test_stop_runtime_targets_only_the_live_windows_host_tree(self):
+        stop = runtime["stop_runtime"]
+        windows = SimpleNamespace(name="nt", path=os.path, environ={"SystemRoot": "test-windows"})
+        child = Mock(pid=4123)
+        child.poll.side_effect = [None, 1, 1]
+        with patch.dict(stop.__globals__, os=windows), patch("subprocess.run") as task:
+            stop(child)
+            stop(child)  # An exited PID must never be targeted again.
+        task.assert_called_once()
+        self.assertEqual(task.call_args.args[0], [
+            os.path.join("test-windows", "System32", "taskkill.exe"), "/PID", "4123", "/T", "/F",
+        ])
+        child.terminate.assert_not_called()
+
+        child = Mock(pid=4124)
+        child.poll.return_value = None
+        with patch.dict(stop.__globals__, os=windows), patch(
+                "subprocess.run", side_effect=subprocess.TimeoutExpired("taskkill.exe", 15)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stop(child)
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once_with(timeout=8)
+
+    def test_recovery_keeps_inherited_cwd_outside_profile_and_cleans_up_on_failure(self):
+        recovery = runpy.run_path(str(Path(__file__).with_name("test-webview-recovery.py")))
+        run = recovery["run"]
+        stop = Mock()
+        server = Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "disposable"
+            env = {"WEBVIEW2_USER_DATA_FOLDER": str(root / "WebView2")}
+            relay = Mock(return_value=contextlib.nullcontext(server))
+            fail = Mock(side_effect=RuntimeError("simulated failed check"))
+            with patch.dict(run.__globals__, exercise=fail), patch("subprocess.Popen") as launch, \
+                    patch.dict(recovery["runtime"], prepare=Mock(return_value=env), stop_runtime=stop), \
+                    patch.dict(recovery["runtime"]["HARNESS"], relay=relay):
+                with self.assertRaisesRegex(RuntimeError, "simulated failed check"):
+                    run(Mock(app="desktop", cli="cli"), root)
+            self.assertEqual(launch.call_args.kwargs["cwd"], Path(temp))
+            self.assertEqual(fail.call_args.args[3], root / "app/workspaces/general")
+            self.assertEqual(fail.call_args.args[5], root / "WebView2")
+            stop.assert_called_once_with(launch.return_value.__enter__.return_value)
+            server.shutdown.assert_called_once()
+
+    def test_windows_directory_locks_retry_only_for_a_bounded_time(self):
+        def windows_error(code):
+            error = OSError("directory busy")
+            error.winerror = code
+            return error
+
+        with tempfile.TemporaryDirectory() as parent, patch("time.sleep"):
+            root = Path(parent)
+            with patch("shutil.rmtree", side_effect=[
+                    windows_error(32), windows_error(33), windows_error(145), None]) as remove:
+                runtime["cleanup_runtime"](root)
+                self.assertEqual(remove.call_count, 4)
+            for code, count in [(32, 20), (87, 1)]:
+                with patch("shutil.rmtree", side_effect=windows_error(code)) as remove:
+                    with self.assertRaises(OSError):
+                        runtime["cleanup_runtime"](root)
+                    self.assertEqual(remove.call_count, count)
+
     def test_webview_lock_removed_during_cleanup(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent) / "runtime"

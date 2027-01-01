@@ -958,16 +958,7 @@ def run(args, root, policy):
                     raise RuntimeError("WebView2 sampling ended before the desktop run finished")
             finally:
                 server.shutdown()
-                if os.name == "nt" and child.poll() is None:
-                    # Stop only our test tree, including the CLI and WebView2.
-                    subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                if child.poll() is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
+                stop_runtime(child)
                 if sampler:
                     try:
                         sampler.wait(timeout=15)
@@ -984,15 +975,39 @@ def run(args, root, policy):
             raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
 
+def stop_runtime(child):
+    # Only target this live Popen while its process handle is still held.
+    # Stopping the host alone leaves the CLI and WebView2 holding profile locks.
+    if child.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+            subprocess.run([taskkill, "/PID", str(child.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=8)
+
+
 def cleanup_runtime(root):
     # WebView2 can still hold a lock or remove it between scandir and unlink.
     for attempt in range(20):
         try:
             shutil.rmtree(root)
             return
-        except (PermissionError, FileNotFoundError):
-            if not root.exists():
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not root.exists():
                 return
+            # Sharing/lock violation or a late file appearing before rmdir.
+            if (not isinstance(error, (PermissionError, FileNotFoundError))
+                    and getattr(error, "winerror", None) not in (32, 33, 145)):
+                raise
             if attempt == 19:
                 raise
             time.sleep(.5)
