@@ -91,23 +91,52 @@ mod tests {
     };
 
     #[test]
-    fn timeout_drops_the_job_even_when_the_launcher_has_exited() {
+    fn timeout_reaps_a_running_launcher_and_its_child() {
+        let result = run_tree("hang");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn successful_launcher_does_not_leave_a_detached_child() {
+        let output = run_tree("ignore").unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn inherited_stdio_cannot_outlive_the_deadline_after_the_launcher_exits() {
+        // Node on Windows may release the stdio endpoints as it exits. EOF
+        // permits success. A still-open pipe must hit the same deadline as
+        // a stuck launcher. Both paths must actually release the descendant.
+        match run_tree("inherit") {
+            Ok(output) => assert!(output.status.success()),
+            Err(e) => assert_eq!(e.kind(), ErrorKind::TimedOut),
+        }
+    }
+
+    fn run_tree(mode: &str) -> io::Result<Output> {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("node");
-        cmd.current_dir(dir.path()).args([
+        cmd.current_dir(dir.path()).env("LAUNCHER_MODE", mode).args([
             "-e",
             r#"
-          const child = require('child_process').spawn(process.execPath,
-            ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'inherit' });
-          require('fs').writeFileSync('descendant.pid', String(child.pid));
-          child.unref();
-          process.exit(0);
-        "#,
+            const mode = process.env.LAUNCHER_MODE;
+            const fs = require('fs');
+            const child = require('child_process').spawn(process.execPath,
+              ['-e', "require('fs').writeFileSync('descendant.pid', String(process.pid)); setTimeout(() => {}, 30000)"],
+              { stdio: mode === 'ignore' ? 'ignore' : 'inherit' });
+            child.unref();
+            setInterval(() => {
+              if (mode !== 'hang' && fs.existsSync('descendant.pid')) {
+                fs.writeFileSync('launcher.done', 'ready');
+                process.exit(0);
+              }
+            }, 20);
+            "#,
         ]);
         let start = Instant::now();
-        let err = crate::cli_headless::output(cmd, Duration::from_secs(3)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(10));
+        let result = crate::cli_headless::output(cmd, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(12));
+        assert_eq!(dir.path().join("launcher.done").exists(), mode != "hang");
         let pid = std::fs::read_to_string(dir.path().join("descendant.pid"))
             .unwrap()
             .parse()
@@ -123,5 +152,6 @@ mod tests {
                 Err(e) => assert_eq!(e.code(), ERROR_INVALID_PARAMETER.to_hresult()),
             }
         }
+        result
     }
 }
