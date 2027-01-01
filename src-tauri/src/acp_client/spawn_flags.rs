@@ -699,18 +699,6 @@ pub fn local_leader_spawn_flag(use_leader: bool, socket_present: bool) -> &'stat
     leader_spawn_flag(use_leader && socket_present)
 }
 
-#[cfg(test)]
-mod local_leader_spawn_tests {
-    use super::local_leader_spawn_flag;
-
-    #[test]
-    fn missing_socket_falls_back_but_present_socket_keeps_leader() {
-        assert_eq!(local_leader_spawn_flag(true, false), "--no-leader");
-        assert_eq!(local_leader_spawn_flag(true, true), "--leader");
-        assert_eq!(local_leader_spawn_flag(false, true), "--no-leader");
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSpawnSpec {
     pub name: String,
@@ -783,4 +771,16 @@ pub fn should_authenticate_cached_token(custom_route: bool, has_cached_token: bo
 /// `authenticate(cached_token)` loads.
 pub fn has_cached_token_for_authenticate() -> bool {
     crate::account::read_auth_profile().signed_in
+}
+
+#[cfg(test)]
+mod local_leader_spawn_tests {
+    use super::local_leader_spawn_flag;
+
+    #[test]
+    fn missing_socket_falls_back_but_present_socket_keeps_leader() {
+        assert_eq!(local_leader_spawn_flag(true, false), "--no-leader");
+        assert_eq!(local_leader_spawn_flag(true, true), "--leader");
+        assert_eq!(local_leader_spawn_flag(false, true), "--no-leader");
+    }
 }
