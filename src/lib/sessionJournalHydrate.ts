@@ -34,6 +34,7 @@ import {
   type SessionState,
 } from "@/lib/session";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
+import { seedSessionJournalPoll } from "./sessionJournalPoll";
 import {
   SESSION_JOURNAL_LOAD_TIMEOUT_MS,
   isSessionJournalTimeoutError,
@@ -42,6 +43,7 @@ import {
 
 export type JournalIo = {
   isTauri: () => boolean;
+  coldSnapshot?: (id: string) => Promise<api.JournalPollResult>;
   sessionMessages: (
     id: string,
     opts: { reconcile: boolean },
@@ -79,11 +81,24 @@ export { SESSION_JOURNAL_LOAD_TIMEOUT_MS };
 
 const defaultIo: JournalIo = {
   isTauri: () => api.isTauri(),
+  coldSnapshot: (id) => api.pollSessionJournal(id, ""),
   sessionMessages: (id, opts) => api.sessionMessages(id, opts),
   sessionResolveRelativeMedia: (id, rels) =>
     api.sessionResolveRelativeMedia(id, rels),
   pathsClassify: (paths) => api.pathsClassify(paths),
 };
+
+async function readJournal(io: JournalIo, id: string, reconcile: boolean, cold: boolean) {
+  if (cold && !reconcile && io.isTauri() && io.coldSnapshot) {
+    // Same non-reconciling read as before, with the exact disk revision.
+    // Missing or malformed files require the ordinary open/recovery path.
+    const result = await io.coldSnapshot(id).catch(() => null);
+    if (result?.messages && result.appendedTo == null) {
+      return { stored: result.messages, revision: result.revision };
+    }
+  }
+  return { stored: await io.sessionMessages(id, { reconcile }), revision: "" };
+}
 
 /** Strip grok-automation fences from assistant bodies for display. */
 export function stripAutomationFences(rows: ChatMessage[]): ChatMessage[] {
@@ -270,8 +285,8 @@ export async function hydrateSessionJournal(opts: {
   const initial = store.getCached(sessionId);
 
   try {
-    const stored = await withJournalLoadDeadline(
-      io.sessionMessages(sessionId, { reconcile }),
+    const { stored, revision } = await withJournalLoadDeadline(
+      readJournal(io, sessionId, reconcile, !initial?.length),
       loadTimeoutMs,
     );
     if (!opts.stillThisOpen() || store.wasDeleted(sessionId)) {
@@ -330,6 +345,7 @@ export async function hydrateSessionJournal(opts: {
     store.setMessages(stripped);
     if (!reconcile) store.finishJournalLoad(sessionId);
     store.rememberDiskSnapshot(sessionId, fromDisk ? undefined : cachedBeforePaint, stripped);
+    if (fromDisk && revision) seedSessionJournalPoll(sessionId, revision, stripped);
 
     const refinePromise = reconcile
       ? undefined

@@ -23,11 +23,26 @@ type Replay = { id: string; revision: string } & (
   { rows: ChatMessage[]; prefix?: never } | { rows?: never; prefix: AppliedPrefix }
 );
 
-const cancellations = new Set<(id: string, keepReplay: boolean) => void>();
+const listeners = new Set<{
+  cancel: (id: string, keepReplay: boolean) => void;
+  seed: (id: string, revision: string, rows: ChatMessage[]) => void;
+}>();
+
+function revisionBytes(revision: string): number {
+  return Number(/^(\d+):[a-f0-9]{64}$/.exec(revision)?.[1]);
+}
+
+/** The first large post-turn read may never finish before a new turn starts.
+ * Use the already painted cold read, without retaining its disk projection. */
+export function seedSessionJournalPoll(id: string, revision: string, rows: ChatMessage[]): void {
+  const bytes = revisionBytes(revision);
+  if (!(bytes > 0) || (bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS)) return;
+  for (const listener of listeners) listener.seed(id, revision, rows);
+}
 
 /** A rewind must invalidate reads of the old tail, even for the same id. */
 export function cancelSessionJournalPoll(id: string, reason?: "new-turn"): void {
-  for (const cancel of cancellations) cancel(id, reason === "new-turn");
+  for (const listener of listeners) listener.cancel(id, reason === "new-turn");
 }
 
 export function createSessionJournalPoll(opts: {
@@ -50,7 +65,13 @@ export function createSessionJournalPoll(opts: {
     clearTimeout(current.timer);
     current = null;
   }
-  cancellations.add(cancel);
+  function seed(id: string, revision: string, rows: ChatMessage[]) {
+    if (!opts.isViewing(id) || opts.projection(id) !== rows || !opts.confirmed?.(id, rows)) return;
+    const prefix = rememberAppliedPrefix(rows, rows, true);
+    if (prefix) replay = { id, revision, prefix };
+  }
+  const listener = { cancel, seed };
+  listeners.add(listener);
 
   function active(poll: Poll): boolean {
     if (current !== poll) return false;
@@ -97,7 +118,7 @@ export function createSessionJournalPoll(opts: {
     if (!active(poll)) return;
     poll.revision = result.revision;
     poll.projection = opts.projection(id);
-    const bytes = Number(/^(\d+):[a-f0-9]{64}$/.exec(result.revision)?.[1]);
+    const bytes = revisionBytes(result.revision);
     replay = undefined;
     if (!(bytes > 0)) return;
     if (!prefix && bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS) {
@@ -149,7 +170,7 @@ export function createSessionJournalPoll(opts: {
     disposed = true;
     replay = undefined;
     if (current) cancel(current.id);
-    cancellations.delete(cancel);
+    listeners.delete(listener);
   }
 
   return { schedule, dispose };
