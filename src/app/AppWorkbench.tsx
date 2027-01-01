@@ -579,11 +579,7 @@ import { resolveSidePathDeepLink } from "@/lib/sidePathDeepLink";
 
 import { WorkbenchAppDialogStage } from "@/app/WorkbenchAppDialogStage";
 import { WorkbenchComposerModals } from "@/app/WorkbenchComposerModals";
-import {
-  mergeSessionChange,
-  sessionChangesFromMessages,
-  summarizeSessionChanges,
-} from "@/lib/sessionChanges";
+import { summarizeSessionChanges } from "@/lib/sessionChanges";
 
 
 const AutomationsPage = lazy(async () => {
@@ -1018,7 +1014,7 @@ export function AppWorkbench() {
    * Files written/edited by agent tools per session (Changes / diff panel).
    * Live tool events may enrich entries with before/after snippets.
    */
-  const { sessionChangesById, setSessionChangesById, changesFor } =
+  const { sessionChangesById, setSessionChangesById, changesFor, restoreChanges } =
     useSessionFileChanges();
   const {
     getDraft,
@@ -3319,25 +3315,7 @@ export function AppWorkbench() {
     };
     host.hydrate.applyOpenResult = (sessionId, result) => {
       if (result.status === "applied") {
-        setSessionChangesById((prev) => {
-          const existing = prev[sessionId] ?? [];
-          let list = result.changesFromHistory;
-          for (const e of existing) {
-            if (e.before != null || e.after != null) {
-              list = mergeSessionChange(list, {
-                toolCallId: e.toolCallId,
-                title: e.title,
-                kind: e.toolKind,
-                status: e.status,
-                path: e.path,
-                before: e.before,
-                after: e.after,
-                updatedAt: e.updatedAt,
-              });
-            }
-          }
-          return { ...prev, [sessionId]: list };
-        });
+        if (!result.unchanged) restoreChanges(sessionId, result.painted, result.changesFromHistory);
         setContextUsage(result.usage);
         void tryApplyAutomationFromSession(sessionId);
         if (result.scheduledFromJournal) {
@@ -8040,7 +8018,7 @@ export function AppWorkbench() {
           restoreFiles,
         });
 
-        await refreshRewoundTranscript(sessionId, targetPromptIndex, invalidateOpenPipelines);
+        await refreshRewoundTranscript(sessionId, targetPromptIndex, invalidateOpenPipelines, api.sessionMessages, restoreChanges);
 
         setRewindTimeline(null);
         setRewindConfirm(null);
@@ -8096,7 +8074,7 @@ export function AppWorkbench() {
           }
         }
         await api.sessionRewindDropLastUser(sessionId);
-        await refreshRewoundTranscript(sessionId, null, invalidateOpenPipelines);
+        await refreshRewoundTranscript(sessionId, null, invalidateOpenPipelines, api.sessionMessages, restoreChanges);
         setRewindTimeline(null);
         setRewindConfirm(null);
         setRewindRestoreFiles(false);
@@ -11156,6 +11134,7 @@ export function AppWorkbench() {
           try {
             await api.sessionRewindDropLastUser(sessionId);
             invalidateRewoundHistory(sessionId, invalidateOpenPipelines);
+            restoreChanges(sessionId, messagesBySessionRef.current.get(sessionId) ?? []);
           } catch (e) {
             // The bubble was already replaced. A failed rewind must not send,
             // or the agent answers the prompt that is no longer on screen.
@@ -11345,52 +11324,14 @@ export function AppWorkbench() {
   ).trim();
 
   /** Ensure Review sees session tool edits even if live merge missed paths (#998). */
-  const seedSessionChangesForReview = useCallback(
-    (focusPath?: string | null) => {
-      const sid = (
-        session.sessionId ||
-        viewingSessionIdRef.current ||
-        ""
-      ).trim();
-      if (!sid) return;
-      const focus = (focusPath || "").trim();
-      // Also try the alternate id so display/seed cannot diverge.
-      const alt = (session.sessionId || "").trim();
-      const ids = Array.from(new Set([sid, alt].filter(Boolean)));
-      setSessionChangesById((prev) => {
-        let next = prev;
-        for (const id of ids) {
-          let list = next[id] ?? [];
-          const msgs = messagesBySessionRef.current.get(id) ?? [];
-          for (const c of sessionChangesFromMessages(msgs)) {
-            list = mergeSessionChange(list, {
-              toolCallId: c.toolCallId,
-              title: c.title,
-              kind: c.toolKind,
-              status: c.status,
-              path: c.path,
-              before: c.before,
-              after: c.after,
-              updatedAt: c.updatedAt,
-            });
-          }
-          if (focus) {
-            list = mergeSessionChange(list, {
-              kind: "write",
-              status: "completed",
-              path: focus,
-            });
-          }
-          next = { ...next, [id]: list };
-        }
-        return next;
-      });
-    },
-    [session.sessionId],
-  );
+  const seedSessionChangesForReview = useCallback(() => {
+    const sid = (session.sessionId || viewingSessionIdRef.current || "").trim();
+    const rows = sid && messagesBySessionRef.current.get(sid);
+    if (rows) restoreChanges(sid, rows);
+  }, [session.sessionId, restoreChanges]);
 
   const onThreadOpenSessionChanges = useCallback(() => {
-    seedSessionChangesForReview(null);
+    seedSessionChangesForReview();
     // Open Review synchronously — do not rely only on openRequest races (#998).
     openReview();
     setResourceOpenTarget({ type: "changes" });
@@ -11399,7 +11340,7 @@ export function AppWorkbench() {
   const onThreadOpenModifiedPath = useCallback(
     (path: string) => {
       const p = (path || "").trim();
-      seedSessionChangesForReview(p);
+      seedSessionChangesForReview();
       // Synchronously ensure Review tab exists before aside paint (#998).
       openReview();
       if (p) focusReviewPath(p);

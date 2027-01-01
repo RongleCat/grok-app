@@ -8,8 +8,9 @@ import {
   isToolStepMessage,
   parseToolStepContent,
   toolStepDisplayTitle,
+  toolStepStatus,
 } from "./session";
-import { isEditToolKind } from "./sessionChanges";
+import { editCompleted, isEditToolKind, resolveSessionChangePath } from "./sessionChanges";
 import {
   isContextToolKind,
   summarizeToolDisplay,
@@ -85,14 +86,6 @@ function resolveKind(m: ChatMessage): string {
   return "";
 }
 
-function resolveStatusRaw(m: ChatMessage): string {
-  if (m.toolStatus?.trim()) return m.toolStatus.trim();
-  if (m.content?.startsWith("tool_step|")) {
-    return parseToolStepContent(m.content)?.status?.trim() || "";
-  }
-  return m.streaming ? "in_progress" : "completed";
-}
-
 function resolveDetail(m: ChatMessage): string | undefined {
   if (m.toolDetail?.trim()) return m.toolDetail.trim();
   if (m.content?.startsWith("tool_step|")) {
@@ -117,16 +110,17 @@ export function activityToolFromMessage(
   const id = resolveId(m);
   if (!id) return null;
   const kind = resolveKind(m);
-  const status = normalizeTaskStatus(resolveStatusRaw(m), m.streaming);
+  const status = normalizeTaskStatus(toolStepStatus(m), m.streaming);
   const name = toolStepDisplayTitle(m) || kind.replace(/_/g, " ") || id;
-  const path = resolvePath(m);
+  const input = m.toolInput || parseToolStepContent(m.content ?? "")?.input;
+  const path = resolvePath(m) || (isEditToolKind(kind) && resolveSessionChangePath({ input })) || undefined;
   const detail = resolveDetail(m);
   const display = summarizeToolDisplay({
     kind,
     title: name,
     detail,
     path,
-    input: parseToolStepContent(m.content ?? "")?.input,
+    input,
   });
   const parentId = (m.toolParentId || "").trim() || undefined;
   return {
@@ -199,23 +193,26 @@ export function buildTurnActivity(
 
   const byId = new Map<string, TurnActivityTool>();
   const order: string[] = [];
+  const edited = new Map<string, string>();
 
   for (let i = from; i < messages.length; i++) {
-    const tool = activityToolFromMessage(messages[i]!);
+    const row = messages[i]!;
+    const tool = activityToolFromMessage(row);
     if (!tool) continue;
     if (!byId.has(tool.id)) order.push(tool.id);
     byId.set(tool.id, tool);
+    if (tool.path && isEditToolKind(tool.kind) && !tool.isError &&
+        !row.streaming && editCompleted(toolStepStatus(row))) {
+      edited.set(tool.id, tool.path);
+    } else {
+      edited.delete(tool.id);
+    }
   }
 
   const tools = order.map((id) => byId.get(id)!).filter(Boolean);
   const errorCount = tools.filter((t) => t.status === "failed" || t.isError)
     .length;
   const runningCount = tools.filter((t) => t.status === "running").length;
-  const pathSet = new Set<string>();
-  for (const t of tools) {
-    if (t.path && isEditToolKind(t.kind)) pathSet.add(t.path);
-  }
-
   return {
     afterUserMessageId,
     tools,
@@ -223,7 +220,7 @@ export function buildTurnActivity(
     stepCount: tools.length,
     errorCount,
     runningCount,
-    modifiedPaths: Array.from(pathSet),
+    modifiedPaths: [...new Set(edited.values())],
     shouldExpand: errorCount > 0,
   };
 }

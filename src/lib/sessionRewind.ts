@@ -1,3 +1,4 @@
+import type { ChatMessage } from "./session/types";
 import { sessionConnect, sessionMessages } from "./api/session";
 import { isSessionNotLiveError, type SessionSnapshot } from "./session/types";
 import { truncateBeforeLastUser, truncateThroughUserPrompt } from "./session/rewind";
@@ -31,18 +32,22 @@ export async function refreshRewoundTranscript(
   keep: number | null,
   invalidateOpen: () => void,
   read = sessionMessages,
+  onProjection?: (id: string, rows: ChatMessage[]) => void,
 ): Promise<void> {
   invalidateRewoundHistory(id, invalidateOpen);
   transcripts.patchSession(id, (rows) =>
     keep == null ? truncateBeforeLastUser(rows) : truncateThroughUserPrompt(rows, keep),
   );
   const cut = transcripts.getCached(id);
+  onProjection?.(id, cut ?? []);
   if (transcripts.getViewingSessionId() !== id) return;
   try {
     const stored = await withJournalLoadDeadline(read(id, { reconcile: false }));
     // A later send, navigation or rewind owns its own projection.
     if (transcripts.getCached(id) !== cut) return;
-    transcripts.patchSession(id, () => projectTrimmedJournalToChat(stored));
+    const restored = projectTrimmedJournalToChat(stored);
+    transcripts.patchSession(id, () => restored);
+    onProjection?.(id, restored);
     transcripts.finishJournalLoad(id);
   } catch (error) {
     transcripts.abortJournalLoad(id);

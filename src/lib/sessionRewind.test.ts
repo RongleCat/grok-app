@@ -21,7 +21,10 @@ describe("rewind transcript ownership", () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     const read = vi.fn().mockRejectedValue(new Error("IPC lost"));
     try {
-      await refreshRewoundTranscript("a", null, invalidate, read);
+      const projected = vi.fn();
+      await refreshRewoundTranscript("a", null, invalidate, read, projected);
+      expect(projected).toHaveBeenCalledWith("a", [user("keep")]);
+      expect(projected).toHaveBeenCalledOnce();
       expect(read).toHaveBeenCalledWith("a", { reconcile: false });
       expect(invalidate).toHaveBeenCalledOnce();
       expect(transcripts.getMessages()).toEqual([user("keep")]);
@@ -41,10 +44,12 @@ describe("rewind transcript ownership", () => {
   });
 
   it("does not overwrite a newer send on the same chat", async () => {
+    const projected = vi.fn();
     await refreshRewoundTranscript("a", null, vi.fn(), async () => {
       transcripts.patchSession("a", (prev) => [...prev, user("new")]);
       return [user("keep")];
-    });
+    }, projected);
+    expect(projected).toHaveBeenCalledOnce();
     expect(transcripts.getMessages()).toEqual([user("keep"), user("new")]);
   });
 

@@ -7,6 +7,7 @@ import { matchReviewFocus } from "./reviewFocusPaths";
 import { countPatchDelta } from "./reviewDiff";
 import {
   buildUnifiedDiff,
+  canPreviewCreatedFile,
   completedEditPath,
   editCompleted,
   normalizePath,
@@ -125,7 +126,7 @@ export function buildTurnChangedFileCards(
     let patch: string | null = null;
     if (typeof change.before === "string" && typeof change.after === "string") {
       patch = buildUnifiedDiff(rel, change.before, change.after);
-    } else if (typeof change.after === "string" && change.before == null) {
+    } else if (typeof change.after === "string" && canPreviewCreatedFile(change.toolKind)) {
       patch = buildUnifiedDiff(rel, "", change.after);
     }
 

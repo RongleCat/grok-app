@@ -90,6 +90,18 @@ describe("isEditToolKind", () => {
     expect(isEditToolKind("grep")).toBe(false);
     expect(isEditToolKind("")).toBe(false);
   });
+
+  it.each(["write_file", "WriteFile", "str_replace", "multi-edit", "EditNotebook",
+    "apply_file_patch", "ssh_write_file", "server__write", "mcp__fs__edit_file"])(
+    "keeps file tool alias %s", (kind) => expect(isEditToolKind(kind)).toBe(true),
+  );
+
+  it.each(["dispatch_agent", "preview_patch", "open_in_editor", "clipboard_write_image",
+    "get_pull_request_patch", "read_write", "file_write_preview", "mcp__edit__read_file"])(
+    "does not convert a successful %s into an edit", (kind) => {
+      expect(mergeSessionChange([], { kind, path: "A.txt", status: "completed" })).toEqual([]);
+    },
+  );
 });
 
 describe("resolveSessionChangePath", () => {
@@ -130,6 +142,13 @@ describe("EMPTY_SESSION_FILE_CHANGES", () => {
 });
 
 describe("mergeSessionChange", () => {
+  it("never uses another tool call's old input for an overwrite with no before-image", () => {
+    const path = "A.txt", kind = "write", status = "completed";
+    const first = mergeSessionChange([], { toolCallId: "1", kind, status, path, before: "v1", after: "v2" });
+    const second = mergeSessionChange(first, { toolCallId: "2", kind, status, path, after: "v3" });
+    expect(second[0]?.before).toBeUndefined();
+    expect(sessionFileLineDelta(second[0]!)).toBeNull();
+  });
   it("keeps the newer patch when an earlier write in the same turn is repaired", () => {
     const turn = "ad725f6a-a3fc-49dd-9b57-aea20212d4eb";
     const ids = ["first", "second"].map((name) => name + "::turn:" + turn);
@@ -306,6 +325,19 @@ describe("mergeSessionChange", () => {
 });
 
 describe("sessionChangesFromMessages", () => {
+  it("does not promote assistant prose, empty status, opaque ids or failures to file edits", () => {
+    const messages: ChatMessage[] = [
+      { id: "u", role: "user", content: "Edit A.txt" },
+      { id: "a", role: "assistant", content: "I changed A.txt" },
+      { id: "a2", role: "assistant", marker: "tool_step", content: "tool_step|completed|write|Write\ninput:A.txt" },
+      { id: "tool-no-result", role: "tool", content: "tool_step||write|Write\ninput:A.txt" },
+      { id: "tool-no-status", role: "tool", content: "Edited", toolKind: "write", toolPath: "B.txt" },
+      { id: "tool-write-id", role: "tool", content: "tool_step|completed||Called\ninput:C.txt" },
+      { id: "tool-err", role: "tool", content: "tool_step|denied|write|Write\ninput:D.txt", toolStatus: "completed" },
+    ];
+    expect(sessionChangesFromMessages(messages)).toEqual([]);
+    expect(sessionChangesFromMessages(weaveToolsIntoAssistantSegments(messages))).toEqual([]);
+  });
   it.each(["denied", "rejected", "failed", "cancelled", "in_progress", "completed"])(
     "keeps raw %s writes consistent before and after timeline projection",
     (status) => {

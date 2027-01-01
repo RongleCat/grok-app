@@ -3,6 +3,7 @@ import type { ChatMessage } from "./session";
 import {
   buildTurnActivity,
   groupActivitySegments,
+  tasksFromTurnActivity,
   turnNeedsActivityNarrative,
   type TurnActivityTool,
 } from "./turnActivity";
@@ -37,6 +38,19 @@ function tool(
 }
 
 describe("turnActivity", () => {
+  it("only counts explicitly completed file edits and never labels refusals as successes", () => {
+    const rows = ["denied", "failed", "pending", "cancelled", "complete", "unknown"].map(status =>
+      tool(status, { kind: "write", status, path: status + ".ts" }));
+    rows.push(tool("error-flag", { kind: "write", path: "errored.ts", isError: true }));
+    rows.push({ id: "tool-j", role: "tool", content: "tool_step|completed|write|Write\ninput:src/j.ts" });
+    rows.push({ id: "tool-no-outcome", role: "tool", content: "Write", toolKind: "write", toolPath: "none.ts" });
+    const activity = buildTurnActivity(rows);
+    expect(activity.modifiedPaths).toEqual(["complete.ts", "src/j.ts"]);
+    expect(tasksFromTurnActivity(activity).map((task) => task.status)).toEqual([
+      "failed", "failed", "running", "cancelled", "completed", "unknown", "failed", "completed", "unknown",
+    ]);
+  });
+
   it("collects tools after last user and counts errors", () => {
     const messages: ChatMessage[] = [
       { id: "u0", role: "user", content: "old" },

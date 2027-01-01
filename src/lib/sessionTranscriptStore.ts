@@ -175,6 +175,14 @@ class SessionTranscriptStore {
   private viewingIdResolver: (() => string | null) | null = null;
   private contentListeners = new Set<Listener>();
   private metaListeners = new Set<Listener>();
+  private evictionListeners = new Set<(id: string) => void>();
+
+  /** Derived caches can release the same idle session as its journal. */
+  subscribeEviction(listener: (id: string) => void): () => void {
+    this.evictionListeners.add(listener);
+    return () => { this.evictionListeners.delete(listener); };
+  }
+
   /** Leading+trailing throttle for non-structural content growth. */
   private contentThrottleTimer: ReturnType<typeof setTimeout> | null = null;
   private contentNotifyQueued = false;
@@ -495,6 +503,7 @@ class SessionTranscriptStore {
       } else {
         this.bySession.delete(sid);
         this.hydratedSessionIds.delete(sid);
+        for (const notify of this.evictionListeners) notify(sid);
       }
     }
   }

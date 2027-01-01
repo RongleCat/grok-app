@@ -11,6 +11,7 @@ import {
   isToolStepMessage,
   parseToolStepContent,
   toolStepDisplayTitle,
+  toolStepStatus,
 } from "./session";
 import { isAbsoluteFsPath } from "./pathRefs";
 
@@ -19,6 +20,7 @@ export type AgentTaskStatus =
   | "running"
   | "completed"
   | "failed"
+  | "unknown"
   | "cancelled";
 
 export interface AgentTask {
@@ -236,10 +238,11 @@ const RUNNING_STATUSES = new Set([
   "in_progress",
   "pending",
   "running",
+  "awaiting_permission",
   "",
 ]);
 
-const FAILED_STATUSES = new Set(["failed", "error", "rejected"]);
+const FAILED_STATUSES = new Set(["failed", "error", "rejected", "denied"]);
 
 const CANCELLED_STATUSES = new Set(["cancelled", "canceled"]);
 
@@ -272,11 +275,10 @@ export function normalizeTaskStatus(
   status: string | null | undefined,
   streaming?: boolean,
 ): AgentTaskStatus {
-  if (streaming) return "running";
   const s = (status || "").toLowerCase().trim();
-  if (!s || RUNNING_STATUSES.has(s)) return "running";
   if (FAILED_STATUSES.has(s)) return "failed";
   if (CANCELLED_STATUSES.has(s)) return "cancelled";
+  if (streaming || (s && RUNNING_STATUSES.has(s))) return "running";
   if (
     s === "completed" ||
     s === "complete" ||
@@ -285,8 +287,9 @@ export function normalizeTaskStatus(
   ) {
     return "completed";
   }
-  // Unknown terminal-ish labels → treat as completed for display.
-  return "completed";
+  // Keep a legacy row visible without claiming a successful result or
+  // inventing a running task that never receives another event.
+  return "unknown";
 }
 
 export function isLongRunningToolKind(kind: string | null | undefined): boolean {
@@ -327,14 +330,6 @@ function resolveKind(m: ChatMessage): string {
   return "";
 }
 
-function resolveStatusRaw(m: ChatMessage): string {
-  if (m.toolStatus?.trim()) return m.toolStatus.trim();
-  if (m.content?.startsWith("tool_step|")) {
-    return parseToolStepContent(m.content)?.status?.trim() || "";
-  }
-  return m.streaming ? "in_progress" : "completed";
-}
-
 function resolveDetail(m: ChatMessage): string | undefined {
   if (m.toolDetail?.trim()) return m.toolDetail.trim();
   if (m.content?.startsWith("tool_step|")) {
@@ -369,8 +364,7 @@ export function taskFromToolMessage(m: ChatMessage): AgentTask | null {
   const id = resolveId(m);
   if (!id) return null;
   const kind = resolveKind(m);
-  const statusRaw = resolveStatusRaw(m);
-  const status = normalizeTaskStatus(statusRaw, m.streaming);
+  const status = normalizeTaskStatus(toolStepStatus(m), m.streaming);
   const name = toolStepDisplayTitle(m) || kind.replace(/_/g, " ") || id;
   const parentId = resolveParentId(m);
   const detail = resolveDetail(m);
@@ -642,13 +636,14 @@ export function filterSessionTasks(
   );
 }
 
-/** Status message keys under activity.* for existing i18n. */
+/** Status labels, including legacy records without an outcome. */
 export function taskStatusMessageKey(
   status: AgentTaskStatus,
 ):
   | "activity.running"
   | "activity.done"
   | "activity.failed"
+  | "context.sourceUnknown"
   | "activity.cancelled" {
   switch (status) {
     case "running":
@@ -657,7 +652,9 @@ export function taskStatusMessageKey(
       return "activity.failed";
     case "cancelled":
       return "activity.cancelled";
-    default:
+    case "completed":
       return "activity.done";
+    default:
+      return "context.sourceUnknown";
   }
 }

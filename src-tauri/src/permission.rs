@@ -58,24 +58,42 @@ impl PermissionPolicy {
     }
 }
 
-/// Tools treated as file edits for `acceptEdits` mode (aligned with Grok Build docs).
+/// Only known local edit operations are eligible for implicit approval.
+/// Review can display a wider set of edits, including namespaced MCP tools.
 pub fn is_edit_tool(tool_name: &str) -> bool {
-    let t = tool_name.to_lowercase();
+    let name = tool_name.trim().to_ascii_lowercase();
     matches!(
-        t.as_str(),
-        "search_replace"
-            | "write"
+        name.as_str(),
+        "write"
+            | "write_file"
+            | "write-file"
+            | "writefile"
+            | "fs.write"
+            | "write_text_file"
+            | "write_to_file"
+            | "overwrite"
             | "edit"
-            | "apply_patch"
-            | "str_replace"
-            | "strreplace"
-            | "create_file"
-            | "delete_file"
+            | "edit_file"
+            | "edit-file"
+            | "editfile"
+            | "fs.edit"
+            | "multi_edit"
+            | "multiedit"
             | "notebook_edit"
             | "editnotebook"
-    ) || t.contains("edit")
-        || t.contains("write")
-        || t.contains("replace")
+            | "notebookedit"
+            | "search_replace"
+            | "searchreplace"
+            | "search_and_replace"
+            | "replace"
+            | "str_replace"
+            | "strreplace"
+            | "str_replace_editor"
+            | "replace_in_file"
+            | "apply_patch"
+            | "create_file"
+            | "delete_file"
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +141,7 @@ pub fn should_widen_session_allow(policy: PermissionPolicy) -> bool {
 /// Treating that title as an fs path made default-workspace sessions look
 /// "outside project" and skipped session-allow (#1241).
 pub fn permission_path_target(raw: &serde_json::Value, tool_name: &str) -> String {
-    if is_shell_tool(tool_name) {
+    if is_shell_tool(tool_name) || is_edit_tool(tool_name) {
         extract_structured_path_target(raw)
     } else {
         extract_path_target(raw)
@@ -559,7 +577,9 @@ pub fn may_auto_allow(
     }
 
     if matches!(policy, PermissionPolicy::AcceptEdits) && is_edit_tool(tool_name) {
-        return true;
+        // The outside-project check above requires a real target. A missing
+        // path or a wildcard cannot establish that this is a project edit.
+        return !matches!(path_target.trim(), "" | "*");
     }
 
     // Default-allow in-project downloads (image/asset fetch) so long turns don't stall on perm.
@@ -1134,6 +1154,48 @@ mod tests {
             "run_terminal_command",
             "ls -la",
         ));
+    }
+
+    #[test]
+    fn accepting_edits_requires_known_local_tool_and_explicit_path() {
+        let root = std::env::temp_dir();
+        let cache = SessionAllowCache::default();
+        let accepts = |tool: &str, path: &str| {
+            may_auto_allow(
+                PermissionPolicy::AcceptEdits,
+                &cache,
+                &scope_key(tool, path),
+                Some(&root),
+                path,
+                tool,
+                "",
+            )
+        };
+        for tool in [
+            "Write",
+            "Edit",
+            "write_file",
+            "MultiEdit",
+            "search_replace",
+            "apply_patch",
+        ] {
+            assert!(accepts(tool, "demo.txt"), "{tool}");
+            for target in ["", "  ", "*"] {
+                assert!(!accepts(tool, target), "{tool}");
+            }
+        }
+        for tool in [
+            "open_editor",
+            "clipboard_write_image",
+            "mcp__service__write_file",
+            "rewrite_title",
+        ] {
+            assert!(!accepts(tool, "demo.txt"), "{tool}");
+        }
+        let title = serde_json::json!({"toolCall": {"title": "Write src/file.txt"}});
+        assert_eq!(permission_path_target(&title, "Write"), "");
+        let explicit = serde_json::json!({"toolCall": {"rawInput": {"file_path": "src/file.txt"}}});
+        assert_eq!(permission_path_target(&explicit, "Write"), "src/file.txt");
     }
 
     #[test]

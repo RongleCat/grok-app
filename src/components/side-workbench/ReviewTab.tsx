@@ -31,6 +31,8 @@ import { CopyIconButton } from "@/components/CopyIconButton";
 import { Tip } from "@/components/ui/tooltip";
 import {
   buildUnifiedDiff,
+  canPreviewCreatedFile,
+  editCompleted,
   EMPTY_SESSION_FILE_CHANGES,
   normalizePath,
   pathBaseName,
@@ -106,6 +108,8 @@ type ReviewFileEntry = {
   removed: number;
   /** Unified patch text when known. */
   patch: string | null;
+  /** A non-Git file can be read without any known before-image. */
+  previewRows?: ReviewDiffRow[];
   binary: boolean;
   loading: boolean;
   error: string | null;
@@ -196,20 +200,14 @@ function composeReviewList(
         kind: f.kind,
         added: f.added ?? 0,
         removed: f.removed ?? 0,
-        patch:
-          existing?.patch && existing.patch.trim()
-            ? existing.patch
-            : (f.diff ?? null),
+        // Git owns both the line counts and the patch in workspace views.
+        // A prior tool snippet may already have been reverted or superseded.
+        patch: f.diff ?? null,
         binary: !!f.binary,
         loading: false,
         error: null,
         session: existing?.session,
       };
-      if (existing?.patch && existing.patch.trim()) {
-        const d = countPatchDelta(existing.patch);
-        entry.added = d.added;
-        entry.removed = d.removed;
-      }
       byRel.set(key, entry);
     }
   }
@@ -455,6 +453,7 @@ export function ReviewTab({
   const [preview, setPreview] = useState<{
     key: string;
     patch: string | null;
+    previewRows?: ReviewDiffRow[];
     loading: boolean;
   } | null>(null);
   const [workspace, setWorkspace] = useState<{
@@ -478,7 +477,7 @@ export function ReviewTab({
   const filterInputRef = useRef<HTMLInputElement>(null);
   // Debounce streamed changes, but a turn chip must resolve against the
   // current session immediately. Recomposition never reloads the git bundle.
-  const urgent = !!focusPath || pinnedFocusPaths.length > 0;
+  const urgent = !!focusPath || pinnedFocusPaths.length > 0 || sessionChanges.length < settledChanges.length;
   useEffect(() => {
     if (settledChanges === sessionChanges) return;
     if (urgent) {
@@ -493,15 +492,18 @@ export function ReviewTab({
     (isGitProject || (scope !== "session" && workspaceSnap?.error === null));
   const plainFiles = !git &&
     (!projectPath || scope === "session" || workspaceSnap?.error === "no_repo");
+  // Keep links to files touched earlier in this session, but don't paint a
+  // saved snippet as the current diff of a clean or not-yet-loaded Git file.
+  const showHistory = scope === "session" || plainFiles;
   const sessionEntries = useMemo((): ReviewFileEntry[] => {
-    return changes.map((c) => {
+    return changes.filter((c) => editCompleted(c.status)).map((c) => {
       const rel = decodeGitPath(reviewFocusPathParts(c.path, projectPath).relPath || c.name);
-      const delta = sessionFileLineDelta(c);
+      const delta = showHistory ? sessionFileLineDelta(c) : null;
       let patch: string | null = null;
-      if (typeof c.before === "string" && typeof c.after === "string") {
-        patch = buildUnifiedDiff(rel || c.name, c.before, c.after);
-      } else if (plainFiles && typeof c.after === "string" && c.before == null) {
-        patch = buildUnifiedDiff(rel || c.name, "", c.after);
+      if (showHistory && typeof c.after === "string") {
+        if (typeof c.before === "string" || canPreviewCreatedFile(c.toolKind)) {
+          patch = buildUnifiedDiff(rel || c.name, c.before ?? "", c.after);
+        }
       }
       const fromPatch = patch ? countPatchDelta(patch) : null;
       const name = decodeGitPath(c.name || pathBaseName(rel));
@@ -521,7 +523,7 @@ export function ReviewTab({
         session: c,
       };
     });
-  }, [changes, projectPath, plainFiles]);
+  }, [changes, projectPath, showHistory]);
 
   const { list: rows, meta, error: loadErrorKind } = useMemo(() => {
     // Materialize qualified pins first, so even pinned-only paths can
@@ -529,8 +531,7 @@ export function ReviewTab({
     const pins = [focusPath, ...pinnedFocusPaths]
       .filter((p): p is string => !!p?.trim())
       .sort((a, b) => Number(/[/\\]/.test(b)) - Number(/[/\\]/.test(a)));
-    // AppWorkbench also emits a snapshot-less write for the clicked path.
-    // A bare placeholder must not shadow real nested paths in either source.
+    // A legacy bare placeholder must not shadow real nested paths.
     const entries = sessionEntries.filter(({ session: c }) =>
       !c || c.before != null || c.after != null || c.toolCallId || c.title ||
       c.toolKind !== "write" || !pins.includes(c.path),
@@ -781,7 +782,7 @@ export function ReviewTab({
       resolveReviewEmptyState({
         isGitProject,
         // Pinned turn-chip paths count as session rows for empty honesty (#998).
-        sessionCount: sessionChanges.length + pinnedFocusPaths.length,
+        sessionCount: sessionEntries.length + pinnedFocusPaths.length,
         projectPath,
         loading,
         loadErrorKind,
@@ -791,7 +792,7 @@ export function ReviewTab({
       }),
     [
       isGitProject,
-      sessionChanges.length,
+      sessionEntries.length,
       pinnedFocusPaths.length,
       projectPath,
       loading,
@@ -859,7 +860,7 @@ export function ReviewTab({
   const targetPath = focus.entry?.path;
   const targetRel = focus.entry?.relPath;
   const targetKind = focus.entry?.kind;
-  const needsPreview = !!focus.entry && !focus.entry.patch && !focus.entry.binary;
+  const needsPreview = scope !== "session" && !!focus.entry && !focus.entry.patch && !focus.entry.binary;
   useEffect(() => {
     if (!targetKey || !targetPath || !targetRel || !needsPreview ||
         !api.isTauri() || !workspaceSnap || loading) {
@@ -873,6 +874,7 @@ export function ReviewTab({
 
     void (async () => {
       let patch: string | null = null;
+      let previewRows: ReviewDiffRow[] | undefined;
       try {
         if (git) {
           const result = await api.gitFileDiff(project, targetRel).catch(() => null);
@@ -887,14 +889,20 @@ export function ReviewTab({
             : project
               ? await api.fsReadFile(project, targetRel)
               : await api.fsOpenPath(targetPath, null);
-          if (typeof read?.text === "string") {
-            patch = buildUnifiedDiff(targetRel, "", read.text);
+          if (typeof read?.text === "string" && read.text) {
+            if (newFile) patch = buildUnifiedDiff(targetRel, "", read.text);
+            else {
+              // A plain file preview is not an all-lines-added diff.
+              previewRows = read.text.split(/\r\n?|\n/).map((text, i) => ({
+                type: "line", kind: "ctx", text, ln: i + 1, oldLn: null, newLn: i + 1,
+              }));
+            }
           }
         }
       } catch {
         // Leave the row without a patch on IPC or read failure.
       }
-      if (!cancelled) setPreview({ key: targetKey, patch, loading: false });
+      if (!cancelled) setPreview({ key: targetKey, patch, previewRows, loading: false });
     })();
     return () => { cancelled = true; };
   }, [
@@ -1246,13 +1254,13 @@ export function ReviewTab({
                         </div>
                       ) : f.error ? (
                         <div className="sw-review-file__msg">{f.error}</div>
-                      ) : !f.patch || parsed?.empty ? (
+                      ) : !f.previewRows && (!f.patch || parsed?.empty) ? (
                         <div className="sw-review-file__msg">
                           {tr("changes.noDiff")}
                         </div>
                       ) : (
                         <DiffRows
-                          rows={parsed!.rows}
+                          rows={f.previewRows ?? parsed!.rows}
                           lineCap={LINE_CAP}
                           showAll={showAllLines.has(f.key)}
                           onShowAll={() =>

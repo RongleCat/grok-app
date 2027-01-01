@@ -151,7 +151,8 @@ describe("buildTurnChangedFileCards", () => {
   });
 
   it("prefers exact case over a folded match and rejects ambiguous aliases", () => {
-    const edits = [change({ path: "/proj/A.ts", after: "upper" }), change({ path: "/proj/a.ts", after: "lower" })];
+    const edits = [change({ path: "/proj/A.ts", before: "", after: "upper" }),
+      change({ path: "/proj/a.ts", before: "", after: "lower" })];
     const cards = buildTurnChangedFileCards(["./a.ts", "./A.TS"], edits, "/proj");
     expect(cards[0]?.patch).toContain("+lower");
     expect(cards[1]?.patch).toBeNull();
@@ -202,10 +203,17 @@ describe("buildTurnChangedFileCards", () => {
     });
   });
 
-  it("treats after-only as a new-file snippet", () => {
+  it("does not assume overwrites with an unknown previous version are additions", () => {
+    const [card] = buildTurnChangedFileCards(["/proj/existing.ts"], [
+      change({ path: "/proj/existing.ts", toolKind: "write", after: "same\ncontent" }),
+    ]);
+    expect(card).toMatchObject({ patch: null, hasSnippet: false, added: 0, removed: 0 });
+  });
+
+  it("keeps after-only snippets for explicit file creation", () => {
     const cards = buildTurnChangedFileCards(
       ["/proj/new.ts"],
-      [change({ path: "/proj/new.ts", after: "hello\nworld\n" })],
+      [change({ path: "/proj/new.ts", toolKind: "create_file", after: "hello\nworld\n" })],
       "/proj",
     );
     expect(cards[0]).toMatchObject({

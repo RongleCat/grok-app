@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import "@/test/jsdomStubs";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createT } from "@/i18n";
 import type { SessionFileChange } from "@/lib/sessionChanges";
@@ -46,6 +46,47 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("ReviewTab turn focus", () => {
+  it("uses the actual workspace patch by default and keeps tool snapshots in Session", async () => {
+    const path = "index.ts";
+    const saved = change(path, { before: "old", after: "proposal\nsecond" });
+    host.gitReviewBundle.mockResolvedValue({
+      available: true,
+      files: [{ ...workspace(path), added: 1, removed: 1, diff: "@@ -1 +1 @@\n-old\n+actual" }],
+    });
+    const view = render(<ReviewTab {...props} focusPath={path} sessionChanges={[saved]} />);
+    await waitFor(() => expect(selected()?.textContent).toContain("actual"));
+    expect(selected()?.textContent).not.toContain("proposal");
+    expect(selected()?.querySelector(".sw-review__add")?.textContent).toBe("+1");
+    fireEvent.click(view.getByTestId("review-scope-btn"));
+    fireEvent.click(view.getByRole("option", { name: createT("en")("side.review.scopeSession") }));
+    await waitFor(() => expect(selected()?.textContent).toContain("proposal"));
+    expect(selected()?.querySelector(".sw-review__add")?.textContent).toBe("+2");
+    expect(selected()?.textContent).not.toContain("actual");
+    expect(host.gitFileDiff).not.toHaveBeenCalled();
+  });
+
+  it("does not resurrect a reverted snippet when the workspace is clean", async () => {
+    const saved = change("clean.ts", { before: "old", after: "proposal" });
+    render(<ReviewTab {...props} focusPath="clean.ts" sessionChanges={[saved]} />);
+    await waitFor(() => expect(host.gitFileDiff).toHaveBeenCalledWith("C:/项目", "clean.ts"));
+    await waitFor(() => expect(selected()?.textContent).toContain(createT("en")("changes.noDiff")));
+    expect(selected()?.textContent).not.toContain("proposal");
+    expect(selected()?.querySelector(".sw-review__add")?.textContent).toBe("+0");
+    expect(selected()?.querySelector(".sw-review__del")?.textContent).toBe("-0");
+    expect(document.querySelector('[data-testid="review-file-copy-diff"]')).toBeNull();
+  });
+
+  it("never shows pending or rejected proposals as session edits", async () => {
+    const proposals = ["denied", "pending", "failed", "unknown"].map(status =>
+      change(status + ".ts", { status, before: "old", after: "proposal" }));
+    const view = render(<ReviewTab {...props} sessionChanges={proposals} />);
+    fireEvent.click(view.getByTestId("review-scope-btn"));
+    fireEvent.click(view.getByRole("option", { name: createT("en")("side.review.scopeSession") }));
+    await act(async () => { await host.gitReviewBundle.mock.results[0]?.value; });
+    expect(document.querySelector(".sw-review-file")).toBeNull();
+    expect(document.body.textContent).not.toContain("proposal");
+  });
+
   it("does not turn a clean tracked file or an after-only write into a full-file addition", async () => {
     render(<ReviewTab {...props} focusPath="目录/index.ts"
       sessionChanges={[change("C:/项目/目录/index.ts", { after: "first\nsecond" })]} />);
@@ -72,6 +113,10 @@ describe("ReviewTab turn focus", () => {
     host.gitReviewBundle.mockResolvedValue({ available: false, reason: "not a git repository" });
     render(<ReviewTab {...props} isGitProject={false} focusPath="目录/新增.ts" />);
     await waitFor(() => expect(selected()?.textContent).toContain("first"));
+    expect(selected()?.querySelector(".sw-review__add")?.textContent).toBe("+0");
+    expect(selected()?.querySelector(".sw-review-line--ctx")).not.toBeNull();
+    expect(selected()?.querySelector(".sw-review-line--add")).toBeNull();
+    expect(document.querySelector('[data-testid="review-file-copy-diff"]')).toBeNull();
     expect(host.fsReadFile).toHaveBeenCalledWith("C:/项目", "目录/新增.ts");
     expect(host.gitFileDiff).not.toHaveBeenCalled();
   });
@@ -81,8 +126,11 @@ describe("ReviewTab turn focus", () => {
       change("C:/项目/" + path, { before: "old", after: path }));
     const { rerender } = render(<ReviewTab {...props} focusPath=".\\z\\Index.ts" sessionChanges={changes} />);
     await waitFor(() => expect(selectedPath()).toBe("z/Index.ts"));
+    await waitFor(() => expect(host.gitFileDiff).toHaveBeenCalledWith("C:/项目", "z/Index.ts"));
     rerender(<ReviewTab {...props} focusPath="c:\\项目\\z\\index.ts" sessionChanges={changes} />);
     await waitFor(() => expect(selectedPath()).toBe("z/index.ts"));
+    await waitFor(() => expect(host.gitFileDiff).toHaveBeenCalledWith("C:/项目", "z/index.ts"));
+    host.gitFileDiff.mockClear();
     rerender(<ReviewTab {...props} focusPath="index.ts"
       sessionChanges={[change("index.ts"), ...changes]} pinnedFocusPaths={["index.ts"]} />);
     await waitFor(() => expect(selected()).toBeNull());

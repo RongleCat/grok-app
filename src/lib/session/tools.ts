@@ -1,7 +1,7 @@
 import { mergeFleetHint, withChildDuration } from "./fleetHint";
 import { correctsToolSuccess, isHostPromptId, isNegativeToolStatus, isTerminalToolStatus, toolTurnId } from "./toolIdentity";
 import { currentTurnHasEndMarker } from "../endOfTurn";
-import { bashArgFromToolTitle, inferKindFromToolCallId } from "../toolDisplay";
+import { bashArgFromToolTitle } from "../toolDisplay";
 import {
   maybeCompactToolOutputForMemory,
   shouldCompactToolOutputForMemory,
@@ -310,6 +310,18 @@ export function toolCallIdOf(m: ChatMessage): string {
   return m.id;
 }
 
+/** A finished conversation is not proof that each tool succeeded. Preserve
+ * explicit errors from either form of a legacy row, even after hydration. */
+export function toolStepStatus(m: ChatMessage, parsedStatus?: string): string {
+  const field = m.toolStatus?.trim().toLowerCase();
+  const header = (parsedStatus ?? (m.content?.startsWith("tool_step|")
+    ? m.content.split("|", 2)[1] : ""))?.trim().toLowerCase();
+  if (field && isNegativeToolStatus(field)) return field;
+  if (header && isNegativeToolStatus(header)) return header;
+  if (m.isError) return "failed";
+  return field || header || (m.streaming ? "in_progress" : "unknown");
+}
+
 export function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment | null {
   if (!isToolStepMessage(row)) return null;
   const tcid = toolCallIdOf(row);
@@ -320,16 +332,10 @@ export function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment 
   // their typed icon/label and collapsed to bare “工具”.
   const raw = (row.content || "").trim();
   const parsed = raw.startsWith("tool_step|") ? parseToolStepContent(raw) : null;
-  // Raw journal rows may carry the outcome only in the header. Assuming
-  // success here turned a refused write into a completed edit on replay.
-  const status = (
-    row.toolStatus?.trim() || parsed?.status.trim() || (row.streaming ? "in_progress" : "completed")
-  ).toLowerCase();
-  const toolKind =
-    (row.toolKind || "").trim() ||
-    (parsed?.kind || "").trim() ||
-    inferKindFromToolCallId(tcid) ||
-    undefined;
+  const status = toolStepStatus(row, parsed?.status);
+  // Display helpers may infer an icon from a call id. Never turn an opaque
+  // id containing "write" into evidence that a file was edited.
+  const toolKind = row.toolKind?.trim() || parsed?.kind.trim() || undefined;
   // Prefer field detail; if content still has full tool_step body, re-parse
   // (App maps title-only into content and used to keep only first detail line).
   let detail = row.toolDetail;
@@ -356,7 +362,7 @@ export function toolSegmentFromMessageRow(row: ChatMessage): MessageToolSegment 
     output,
     meta: row.toolMeta,
     streaming: !!row.streaming,
-    isError: !!row.isError || status === "failed" || status === "error",
+    isError: !!row.isError || /^(failed|error|denied|rejected)$/.test(status),
     createdAt: row.createdAt,
     completedAt: row.toolCompletedAt,
     fleetHint: mergeFleetHint(row.fleetHint, parsed?.fleetHint),
@@ -1176,8 +1182,8 @@ export function applyTurnMarker(
 
 /** True for journal / live tool_step activity rows. */
 export function isToolStepMessage(m: ChatMessage): boolean {
-  if (m.marker === "tool_step") return true;
   if (m.role !== "tool") return false;
+  if (m.marker === "tool_step") return true;
   const c = (m.content || "").trim();
   if (c.startsWith("tool_step|") || c.startsWith("tool_step")) return true;
   // Live rows often store the human title only; id / toolCallId still mark them.
@@ -1189,22 +1195,7 @@ export function isToolStepMessage(m: ChatMessage): boolean {
 /** Failed / rejected tool_step that must stay visible in the transcript. */
 export function isFailedToolStepMessage(m: ChatMessage): boolean {
   if (!isToolStepMessage(m)) return false;
-  if (m.isError) return true;
-  const status = (m.toolStatus || "").toLowerCase().trim();
-  if (
-    status === "failed" ||
-    status === "error" ||
-    status === "rejected" ||
-    status === "denied"
-  ) {
-    return true;
-  }
-  if (m.content?.startsWith("tool_step|")) {
-    const p = parseToolStepContent(m.content);
-    const s = (p?.status || "").toLowerCase();
-    return s === "failed" || s === "error" || s === "rejected" || s === "denied";
-  }
-  return false;
+  return !!m.isError || /^(failed|error|denied|rejected)$/.test(toolStepStatus(m));
 }
 
 /**
@@ -1317,7 +1308,7 @@ export function parseToolStepContent(content: string): {
   let [header, ...rest] = content.split("\n");
   const parts = (header || "").split("|");
   // tool_step|status|kind|title
-  const status = parts[1] || "completed";
+  const status = parts[1]?.trim() || "unknown";
   const kind = parts[2] || "";
   let title = parts.slice(3).join("|") || kind || "tool";
 

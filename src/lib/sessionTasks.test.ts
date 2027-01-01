@@ -63,6 +63,11 @@ describe("normalizeTaskStatus / isRunningToolStatus", () => {
     expect(normalizeTaskStatus("error")).toBe("failed");
     expect(normalizeTaskStatus("cancelled")).toBe("cancelled");
     expect(normalizeTaskStatus("canceled")).toBe("cancelled");
+    expect(normalizeTaskStatus("denied", true)).toBe("failed");
+    expect(normalizeTaskStatus("awaiting_permission")).toBe("running");
+    expect(normalizeTaskStatus("unknown")).toBe("unknown");
+    expect(normalizeTaskStatus("")).toBe("unknown");
+    expect(taskStatusMessageKey("unknown")).not.toBe("activity.done");
   });
 });
 
@@ -83,6 +88,20 @@ describe("isLongRunningToolKind", () => {
 });
 
 describe("taskFromToolMessage", () => {
+  it.each([
+    ["denied", false, "failed"],
+    ["completed", true, "failed"],
+    ["cancelled", false, "cancelled"],
+    ["pending", false, "running"],
+    ["", false, "unknown"],
+  ] as const)("respects the journal status %s and error bit %s", (status, isError, expected) => {
+    const row: ChatMessage = {
+      id: "tool-1", role: "tool", content: `tool_step|${status}|write|Write`, isError,
+    };
+    expect(taskFromToolMessage(row)?.status).toBe(expected);
+    expect(collectSessionTasks([row])[0]?.status).toBe(expected);
+  });
+
   it("builds a task from live tool_step fields", () => {
     const t = taskFromToolMessage(
       tool({

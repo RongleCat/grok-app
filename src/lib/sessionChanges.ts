@@ -4,7 +4,7 @@
  */
 
 import type { ChatMessage, MessageToolSegment, ToolEventPayload } from "@/lib/session";
-import { isToolStepMessage, parseToolStepContent } from "@/lib/session";
+import { isToolStepMessage, parseToolStepContent, toolStepStatus } from "@/lib/session";
 import { isTerminalToolStatus, toolTurnId } from "./session/toolIdentity";
 export { isTerminalToolStatus };
 
@@ -95,38 +95,34 @@ export function pathRelativeToProject(
   return abs;
 }
 
-/**
- * Tools that mutate files — aligned with Host `is_edit_tool` + common Grok Build names.
- */
-export function isEditToolKind(kind: string | null | undefined): boolean {
-  const t = (kind || "").toLowerCase().trim();
-  if (!t) return false;
-  if (
-    t === "search_replace" ||
-    t === "write" ||
-    t === "edit" ||
-    t === "apply_patch" ||
-    t === "str_replace" ||
-    t === "strreplace" ||
-    t === "create_file" ||
-    t === "delete_file" ||
-    t === "notebook_edit" ||
-    t === "editnotebook" ||
-    t === "multi_edit" ||
-    t === "multiedit"
-  ) {
-    return true;
-  }
-  return (
-    t.includes("edit") ||
-    t.includes("write") ||
-    t.includes("replace") ||
-    t.includes("patch")
-  );
+// Match machine names, including namespaced MCP tools and camelCase aliases.
+// Substring matching misclassified dispatch_agent, preview_patch, open_editor
+// and clipboard_write_image as successful project edits.
+function editToolName(kind: string | null | undefined): string {
+  const name = kind?.trim().toLowerCase().split(/__|[.:/]/).pop();
+  return name?.replace(/[_-]/g, "") ?? "";
 }
 
-export function editCompleted(status: string): boolean {
-  return /^completed?$/i.test(status.trim());
+const EDIT_TOOL_NAMES = new Set([
+  "write", "writefile", "writetofile", "writetextfile", "filewrite", "overwrite",
+  "fswritefile", "fswriteabsolute", "sshwritefile", "createfile", "deletefile",
+  "edit", "editfile", "fileedit", "editconfigfile", "multiedit", "notebookedit", "editnotebook",
+  "replace", "strreplace", "searchreplace", "searchandreplace", "replaceinfile",
+  "replacestringinfile", "multireplacestringinfile", "replacefilecontent", "multireplacefilecontent",
+  "patch", "patchfile", "applypatch", "applyfilepatch", "applydiff",
+]);
+
+export function isEditToolKind(kind: string | null | undefined): boolean {
+  return EDIT_TOOL_NAMES.has(editToolName(kind));
+}
+
+/** Missing "before" alone cannot distinguish a new file from an overwrite. */
+export function canPreviewCreatedFile(kind: string): boolean {
+  return editToolName(kind) === "createfile";
+}
+
+export function editCompleted(status: string | undefined | null): boolean {
+  return /^completed?$/i.test(status?.trim() ?? "");
 }
 
 /** Only confirmed tool results may drive “Edited files” or a Review diff (#1401). */
@@ -261,7 +257,8 @@ export function mergeSessionChange(
       status,
       updatedAt: event.updatedAt || new Date().toISOString(),
       toolCallId: toolCallId || prior?.toolCallId,
-      before: event.before ?? prior?.before ?? confirmed?.before,
+      // A different call's old input is not a before-image for this edit.
+      before: event.before ?? prior?.before,
       after: event.after ?? prior?.after,
       title: (event.title || "").trim() || prior?.title,
     };
@@ -293,7 +290,8 @@ export function sessionChangesFromMessages(
         ? parseToolStepContent(m.content)
         : null;
       const kind = m.toolKind || parsed?.kind || "";
-      if (!isEditToolKind(kind) || m.isError || m.streaming) continue;
+      const status = toolStepStatus(m, parsed?.status);
+      if (!isEditToolKind(kind) || !editCompleted(status) || m.isError || m.streaming) continue;
       const path = resolveSessionChangePath({
         path: m.toolPath || parsed?.path,
         input: m.toolInput || parsed?.input,
@@ -303,7 +301,7 @@ export function sessionChangesFromMessages(
         toolCallId: m.toolCallId,
         title: parsed?.title || m.content,
         kind,
-        status: m.toolStatus || parsed?.status || "completed",
+        status,
         path,
         detail: m.toolDetail || parsed?.detail,
         updatedAt: m.createdAt,
@@ -321,7 +319,7 @@ export function sessionChangesFromMessages(
         toolCallId: seg.toolCallId,
         title: seg.title,
         kind,
-        status: seg.status || "completed",
+        status: seg.status,
         path,
         detail: seg.detail,
         updatedAt: seg.createdAt || m.createdAt,
