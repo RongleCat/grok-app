@@ -55,13 +55,26 @@ async fn query(path: &str, args: &[&str], seconds: u64) -> Option<Value> {
     .ok()?
 }
 
+// Retry a missing transport response once. An explicit signed-out response
+// is authoritative even if the CLI exited unsuccessfully.
+async fn read_identity<F: std::future::Future<Output = Option<Value>>>(
+    mut whoami: impl FnMut() -> F,
+) -> Option<AccountProfile> {
+    let data = match whoami().await {
+        Some(data) => data,
+        None => whoami().await?,
+    };
+    parse_profile(&data)
+}
+
 pub async fn profile(path: &str) -> Option<AccountProfile> {
-    let p = parse_profile(&query(path, &["whoami", "--format", "json"], 6).await?)?;
+    let p = read_identity(|| query(path, &["whoami", "--format", "json"], 6)).await?;
     // Also notice sign-in or account switches made in a separate terminal.
     static ACCOUNT: std::sync::Mutex<Option<(bool, Option<String>)>> = std::sync::Mutex::new(None);
     let identity = (p.signed_in, p.user_id.clone().or_else(|| p.email.clone()));
     let mut previous = ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
     if previous.as_ref().is_some_and(|prior| prior != &identity) {
+        USAGE.clear();
         crate::models_catalog::invalidate_unified();
     }
     *previous = Some(identity);
@@ -98,47 +111,102 @@ fn parse_usage(v: &Value) -> Option<BillingSnapshot> {
     })
 }
 
+// Unified 2.0.31 can take 10–12 seconds for a successful usage response.
+// This is a background query. Cache-only clients must never wait for it.
+const USAGE_TIMEOUT_SECS: u64 = 25;
+
+#[derive(Default)]
+struct UsageCache {
+    state: parking_lot::Mutex<UsageState>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct UsageState {
+    generation: u64,
+    last: Option<LastUsage>,
+}
+
 struct LastUsage {
     path: String,
     identity: String,
     time: std::time::Instant,
-    snapshot: BillingSnapshot,
+    snapshot: Option<BillingSnapshot>,
 }
 
-// One in-memory, identity-scoped slot. Never borrow a 1.x billing cache or
-// start parallel usage subprocesses when multiple views request quota.
+static USAGE: std::sync::LazyLock<UsageCache> = std::sync::LazyLock::new(UsageCache::default);
+
+impl UsageCache {
+    fn clear(&self) {
+        let mut state = self.state.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.last = None;
+    }
+
+    async fn get(
+        &self,
+        path: &str,
+        identity: Option<&str>,
+        refresh: bool,
+        fetch: impl std::future::Future<Output = Option<BillingSnapshot>>,
+    ) -> Option<BillingSnapshot> {
+        let generation = self.state.lock().generation;
+        // Only refresh requests queue. Coalesce simultaneous requests even
+        // when the CLI timed out or returned an unavailable quota.
+        let _guard = if refresh {
+            Some(self.refresh.lock().await)
+        } else {
+            None
+        };
+        {
+            let state = self.state.lock();
+            if generation != state.generation {
+                return None;
+            }
+            if let Some(row) = state
+                .last
+                .as_ref()
+                .filter(|row| row.path == path && Some(row.identity.as_str()) == identity)
+            {
+                let ttl = if refresh { 5 } else { 300 };
+                if row.time.elapsed() < Duration::from_secs(ttl) {
+                    return row.snapshot.clone();
+                }
+            }
+        }
+        if !refresh {
+            return None;
+        }
+        let snapshot = fetch.await;
+        let mut state = self.state.lock();
+        if generation != state.generation {
+            return None;
+        }
+        state.last = identity.map(|id| LastUsage {
+            path: path.into(),
+            identity: id.into(),
+            time: std::time::Instant::now(),
+            snapshot: snapshot.clone(),
+        });
+        snapshot
+    }
+}
+
 pub async fn usage(path: &str, profile: &AccountProfile, refresh: bool) -> Option<BillingSnapshot> {
-    static LAST: tokio::sync::Mutex<Option<LastUsage>> = tokio::sync::Mutex::const_new(None);
-    let mut last = LAST.lock().await;
+    if !profile.signed_in {
+        USAGE.clear();
+        return None;
+    }
     let identity = profile
         .user_id
-        .as_ref()
-        .or(profile.email.as_ref())
-        .filter(|id| !id.trim().is_empty());
-    if !profile.signed_in {
-        *last = None;
-        return None;
-    }
-    if let Some(cached) = last
-        .as_ref()
-        .filter(|row| row.path == path && Some(&row.identity) == identity)
-    {
-        let ttl = if refresh { 5 } else { 300 };
-        if cached.time.elapsed() < Duration::from_secs(ttl) {
-            return Some(cached.snapshot.clone());
-        }
-    }
-    if !refresh {
-        return None;
-    }
-    let snapshot = parse_usage(&query(path, &["usage", "--json"], 10).await?)?;
-    *last = identity.map(|id| LastUsage {
-        path: path.into(),
-        identity: id.clone(),
-        time: std::time::Instant::now(),
-        snapshot: snapshot.clone(),
-    });
-    Some(snapshot)
+        .as_deref()
+        .or(profile.email.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    USAGE
+        .get(path, identity, refresh, async {
+            parse_usage(&query(path, &["usage", "--json"], USAGE_TIMEOUT_SECS).await?)
+        })
+        .await
 }
 
 fn parse_profile(v: &Value) -> Option<AccountProfile> {
@@ -229,6 +297,94 @@ mod tests {
         assert_eq!(b.subscription_tier.as_deref(), Some("Test"));
         assert!(parse_usage(&json!({"status":"error","usedPercent":0})).is_none());
         assert!(parse_usage(&json!({"status":"ok"})).is_none());
+    }
+
+    #[tokio::test]
+    async fn identity_probe_retries_a_missing_reply_but_respects_explicit_logout() {
+        for (replies, expected, attempts) in [
+            (vec![None, Some(true)], Some(true), 2),
+            (vec![Some(false), Some(true)], Some(false), 1),
+            (vec![None, None, Some(true)], None, 2),
+        ] {
+            let mut replies = replies.into_iter();
+            let mut count = 0;
+            let value = read_identity(|| {
+                count += 1;
+                std::future::ready(
+                    replies
+                        .next()
+                        .unwrap()
+                        .map(|signed_in| json!({"isAuthenticated": signed_in})),
+                )
+            })
+            .await;
+            assert_eq!(value.map(|v| v.signed_in), expected);
+            assert_eq!(count, attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_only_queries_do_not_queue_behind_network_and_logout_rejects_late_results() {
+        let cache = UsageCache::default();
+        let fetch = async {
+            Some(BillingSnapshot {
+                available: true,
+                ..Default::default()
+            })
+        };
+        cache.get("cli", Some("A"), true, fetch).await.unwrap();
+        cache.state.lock().last.as_mut().unwrap().time -= Duration::from_secs(6);
+        let (started, begin) = tokio::sync::oneshot::channel();
+        let (release, finish) = tokio::sync::oneshot::channel();
+        let slow = cache.get("cli", Some("A"), true, async {
+            started.send(()).unwrap();
+            finish.await.unwrap();
+            Some(BillingSnapshot::default())
+        });
+        let check = async {
+            begin.await.unwrap();
+            let known = cache
+                .get("cli", Some("A"), false, async { panic!("must not query") })
+                .await;
+            assert!(known.unwrap().available);
+            assert!(cache
+                .get("cli", Some("B"), false, async { panic!("must not query") })
+                .await
+                .is_none());
+            assert!(cache
+                .get("another", Some("A"), false, async {
+                    panic!("must not query")
+                })
+                .await
+                .is_none());
+            cache.clear();
+            release.send(()).unwrap();
+        };
+        let (response, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(slow, check) })
+                .await
+                .unwrap();
+        assert!(response.is_none());
+        assert!(cache.state.lock().last.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_quota_misses_share_a_single_bounded_refresh() {
+        let cache = UsageCache::default();
+        let count = std::cell::Cell::new(0);
+        let miss = || {
+            cache.get("cli", Some("A"), true, async {
+                count.set(count.get() + 1);
+                tokio::task::yield_now().await;
+                None
+            })
+        };
+        let (first, second) = tokio::join!(miss(), miss());
+        assert!(first.is_none() && second.is_none());
+        assert_eq!(count.get(), 1);
+        cache.state.lock().last.as_mut().unwrap().time -= Duration::from_secs(6);
+        assert!(miss().await.is_none());
+        assert_eq!(count.get(), 2);
     }
 
     #[tokio::test]

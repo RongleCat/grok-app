@@ -13,7 +13,7 @@ Product rules for **official login, membership, quota, and usage** in Grok App.
 
 ## Unified CLI 2.x
 
-The local CLI owns login. Use `whoami --format json` for `isAuthenticated` and the nested `userInfo` fields. Use `usage --json` for plan, used percentage and reset. A missing usage result must leave quota unknown. A short in-memory slot is scoped to the CLI and identity. The 1.x billing file and account switcher belong to the legacy login only. The 2.x logout command leaves legacy files alone.
+The local CLI owns login. Use `whoami --format json` for `isAuthenticated` and the nested `userInfo` fields. Retry a missing identity response once. Honor explicit logout immediately. Use `usage --json` for plan, used percentage and reset. A missing usage result must leave quota unknown. The in-memory result is scoped to the CLI and identity. Only explicit refreshes wait for the CLI, with a 25-second timeout. Cache reads return immediately and concurrent refreshes share the result for five seconds, including a missing result. Discard pending results on logout or identity change. The 1.x billing file and account switcher belong to the legacy login only. The 2.x logout command leaves legacy files alone.
 
 Honor the ACP authentication methods announced by the CLI. Only use cached-token authentication when supported on the official route. Suppress that RPC for custom providers. Check the [CLI migration guide](https://docs.grok.com/build/whats-new) when switching generations.
 
