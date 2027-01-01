@@ -66,6 +66,8 @@ See `docs/llm-wiki/release.md`.
 - Forking a chat into another project uses the new project's folder.
 - Stalled chat titles and auxiliary model requests now time out and release their processes.
 - Agent preferences stay in sync when you reconnect.
+- Grok Build 2 workflows now show live stages and subagents in Background Tasks.
+- New workflows are available in chats that are already open.
 
 **中文 · 修复**
 
@@ -108,6 +110,8 @@ See `docs/llm-wiki/release.md`.
 - 将会话分叉到另一个项目后，文件会写入新项目的目录。
 - 自动生成标题或调用辅助模型卡住时，应用会在超时后清理相关进程。
 - 重新连接后，智能体会沿用已保存的设置。
+- 后台任务能实时显示 Grok Build 2 的工作流阶段和子代理进度。
+- 已打开的会话也能直接运行新建的工作流。
 
 ### Changed
 

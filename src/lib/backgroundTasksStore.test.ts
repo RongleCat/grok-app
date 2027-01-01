@@ -165,6 +165,11 @@ describe("long-lived task panes", () => {
     expect(noteFleetRowsForAutoOpen("long", [{ id: "done-0", running: true }])).toBe(true);
   });
 
+  it("does not reopen a dismissed workflow when its tool row arrives later", () => {
+    expect(noteFleetRowsForAutoOpen("local", [{ id: "wf_1", running: true }])).toBe(true);
+    expect(noteFleetRowsForAutoOpen("local", [{ id: "tool-1", runId: "wf_1", running: true }])).toBe(false);
+  });
+
   it("compacts repeated snapshots and keeps an old task alive until its own completion", () => {
     const id = "long-running";
     const project = () => buildBackgroundFleet({ events: backgroundFleetEvents(id) }).rows;

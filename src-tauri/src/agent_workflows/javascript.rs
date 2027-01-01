@@ -203,6 +203,9 @@ mod tests {
         assert_eq!(body.matches("host.agent(").count(), 1);
         assert!(body.contains("readonly: true"));
         assert!(parse_header(body.as_bytes(), "audit").is_some());
+        // Test the actual checkout above, then construct explicit LF and
+        // CRLF fixtures even when Git checked the template out with CRLF.
+        let body = body.replace("\r\n", "\n");
         let header = body.split_once("\n\n").unwrap().0.replace('\n', "\r\n");
         let source =
             format!("\n#!/usr/bin/env grok\r\n{header}\r\nthrow new Error('do not import me')");

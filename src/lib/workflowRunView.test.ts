@@ -163,6 +163,17 @@ describe("presentFleet", () => {
     expect(presented.rows[0]?.startedAtMs).toBe(8_500);
   });
 
+  it("keeps one row for repeated chips and a JS snapshot with a stale same-id disk entry", () => {
+    const live = run({ running: false, status: "complete" });
+    const chip = { ...workflowRow, runId: live.runId };
+    const presented = presentFleet([chip, { ...chip, id: "alias" }], [live, run()], 10_000);
+    expect(presented.rows.map((row) => row.id)).toEqual(["tool-1"]);
+    expect(presented.byId.get("tool-1")).toBe(live);
+    const withoutChip = presentFleet([], [live, run()], 10_000);
+    expect(withoutChip.rows.map((row) => row.id)).toEqual(["wf_1"]);
+    expect(withoutChip.byId.get("wf_1")).toBe(live);
+  });
+
   it("keeps the workflow clock start still so a later second moves the elapsed time", () => {
     const sample = run({ elapsedMs: 1500 });
     const first = presentFleet([], [sample], 10_000);

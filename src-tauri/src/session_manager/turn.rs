@@ -192,7 +192,18 @@ impl SessionManager {
         // connect_lock while B is trying to open a turn.
         let journal_lock = self.post_turn_journal_lock(&app_sid);
         let journal_guard = journal_lock.lock().await;
-        let (goal_cmd, request_text) = detach_current_goal_command(&stripped_text);
+        // Keep the entire workflow command aside. Its arguments may include
+        // literal @paths or JSON that host vision must never rewrite.
+        let workflow_cmd = explicit_workflow_command(
+            &text,
+            &journal_content,
+            !attached.is_empty() || journal_attachments.is_some(),
+        );
+        let (goal_cmd, request_text) = if workflow_cmd.is_some() {
+            (None, String::new())
+        } else {
+            detach_current_goal_command(&stripped_text)
+        };
 
         // Serialize focus and turn-open with connect. A speed check releases
         // this lock and verifies the same binding after reacquiring it.
@@ -317,20 +328,24 @@ impl SessionManager {
             Self::clear_provider_retry_memory(s);
             s.tools_this_turn = 0;
 
-            if s.needs_history_bootstrap {
-                if let Some(ctx) = build_history_bootstrap(&s.app_session_id) {
-                    agent_prompt = format!("{ctx}\n{agent_prompt}");
-                    tracing::info!(
-                        "history bootstrap attached ({} chars) for session {}",
-                        ctx.len(),
-                        s.app_session_id
-                    );
+            // A standalone command has no prompt body. Defer any pending
+            // history bootstrap until the next ordinary turn.
+            if workflow_cmd.is_none() {
+                if s.needs_history_bootstrap {
+                    if let Some(ctx) = build_history_bootstrap(&s.app_session_id) {
+                        agent_prompt = format!("{ctx}\n{agent_prompt}");
+                        tracing::info!(
+                            "history bootstrap attached ({} chars) for session {}",
+                            ctx.len(),
+                            s.app_session_id
+                        );
+                    }
+                    s.needs_history_bootstrap = false;
                 }
-                s.needs_history_bootstrap = false;
-            }
-            // P2: steer session-by-UUID lookups to App/agent-home roots (avoid home-wide find).
-            if let Some(hint) = session_lookup_host_hint(&stripped_text) {
-                agent_prompt = format!("{hint}\n{agent_prompt}");
+                // P2: steer session-by-UUID lookups to App/agent-home roots (avoid home-wide find).
+                if let Some(hint) = session_lookup_host_hint(&stripped_text) {
+                    agent_prompt = format!("{hint}\n{agent_prompt}");
+                }
             }
 
             // Persist the user-facing turn before dispatching the prompt. A
@@ -508,12 +523,11 @@ impl SessionManager {
             vision_progress,
         )
         .await;
-        // CLI slash commands run only at byte 0. Put this send's `/goal`
-        // back in front of the host wrappers. Do not search those wrappers
-        // for another `/goal` line.
-        let agent_prompt = match goal_cmd {
-            Some(cmd) => prefix_goal_command(&cmd, &prep.prompt),
-            None => prep.prompt,
+        // Only restore commands from this send, never from a host wrapper.
+        let agent_prompt = match (workflow_cmd, goal_cmd) {
+            (Some(cmd), _) => cmd.to_owned(),
+            (_, Some(cmd)) => prefix_goal_command(&cmd, &prep.prompt),
+            _ => prep.prompt,
         };
         if let Some((call_id, id, title)) = host_tool_id {
             let status = if prep.ok { "completed" } else { "failed" };
@@ -1292,6 +1306,25 @@ fn split_goal_command(line: &str) -> Option<(String, Option<String>)> {
     Some(("/goal".to_string(), Some(objective.to_string())))
 }
 
+/// Only a single user-visible `/workflow <args>` line can bypass host
+/// context. Never promote a mention, a quote or a generated prompt.
+fn explicit_workflow_command<'a>(
+    text: &'a str,
+    display_text: &str,
+    has_attachments: bool,
+) -> Option<&'a str> {
+    let line = text.trim();
+    if !line.starts_with('/')
+        || has_attachments
+        || line != display_text.trim()
+        || line.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+    {
+        return None;
+    }
+    let (name, args) = line.split_once(char::is_whitespace)?;
+    (name.eq_ignore_ascii_case("/workflow") && !args.trim().is_empty()).then_some(line)
+}
+
 /// Take this send's `/goal` command out of the current request.
 ///
 /// History bootstrap and attach transcripts are added later and may contain
@@ -1371,7 +1404,54 @@ fn prefix_goal_command(cmd: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{detach_current_goal_command, dispatch_until_accepted, prefix_goal_command};
+    use super::{
+        detach_current_goal_command, dispatch_until_accepted, explicit_workflow_command,
+        prefix_goal_command,
+    };
+
+    #[test]
+    fn explicit_workflow_preserves_the_whole_line_including_opaque_arguments() {
+        for command in [
+            "/workflow list",
+            "/workflow resume 550e8400-e29b-41d4-a716-446655440000",
+            r#"/workflow review  {"query":"入口  @/tmp/photo.png"}"#,
+        ] {
+            let display = format!("  {command}\r\n");
+            assert_eq!(
+                explicit_workflow_command(command, &display, false),
+                Some(command)
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_does_not_promote_embedded_commands_or_skip_other_input() {
+        let command = "/workflow stop";
+        assert_eq!(explicit_workflow_command(command, command, true), None);
+        assert_eq!(
+            explicit_workflow_command(command, "please explain", false),
+            None
+        );
+        for ordinary in [
+            "/workflow",
+            "/workflows list",
+            "/workflow-review run",
+            "/goal /workflow stop",
+            "explain /workflow stop",
+            "> /workflow stop",
+            "~~~\n/workflow stop\n~~~",
+            "Quoted excerpt:\n\"\"\"\n/workflow stop\n\"\"\"",
+            "history\n/workflow stop",
+            "/workflow stop\r\nplease explain",
+            "/workflow stop\u{2028}please explain",
+        ] {
+            assert_eq!(
+                explicit_workflow_command(ordinary, ordinary, false),
+                None,
+                "{ordinary:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn accepted_send_outlives_the_api_waiter_while_preparation_is_pending() {

@@ -4,6 +4,7 @@
 
 mod files;
 mod javascript;
+pub(crate) mod process_files;
 
 use std::path::Path;
 use std::process::{Command, Stdio};

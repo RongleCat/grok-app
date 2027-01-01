@@ -1,7 +1,8 @@
 //! CLI-started turn after a background workflow finishes.
 //!
 //! `workflow` returns at once. When the run ends, Grok Build starts its own
-//! turn (`promptId` prefix `workflow-completed-`) and streams it on the same
+//! turn (legacy `workflow-completed-` or Build 2 `task-completed-execute-wf_`)
+//! and streams it on the same
 //! ACP connection. That turn is not a Host `session/prompt`, so
 //! `prompt_in_flight` is false and the replay gate would drop every chunk.
 //! The pane still updates from disk. The parent chat stays idle.
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Prompt ids Grok Build assigns to the turn that reports a finished workflow.
 pub const PROMPT_PREFIX: &str = "workflow-completed-";
+const JS_PREFIX: &str = "task-completed-execute-wf_";
 
 /// Quiet-line fallback when the synthetic user chunk was not kept.
 /// This is the CLI's own sentence (`notification_drain`), not a new product string.
@@ -90,6 +92,21 @@ fn with_slot<T>(session_id: &str, f: impl FnOnce(&mut Slot) -> T) -> Option<T> {
 
 pub fn is_workflow_followup_prompt(id: &str) -> bool {
     let id = id.trim();
+    if let Some(task) = id.strip_prefix(JS_PREFIX) {
+        // Build 2.0.31 wraps workflow completion in a shell notification.
+        // Never adopt arbitrary task, shell or subagent completions.
+        let Some((run, turn)) = task.split_once('#') else {
+            return false;
+        };
+        let Some((key, rev)) = run.split_once('-') else {
+            return false;
+        };
+        return key.len() == 32
+            && key.bytes().all(|c| c.is_ascii_hexdigit())
+            && !rev.is_empty()
+            && rev.bytes().all(|c| c.is_ascii_digit())
+            && uuid::Uuid::try_parse(turn).is_ok();
+    }
     id.starts_with(PROMPT_PREFIX)
         && id.len() > PROMPT_PREFIX.len()
         && !id.chars().any(|c| c == '\n' || c == '\r')
@@ -225,6 +242,11 @@ pub fn decode_followup(params: &Value) -> Option<Wire> {
         .unwrap_or("");
     match kind {
         "user_message_chunk" => {
+            // Build 2 includes absolute paths and tool output in its
+            // synthetic notification. Use the normal quiet cue at Start.
+            if notification_workflow_prompt(params).is_some_and(|id| id.starts_with(JS_PREFIX)) {
+                return None;
+            }
             let synthetic = update
                 .pointer("/_meta/syntheticPrompt")
                 .or_else(|| update.pointer("/_meta/synthetic_prompt"))
@@ -383,6 +405,44 @@ pub fn disarm(session_id: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn javascript_result_opens_and_closes_only_the_matching_workflow_turn() {
+        let id = "task-completed-execute-wf_01a2d182ab9c78c28cd56c6dcd64a564-13#e56dd040-a936-406d-af83-e5488b4648f4";
+        for invalid in [
+            id.replace("execute-wf_", "execute-shell_"),
+            id.replace("-13#", "-x#"),
+            id.replace("#", ""),
+            id.replace("01a2d", ""),
+            format!("{id}-trailing"),
+        ] {
+            assert!(!is_workflow_followup_prompt(&invalid));
+        }
+        let mut frame = json!({
+            "sessionId": "owner",
+            "_meta": {"promptId": id},
+            "update": {"sessionUpdate":"user_message_chunk","_meta":{"syntheticPrompt":true},
+                "content":{"type":"text","text":"<system_notification>private paths"}}
+        });
+        assert!(decode_followup(&frame).is_none());
+        frame["update"] =
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":"ok"}});
+        assert_eq!(notification_workflow_prompt(&frame).as_deref(), Some(id));
+        assert_eq!(
+            decode_followup(&frame),
+            Some(Wire::Start {
+                prompt_id: id.into()
+            })
+        );
+        let end = json!({"sessionId":"owner","update":{"sessionUpdate":"turn_completed","prompt_id":id,"stop_reason":"end_turn"}});
+        assert_eq!(
+            decode_followup(&end),
+            Some(Wire::End {
+                prompt_id: id.into(),
+                stop_reason: "end_turn".into()
+            })
+        );
+    }
 
     #[test]
     fn prefix_requires_a_run_id() {

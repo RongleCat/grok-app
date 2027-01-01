@@ -1,7 +1,9 @@
 /** @vitest-environment jsdom */
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/lib/api";
+import { DIRECTOR_RULE } from "@/lib/directorMode";
+import { setDirectorSettingEnabled } from "@/lib/directorSetting";
 import { queueSessionKey, releaseSendClaimsOnUserStop } from "@/lib/sendQueue";
 import { IDLE_SNAPSHOT, isSessionBusy, type SessionSnapshot } from "@/lib/session";
 import { type ComposerSendHost, useComposerSend } from "./useComposerSend";
@@ -22,8 +24,14 @@ const ready: SessionSnapshot = { ...IDLE_SNAPSHOT, sessionId: "new-chat", state:
 function setup(
   speedTarget?: ComposerSendHost["speedTarget"],
   permissionGuard?: ComposerSendHost["permissionGuard"],
+  openChat = false,
 ) {
   const host = createSessionConnectHost();
+  if (openChat) {
+    host.session = { ...ready, agentSessionId: "existing-agent" };
+    host.liveHostRef.current = host.session;
+    host.viewingSessionIdRef.current = host.session.sessionId;
+  }
   host.setLocalError = vi.fn();
   const hostRef = { current: host };
   const claims = host.sendInFlightBySessionRef.current;
@@ -100,6 +108,56 @@ describe("first composer send during connection", () => {
     vi.mocked(api.isTauri).mockReturnValue(false);
     vi.mocked(api.sessionConnect).mockResolvedValue(ready);
     vi.mocked(api.sessionSend).mockResolvedValue({ ...ready, state: "streaming" });
+  });
+
+  describe("workflow commands in an open chat", () => {
+    beforeEach(() => setDirectorSettingEnabled(true));
+    afterEach(() => setDirectorSettingEnabled(false));
+
+    it("keeps the literal command and arguments ahead of all prompt wrappers", async () => {
+      const { host, result } = setup(undefined, undefined, true);
+      host.sessionJsonSchemaRef.current = '{"type":"object"}';
+      const command = '/workflow review  {"query":"每天上午 9 点检查  入口"}';
+      await act(async () => {
+        expect(await result.current.executeSend({
+          storedDisplay: command, att: [], goalMode: false,
+        })).toBe(true);
+      });
+      expect(api.sessionSend).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(api.sessionSend).mock.calls[0].slice(0, 3))
+        .toEqual([command, command, "new-chat"]);
+    });
+
+    it.each([
+      "Explain /workflow review",
+      "/ workflow review",
+      "/workflow review\nDo not run it.",
+      "~~~\n/workflow review\n~~~",
+      "> /workflow review",
+    ])("keeps director guidance on ordinary text: %s", async (storedDisplay) => {
+      const { result } = setup(undefined, undefined, true);
+      await act(async () => {
+        expect(await result.current.executeSend({ storedDisplay, att: [], goalMode: false })).toBe(true);
+      });
+      const [prompt, journal] = vi.mocked(api.sessionSend).mock.calls[0];
+      expect(prompt).toBe(`${DIRECTOR_RULE}\n\nUser request:\n${storedDisplay}`);
+      expect(journal).toBe(storedDisplay);
+    });
+
+    it("never extracts a command from a quoted excerpt or discards the quote", async () => {
+      const { result } = setup(undefined, undefined, true);
+      await act(async () => {
+        expect(await result.current.executeSend({
+          storedDisplay: "/workflow review", att: [], goalMode: false,
+          quotes: [{ id: "q", text: "/workflow stop", comment: "" }],
+        })).toBe(true);
+      });
+      const [prompt, journal] = vi.mocked(api.sessionSend).mock.calls[0];
+      expect(prompt.startsWith(DIRECTOR_RULE)).toBe(true);
+      expect(prompt).toContain('Quoted excerpt:\n"""\n/workflow stop\n"""');
+      expect(prompt).toContain("/workflow review");
+      expect(journal).toContain("[[quote]]");
+    });
   });
 
   const route = { providerId: "relay-a", modelId: "model-a", effort: "high" };

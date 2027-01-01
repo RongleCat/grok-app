@@ -93,7 +93,6 @@ fn trusted_project(raw: &str) -> Option<PathBuf> {
         .into_iter()
         .filter(|p| p.trusted && !p.is_ssh_remote() && !p.is_legacy_general())
         .map(|p| PathBuf::from(p.path))
-        .chain(std::iter::once(paths::general_workspace_dir()))
         .filter_map(|p| p.canonicalize().ok().filter(|p| p.is_dir()))
         .collect();
     project_root(Path::new(raw), &trusted)
@@ -101,7 +100,7 @@ fn trusted_project(raw: &str) -> Option<PathBuf> {
 
 // Never follow a .grok, agent-home or workflows symlink. Create each level
 // individually so even a broken link cannot redirect a new directory.
-fn checked_dir(dir: &Path, create: bool) -> io::Result<bool> {
+pub(super) fn checked_dir(dir: &Path, create: bool) -> io::Result<bool> {
     let parent = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
     for path in [parent, dir] {
         if create {
@@ -121,7 +120,7 @@ fn checked_dir(dir: &Path, create: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-fn regular_file(path: &Path) -> bool {
+pub(super) fn regular_file(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_file() && !is_link(&m))
 }
@@ -360,7 +359,12 @@ mod tests {
         assert_eq!(project_root(&nested, trusted).as_ref(), Some(&repo));
         assert!(project_root(&nested, std::slice::from_ref(&nested)).is_none());
         assert!(project_root(tmp.path(), trusted).is_none());
-        assert!(project_root(&nested.join(".."), trusted).is_none());
+        // PathBuf::push normalizes ".." on Windows verbatim paths. Exercise
+        // the literal input we receive from IPC on every platform.
+        let mut raw = nested.as_os_str().to_owned();
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push("..");
+        assert!(project_root(Path::new(&raw), trusted).is_none());
         assert!(project_root(Path::new("."), trusted).is_none());
         assert!(project_root(&repo, &[]).is_none());
     }

@@ -30,6 +30,7 @@ import { useSessionSpend } from "@/hooks/useSessionSpend";
 import { useSubagents } from "@/hooks/useSubagents";
 import { useViewingMessages } from "@/hooks/useSessionTranscript";
 import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
+import { useLiveWorkflowRuns } from "@/lib/liveWorkflowRuns";
 import {
   applyLiveFleetAgents,
   applyLiveSubagentTokens,
@@ -37,6 +38,7 @@ import {
   presentFleet,
   workflowAgentElapsedMs,
   workflowHeaderStats,
+  workflowStatus,
   type WorkflowAgentRecord,
   type WorkflowRunRecord,
 } from "@/lib/workflowRunView";
@@ -248,6 +250,7 @@ function FleetRowView({
         ? tr("fleet.kind.agent")
         : tr("fleet.kind.shell");
   const header = row.kind === "workflow" ? workflowHead(run, row) : null;
+  const status = run && workflowStatus(run.status);
   return (
     <li
       className={
@@ -273,6 +276,7 @@ function FleetRowView({
               <div className="session-row__title" title={row.title}>{row.title}</div>
               <div className="session-row__meta chat-fleet__stats">
                 <span className="chat-fleet__kind">{kindLabel}</span>
+                {status ? <span>{tr(`fleet.status.${status}`)}</span> : null}
                 {elapsed ? <span data-testid={`fleet-elapsed-${row.id}`}>{elapsed}</span> : null}
                 {row.phase ? (
                   <span data-testid={`fleet-phase-${row.id}`}>
@@ -323,20 +327,22 @@ function FleetRowView({
         </div>
       </div>
       <div className="chat-fleet__actions">
-        <button
-          ref={toggle}
-          type="button"
-          className="chat-fleet__text-btn"
-          aria-expanded={showTranscript}
-          aria-controls={showTranscript ? transcriptId : undefined}
-          onClick={(event) => {
-            // WebKit doesn't focus a button on pointer activation by default.
-            event.currentTarget.focus({ preventScroll: true });
-            onView(row);
-          }}
-        >
-          {tr(showTranscript ? "tasks.collapse" : "fleet.view")}
-        </button>
+        {row.kind !== "workflow" || hasTranscript(row) ? (
+          <button
+            ref={toggle}
+            type="button"
+            className="chat-fleet__text-btn"
+            aria-expanded={showTranscript}
+            aria-controls={showTranscript ? transcriptId : undefined}
+            onClick={(event) => {
+              // WebKit doesn't focus a button on pointer activation by default.
+              event.currentTarget.focus({ preventScroll: true });
+              onView(row);
+            }}
+          >
+            {tr(showTranscript ? "tasks.collapse" : "fleet.view")}
+          </button>
+        ) : null}
         {row.running ? (
           <button type="button" className="chat-fleet__text-btn" onClick={() => onStop(row)}>
             {tr("fleet.stop")}
@@ -375,8 +381,8 @@ function WorkflowPhases({
       <p className="chat-fleet__section">{tr("fleet.phases")}</p>
       {budget ? <p className="chat-fleet__note">{budget}</p> : null}
       {grouped.phases.map((phase) => {
-        const settled =
-          phase.agents.length > 0 && phase.agents.every((agent) => !agent.running);
+        const settled = phase.settled ??
+          (phase.agents.length > 0 && phase.agents.every((agent) => !agent.running));
         return (
         <div
           key={phase.title}
@@ -506,6 +512,10 @@ function agentDotClass(agent: WorkflowAgentRecord): string {
   }
 }
 
+function hasTranscript(row: FleetRow) {
+  return Boolean(row.prompt || row.summary || row.activity || row.lastLine || row.completion || row.outputFile);
+}
+
 function FleetTranscript({
   id,
   row,
@@ -521,9 +531,7 @@ function FleetTranscript({
   onCopyPath: (path: string) => void;
   copiedPath: string | null;
 }) {
-  const hasBody = Boolean(
-    row.prompt || row.summary || row.activity || row.lastLine || row.completion || row.outputFile,
-  );
+  const hasBody = hasTranscript(row);
   return (
     <div id={id} className="chat-fleet__transcript" tabIndex={0} data-testid={`fleet-transcript-${row.id}`}>
       {row.prompt ? (
@@ -583,6 +591,7 @@ export function BackgroundTasksPane({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [snapshot, setSnapshot] = useState<{ owner: string; runs: WorkflowRunRecord[] } | null>(null);
   const liveSubagents = useSubagents(sessionId);
+  const liveRuns = useLiveWorkflowRuns(sessionId);
 
   const fleet = useMemo(() => {
     if (!sessionId) {
@@ -601,12 +610,12 @@ export function BackgroundTasksPane({
     });
   }, [messages, sessionId, spend.totalTokens, ui.revision]);
 
-  const runsWithTokens = useMemo(
-    () => snapshot && snapshot.owner === sessionId
-      ? snapshot.runs.map((run) => applyLiveSubagentTokens(run, liveSubagents))
-      : [],
-    [snapshot, sessionId, liveSubagents],
-  );
+  const runsWithTokens = useMemo(() => {
+    // A delayed disk scan must not replace a newer JS revision. presentFleet
+    // keeps the first occurrence of each run id, including synthetic rows.
+    const disk = snapshot?.owner === sessionId ? snapshot.runs : [];
+    return [...liveRuns, ...disk].map((run) => applyLiveSubagentTokens(run, liveSubagents));
+  }, [snapshot, sessionId, liveRuns, liveSubagents]);
 
   const liveRows = useMemo(
     () => applyLiveFleetAgents(fleet.rows, liveSubagents),

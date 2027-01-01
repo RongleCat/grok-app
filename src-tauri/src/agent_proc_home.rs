@@ -12,6 +12,7 @@
 //!   private copy (`st_nlink` == 1). The CLI sandbox refuses a symlink on
 //!   those directories, a hard-linked hook JSON, and a hard-linked protected
 //!   file. A second name for that inode fails every sandboxed chat at startup.
+//! - User workflow definitions are regular files, refreshed on slash commands.
 //! - other directories are links to the canonical home, so resume still sees
 //!   one sessions directory. Files are a spawn-time copy. The workspace
 //!   Seatbelt profile writes `$GROK_HOME`, not the link target, so a sandboxed
@@ -19,7 +20,7 @@
 //!   `skills` directories (#1341).
 //!
 //! Callers hold `route_auth_lock` across canonical writes and `create`. The
-//! snapshot is immutable after that; nested tools inherit `GROK_HOME`.
+//! config snapshot is immutable after that; nested tools inherit `GROK_HOME`.
 
 mod config_snapshot;
 pub(crate) mod unified;
@@ -88,9 +89,9 @@ fn populate(
     custom_route: bool,
     official_auth: Option<&Path>,
 ) -> Result<(), String> {
-    // Make the first workflow created later visible to this live process.
-    // Unlike session data, workflows need no extra sandbox write grant.
-    for name in SHARED_DIR_NAMES.iter().copied().chain(["workflows"]) {
+    crate::agent_workflows::process_files::prepare(canonical, dir)
+        .map_err(|e| format!("create workflow directory: {e}"))?;
+    for &name in SHARED_DIR_NAMES {
         let path = canonical.join(name);
         if !path.exists() {
             fs::create_dir_all(&path).map_err(|e| format!("create {name}: {e}"))?;
@@ -104,7 +105,12 @@ fn populate(
         let config = config_snapshot::handled(&name, dir);
         // A daemon includes process-local settings and sockets. Build 2
         // selectively mounts its session store after the snapshot is sealed.
-        if config || name == AUTH_FILE || name == "daemon" || name == "agent-host" {
+        if config
+            || name == AUTH_FILE
+            || name == "daemon"
+            || name == "agent-host"
+            || name == "workflows"
+        {
             continue;
         }
         let src = entry.path();
@@ -814,7 +820,10 @@ mod tests {
                     .to_string()
             ));
             let workflows = canonical.join("workflows");
+            fs::create_dir_all(&workflows).unwrap();
             fs::write(workflows.join("late.js"), "export default async () => 1").unwrap();
+            assert!(!sealed.join("workflows").is_symlink());
+            crate::agent_workflows::process_files::refresh(&canonical, &sealed, "late").unwrap();
             assert!(sealed.join("workflows/late.js").is_file());
             assert!(!text.contains(&workflows.canonicalize().unwrap().display().to_string()));
             assert!(!canonical.join("sandbox.toml").exists());

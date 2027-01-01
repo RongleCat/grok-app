@@ -5,6 +5,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { buildBackgroundFleet, type FleetWireEvent } from "./backgroundFleet";
+import { pushLiveWorkflow, settleLiveWorkflows } from "./liveWorkflowRuns";
 
 export type { FleetWireEvent } from "./backgroundFleet";
 
@@ -157,8 +158,9 @@ function rowKeys(row: {
   id: string;
   toolCallId?: string;
   childSessionId?: string;
+  runId?: string;
 }): string[] {
-  const keys = [row.id, row.toolCallId, row.childSessionId];
+  const keys = [row.id, row.toolCallId, row.childSessionId, row.runId];
   const out: string[] = [];
   for (const key of keys) {
     const trimmed = key?.trim();
@@ -180,6 +182,7 @@ export function noteFleetRowsForAutoOpen(
     id: string;
     toolCallId?: string;
     childSessionId?: string;
+    runId?: string;
     running?: boolean;
     kind?: string;
   }[],
@@ -258,6 +261,7 @@ export function backgroundFleetEvents(sessionId: string): readonly FleetWireEven
 /** A dead process cannot send its remaining task completions. Keep a bounded
  * history and allow those sessions to be evicted like other finished chats. */
 export function settleFleetTasks(sessionId?: string): void {
+  settleLiveWorkflows(sessionId);
   if (sessionId !== undefined && !sessions.has(sessionId)) return;
   let changed = false;
   for (const [id, session] of sessions) {
@@ -278,6 +282,10 @@ export function pushFleetEvent(sessionId: string, kind: string, body: unknown): 
   const sid = sessionId.trim();
   const eventKind = kind.trim();
   if (!sid || !eventKind) return;
+  if (eventKind === "workflow_updated") {
+    pushLiveWorkflow(sid, body);
+    return;
+  }
   const session = touch(sid);
   const events = [...session.events, { kind: eventKind, body }];
   session.events = events.length > MAX_PENDING_EVENTS ? compactEvents(events) : events;

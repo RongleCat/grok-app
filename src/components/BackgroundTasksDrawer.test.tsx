@@ -481,6 +481,64 @@ describe("BackgroundTasksPane workflow file poll", () => {
     }
   });
 
+  it("shows JS progress after the prompt ends, replacing placeholder agents and stale file scans", async () => {
+    vi.useFakeTimers();
+    const sid = "js-workflow";
+    const runId = "wf_01a2";
+    const update = (revision: number, agentId: string, running: boolean) => {
+      pushFleetEvent(sid, "workflow_updated", { revision, run: {
+        runId, name: "local-check", status: running ? "active" : "complete", running,
+        currentPhase: "Inspect", agentsUsed: 1, elapsedMs: running ? 141 : 270,
+        phases: [{ title: "Inspect", state: running ? "active" : "done" }],
+        agents: [{
+          agentId, label: "reader", phase: "Inspect", state: revision < 12 ? "running" : "completed",
+          running: revision < 12, tokensUsed: 0, durationMs: revision < 12 ? 0 : 132,
+        }],
+      } });
+    };
+    vi.spyOn(api, "isTauri").mockReturnValue(true);
+    vi.spyOn(api, "workflowRunsForSession").mockImplementation(async (owner) => owner === sid ? [
+      { runId, name: "stale", status: "active", running: true, phases: [], agents: [] },
+      { runId: "legacy", name: "older", status: "complete", running: false, phases: [], agents: [] },
+    ] : []);
+    setFleetChatContext(sid, false);
+    const view = render(<BackgroundTasksPane locale="en" tr={tr} />);
+    try {
+      await act(async () => update(10, "agent-1", true));
+      expect(screen.getByTestId("fleet-phase-agent-agent-1")).toBeTruthy();
+      expect(screen.queryByText(tr("fleet.view"))).toBeNull();
+      expect(screen.getByTestId("fleet-phase-wf_01a2").textContent).toBe("0/1");
+      expect(screen.queryByText("stale")).toBeNull();
+      act(() => update(11, "child-uuid", true));
+      expect(screen.queryByTestId("fleet-phase-agent-agent-1")).toBeNull();
+      expect(screen.getByTestId("fleet-phase-agent-child-uuid").textContent).toContain("reader");
+      expect(screen.getAllByTestId("fleet-row-wf_01a2")).toHaveLength(1);
+      act(() => setBackgroundTasksOpen(false));
+      act(() => update(12, "child-uuid", true));
+      expect(screen.queryByText("local-check")).toBeNull();
+      act(() => setFleetChatContext("other-workflow", false));
+      act(() => update(13, "child-uuid", false));
+      await act(async () => setBackgroundTasksOpen(true));
+      expect(screen.getByText(tr("fleet.empty"))).toBeTruthy();
+      await act(async () => {
+        setFleetChatContext(sid, false);
+        setBackgroundTasksOpen(true);
+      });
+      fireEvent.click(screen.getByText(tr("fleet.finishedCount", { n: 2 })));
+      expect(screen.getByText("older")).toBeTruthy();
+      expect(screen.getByTestId("fleet-row-wf_01a2").textContent).toContain(tr("fleet.status.completed"));
+      expect(screen.getByTestId("fleet-phase-wf_01a2").textContent).toBe("1/1");
+      expect(screen.getByTestId("fleet-tokens-wf_01a2").textContent).toBe("0 tokens");
+      expect(screen.getByTestId("fleet-phases-wf_01a2").textContent).toContain("Inspect");
+      expect(screen.getByTestId("fleet-phase-agent-child-uuid").className).toContain("is-settled");
+      expect(screen.queryByText("stale")).toBeNull();
+    } finally {
+      view.unmount();
+      vi.runAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("does not scan workflow files on an interval while the pane is closed", async () => {
     const runs = vi.spyOn(api, "workflowRunsForSession").mockResolvedValue([]);
     vi.spyOn(api, "isTauri").mockReturnValue(true);

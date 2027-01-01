@@ -369,33 +369,43 @@ const executeSend = async (opts: {
   let agentText = opts.agentTextOverride?.trim()
     ? opts.agentTextOverride
     : buildAgentPrompt(agentBody, att);
-  const schemaForSend = sessionJsonSchemaRef.current?.trim() || "";
-  if (schemaForSend && isActiveJsonSchema(schemaForSend)) {
-    agentText = wrapAgentTextWithJsonSchema(agentText, schemaForSend);
+  // CLI commands must start at byte zero. Only bypass the prompt wrappers
+  // for a lone command the user actually typed, never a generated prompt.
+  const workflowCommand =
+    /^\/workflow\s/i.test(agentText) &&
+    !opts.agentTextOverride &&
+    !att.length &&
+    !quotesForSend.length &&
+    agentText === journalDisplay.trim() &&
+    classifyWorkflowSlashLine(agentText)?.kind === "session";
+  if (!workflowCommand) {
+    const schemaForSend = sessionJsonSchemaRef.current?.trim() || "";
+    if (schemaForSend && isActiveJsonSchema(schemaForSend)) {
+      agentText = wrapAgentTextWithJsonSchema(agentText, schemaForSend);
+    }
+    // Intent from user-visible body only (not /goal prefix or attachment paths).
+    const userIntentText = serializeForAgent(segments, { pluginSkills }).trim();
+    const explicitAutomationSticky =
+      automationSetupDraftRef.current ||
+      (!!sendTargetId &&
+        automationSetupSessionsRef.current.has(sendTargetId));
+    // Goal mode is finite objective work — do not silently enter schedule setup
+    // unless the user opened “用 AI 创建” (sticky) for this session.
+    const scheduleIntent =
+      !useGoal &&
+      (looksLikeScheduleIntent(userIntentText) ||
+        looksLikeScheduleUpdateIntent(userIntentText));
+    if (explicitAutomationSticky || scheduleIntent) {
+      agentText = wrapAutomationSetupAgentText(agentText);
+    }
+    const openAgent = openAgentSessionId({
+      sendTargetId,
+      viewedSessionId: session.sessionId,
+      viewedAgentSessionId: session.agentSessionId,
+      rows: sessions,
+    });
+    agentText = wrapDirectorSend(agentText, directorSettingEnabled() && openAgent.length > 0);
   }
-  // Intent from user-visible body only (not /goal prefix or attachment paths).
-  const userIntentText = serializeForAgent(segments, { pluginSkills }).trim();
-  const explicitAutomationSticky =
-    automationSetupDraftRef.current ||
-    (!!sendTargetId &&
-      automationSetupSessionsRef.current.has(sendTargetId));
-  // Goal mode is finite objective work — do not silently enter schedule setup
-  // unless the user opened “用 AI 创建” (sticky) for this session.
-  const scheduleIntent =
-    !useGoal &&
-    (looksLikeScheduleIntent(userIntentText) ||
-      looksLikeScheduleUpdateIntent(userIntentText));
-  const inAutomationSetup = explicitAutomationSticky || scheduleIntent;
-  if (inAutomationSetup) {
-    agentText = wrapAutomationSetupAgentText(agentText);
-  }
-  const openAgent = openAgentSessionId({
-    sendTargetId,
-    viewedSessionId: session.sessionId,
-    viewedAgentSessionId: session.agentSessionId,
-    rows: sessions,
-  });
-  agentText = wrapDirectorSend(agentText, directorSettingEnabled() && openAgent.length > 0);
   const titleSeed =
     serializeForAgent(segments, { pluginSkills }).replace(/\n/g, " ").trim() ||
     quotesForSend[0]?.text.replace(/\n/g, " ").trim() ||

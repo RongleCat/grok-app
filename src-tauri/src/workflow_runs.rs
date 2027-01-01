@@ -1,6 +1,6 @@
-//! Workflow run snapshots written by Grok under the CLI session directory.
+//! Workflow run snapshots from Grok's live updates and older session directories.
 //!
-//! Each run is `workflows/<run_id>/state.json`. Agents carry the phase name
+//! Older runs use `workflows/<run_id>/state.json`. Agents carry the phase name
 //! the script assigned, so a later agent joins the phase that is already there.
 //! This module copies those fields and drops prompts.
 
@@ -17,10 +17,15 @@ use serde_json::Value;
 use crate::paths;
 use crate::store;
 
+mod live;
+pub(crate) use live::live_update;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowPhaseDto {
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -141,7 +146,11 @@ pub fn parse_workflow_state(raw: &Value, fallback_run_id: &str) -> Option<Workfl
                 .filter_map(|item| {
                     let title = non_empty(item, "title")?;
                     let detail = non_empty(item, "detail").map(|text| one_line(&text, 160));
-                    Some(WorkflowPhaseDto { title, detail })
+                    Some(WorkflowPhaseDto {
+                        title,
+                        detail,
+                        state: non_empty(item, "state"),
+                    })
                 })
                 .collect()
         })

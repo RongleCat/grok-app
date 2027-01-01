@@ -162,14 +162,13 @@ pub enum AcpEvent {
         raw: Value,
     },
     /// Background fleet snapshot (`task_backgrounded`, `task_completed`,
-    /// `background_tasks`). The body keeps wire fields. Shell `output` is
-    /// clipped to the last non-empty line so a long log does not cross IPC.
-    /// Child token totals are not on these events — the body must not grow one.
+    /// `background_tasks`, `workflow_updated`). Shell `output` is clipped to
+    /// the last non-empty line. Workflow snapshots only carry display fields.
     ///
     /// `task_backgrounded` / `task_completed` still also emit
     /// [`AcpEvent::ToolOpenReleased`] so open-tool accounting stays unchanged.
     FleetUpdate {
-        /// `task_backgrounded` | `task_completed` | `background_tasks`.
+        /// `task_backgrounded` | `task_completed` | `background_tasks` | `workflow_updated`.
         kind: String,
         body: Value,
     },
@@ -3249,6 +3248,14 @@ impl AcpClient {
         // A CLI slash command can alter the current model's options.
         if text.trim_start().starts_with('/') {
             self.fast.invalidate(Some(session_id));
+            let home = self
+                .proc_home
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(home) = home {
+                crate::agent_workflows::process_files::before_command(home, text).await?;
+            }
         }
         self.request_prompt(wire_session_prompt_params(session_id, text), turn.clone())
             .await
@@ -4212,10 +4219,10 @@ pub(crate) fn session_update_owner(params: &Value) -> Option<String> {
     })
 }
 
-/// Body for [`AcpEvent::FleetUpdate`]. `None` when the update has no task id
-/// and no task list — nothing to show, and nothing invented.
+/// Body for [`AcpEvent::FleetUpdate`]. Drop malformed or unidentifiable updates.
 pub fn fleet_update_body(kind: &str, update: &Value) -> Option<Value> {
     match kind {
+        "workflow_updated" => crate::workflow_runs::live_update(update),
         "task_backgrounded" => {
             let task_id = fleet_string_field(update, "task_id", "taskId")
                 .or_else(|| fleet_string_field(update, "tool_call_id", "toolCallId"))?;
@@ -4550,7 +4557,12 @@ pub fn decode_session_update(params: &Value) -> Vec<AcpEvent> {
                 });
             }
         }
-        "background_tasks" => {
+        // Workflows can outlive the turn. Only the stamped task route may
+        // deliver them, never the current process's unstamped-turn fallback.
+        "background_tasks" | "workflow_updated" => {
+            if kind == "workflow_updated" && session_update_owner(params).is_none() {
+                return out;
+            }
             if let Some(body) = fleet_update_body(kind, update) {
                 out.push(AcpEvent::FleetUpdate {
                     kind: kind.to_string(),

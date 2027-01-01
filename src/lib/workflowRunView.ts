@@ -8,6 +8,7 @@ import type { FleetRow } from "./backgroundFleet";
 export interface WorkflowPhaseRecord {
   title: string;
   detail?: string;
+  state?: string;
 }
 
 export interface WorkflowAgentRecord {
@@ -45,6 +46,9 @@ export interface WorkflowRunRecord {
   agentBudget?: number;
   agentsUsed?: number;
   elapsedMs?: number;
+  /** Anchors scoped to a live workflow revision in this chat. */
+  startedAtMs?: number;
+  endedAtMs?: number;
   objective?: string;
   phases: WorkflowPhaseRecord[];
   agents: WorkflowAgentRecord[];
@@ -53,20 +57,31 @@ export interface WorkflowRunRecord {
 export interface PhaseGroup {
   title: string;
   current: boolean;
+  settled?: boolean;
   agents: WorkflowAgentRecord[];
+}
+
+export function workflowStatus(status?: string) {
+  switch (status?.trim().toLowerCase()) {
+    case "done": case "complete": case "completed": case "success": return "completed";
+    case "active": case "in_progress": case "running": return "running";
+    case "failed": case "error": return "failed";
+    case "cancelled": case "canceled": return "cancelled";
+    case "paused": return "paused";
+    case "interrupted": return "interrupted";
+    default: return undefined;
+  }
 }
 
 export function phaseGroups(run: WorkflowRunRecord): {
   phases: PhaseGroup[];
   ungrouped: WorkflowAgentRecord[];
 } {
-  const titles: string[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, string | undefined>();
   for (const phase of run.phases) {
     const title = phase.title.trim();
     if (!title || seen.has(title)) continue;
-    seen.add(title);
-    titles.push(title);
+    seen.set(title, phase.state);
   }
   const buckets = new Map<string, WorkflowAgentRecord[]>();
   const ungrouped: WorkflowAgentRecord[] = [];
@@ -76,10 +91,7 @@ export function phaseGroups(run: WorkflowRunRecord): {
       ungrouped.push(agent);
       continue;
     }
-    if (!seen.has(phase)) {
-      seen.add(phase);
-      titles.push(phase);
-    }
+    if (!seen.has(phase)) seen.set(phase, undefined);
     const list = buckets.get(phase) ?? [];
     list.push(agent);
     buckets.set(phase, list);
@@ -88,9 +100,10 @@ export function phaseGroups(run: WorkflowRunRecord): {
   const settled = (agent: WorkflowAgentRecord): WorkflowAgentRecord =>
     run.running ? agent : { ...agent, running: false };
   return {
-    phases: titles.map((title) => ({
+    phases: Array.from(seen, ([title, state]) => ({
       title,
       current: title === current,
+      settled: state ? workflowStatus(state) === "completed" : undefined,
       agents: (buckets.get(title) ?? []).map(settled),
     })),
     ungrouped: ungrouped.map(settled),
@@ -147,6 +160,7 @@ function latchedAgentStart(id: string, nowMs: number): number {
  * A later poll with the same elapsed does not move the start, so the clock ticks.
  */
 export function runClockStartMs(run: WorkflowRunRecord, nowMs: number): number | undefined {
+  if (run.startedAtMs != null) return run.running ? run.startedAtMs : undefined;
   if (!run.running) {
     runClockAnchor.delete(run.runId);
     return undefined;
@@ -181,7 +195,7 @@ export function workflowHeaderStats(run: WorkflowRunRecord): {
     any = true;
   }
   return {
-    agentCount: run.agents.length,
+    agentCount: run.startedAtMs == null ? run.agents.length : Math.max(run.agents.length, run.agentsUsed ?? 0),
     ...(any ? { tokensUsed: tokens } : {}),
   };
 }
@@ -250,19 +264,25 @@ export function applyLiveFleetAgents(
 
 function withRunClock(row: FleetRow, run: WorkflowRunRecord, nowMs: number): FleetRow {
   const summary = row.summary || run.objective;
+  const phase = run.phases.length && run.phases.every((p) => p.state)
+    ? { done: run.phases.filter((p) => workflowStatus(p.state) === "completed").length, total: run.phases.length }
+    : row.phase;
   if (!run.running) {
     return {
       ...row,
       running: false,
       summary,
-      durationMs: row.durationMs ?? run.elapsedMs,
+      phase,
+      endedAtMs: run.endedAtMs ?? row.endedAtMs,
+      durationMs: run.elapsedMs ?? row.durationMs,
     };
   }
-  const started = row.startedAtMs ?? runClockStartMs(run, nowMs);
+  const started = run.startedAtMs ?? row.startedAtMs ?? runClockStartMs(run, nowMs);
   return {
     ...row,
     running: true,
     summary,
+    phase,
     ...(started != null ? { startedAtMs: started } : {}),
   };
 }
@@ -331,7 +351,9 @@ export function presentFleet(
       next.push(row);
       continue;
     }
-    const run = matchWorkflowRun(chipRunId(row, runs), runs, used);
+    const id = chipRunId(row, runs);
+    if (id && used.has(id)) continue;
+    const run = matchWorkflowRun(id, runs, used);
     if (!run) {
       next.push(row);
       continue;
@@ -343,6 +365,7 @@ export function presentFleet(
   }
   for (const run of runs) {
     if (used.has(run.runId)) continue;
+    used.add(run.runId);
     byId.set(run.runId, run);
     for (const agent of run.agents) claimed.add(agent.agentId);
     next.push(syntheticRow(run, nowMs));
