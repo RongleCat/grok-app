@@ -53,6 +53,48 @@ export type ExecuteSendFromQueue = (opts: {
 
 type Translate = ReturnType<typeof createT>;
 
+// Push and take are independent IPC subscriptions. A failed registration
+// must never restart (or lose the cleanup for) its healthy sibling.
+function subscribeQueueEvent<T>(event: string, onEvent: (payload: T) => void) {
+  let deliver: typeof onEvent | null = onEvent;
+  let unlisten: (() => void) | undefined;
+  let retryTimer: number | undefined;
+  let failures = 0;
+
+  const release = async (stop: () => void) => {
+    try {
+      await stop();
+    } catch (error) {
+      console.warn(`[send-queue] failed to unsubscribe from ${event}`, error);
+    }
+  };
+  const register = async () => {
+    retryTimer = undefined;
+    if (!deliver) return;
+    const attempt = failures;
+    try {
+      const stop = await api.listen<T>(event, (payload) => {
+        if (attempt === failures) deliver?.(payload);
+      });
+      if (deliver === null) void release(stop);
+      else unlisten = stop;
+    } catch (error) {
+      if (!deliver) return;
+      failures++;
+      if (failures === 1 || failures % 5 === 0) {
+        console.warn(`[send-queue] failed to subscribe to ${event}; retrying`, error);
+      }
+      retryTimer = window.setTimeout(register, 250 * 2 ** Math.min(attempt, 4));
+    }
+  };
+  void register();
+  return () => {
+    deliver = null;
+    window.clearTimeout(retryTimer);
+    if (unlisten) void release(unlisten);
+  };
+}
+
 export type UseSendQueueOptions = {
   sessionId: string | null;
   sessionState: SessionState;
@@ -184,20 +226,20 @@ export function useSendQueue({
     setSendQueueByKey(next);
   }, []);
 
-  // Host session API: mid-turn external prompts join this same map so the
-  // composer strip updates immediately (drawing / tools / streaming).
+  // The Host queue belongs to the primary window, not the viewed chat.
+  // Read current toast and view state without a subscription gap on navigation.
+  const externalView = { labels, sessionId, showToast, viewingSessionIdRef };
+  const externalViewRef = useRef(externalView);
+  externalViewRef.current = externalView;
+  const receiveExternal = acceptExternal && api.hasHost();
   useEffect(() => {
-    if (!acceptExternal || !api.hasHost()) return;
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    let unlistenTake: (() => void) | undefined;
-    let retryTimer: number | null = null;
-    let wakeRetry: (() => void) | null = null;
+    if (!receiveExternal) return;
     const onPush = (push: ExternalQueuePush) => {
-      if (cancelled) return;
       const r = applyExternalQueuePush(sendQueueByKeyRef.current, push);
       if (!r.added) return;
       writeMap(r.byKey);
+      const { labels, sessionId, showToast, viewingSessionIdRef } =
+        externalViewRef.current;
       if (r.dropped > 0) {
         showToast(labels.droppedOldest(r.dropped, SEND_QUEUE_MAX), 3200);
       }
@@ -210,72 +252,17 @@ export function useSendQueue({
       if (toast) showToast(toast, same ? 2800 : 4200);
     };
     const onTake = (take: ExternalQueueTake) => {
-      if (cancelled) return;
       const r = applyExternalQueueTake(sendQueueByKeyRef.current, take);
       if (!r.removed) return;
       writeMap(r.byKey);
     };
-    const register = async () => {
-      let attempt = 0;
-      while (!cancelled) {
-        try {
-          const fn = await api.listen<ExternalQueuePush>(
-            "session://send_queue",
-            onPush,
-          );
-          const fnTake = await api.listen<ExternalQueueTake>(
-            "session://send_queue_take",
-            onTake,
-          );
-          if (cancelled) {
-            fn();
-            fnTake();
-          } else {
-            unlisten = fn;
-            unlistenTake = fnTake;
-          }
-          return;
-        } catch (e) {
-          if (cancelled) return;
-          const delayMs = Math.min(5_000, 250 * 2 ** Math.min(attempt, 4));
-          attempt += 1;
-          if (attempt === 1 || attempt % 5 === 0) {
-            console.warn(
-              "[send-queue] external listener registration failed; retrying",
-              e,
-            );
-          }
-          await new Promise<void>((resolve) => {
-            wakeRetry = resolve;
-            retryTimer = window.setTimeout(() => {
-              retryTimer = null;
-              wakeRetry = null;
-              resolve();
-            }, delayMs);
-          });
-        }
-      }
-    };
-    void register();
+    const stopPush = subscribeQueueEvent("session://send_queue", onPush);
+    const stopTake = subscribeQueueEvent("session://send_queue_take", onTake);
     return () => {
-      cancelled = true;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      wakeRetry?.();
-      wakeRetry = null;
-      unlisten?.();
-      unlistenTake?.();
+      stopPush();
+      stopTake();
     };
-  }, [
-    acceptExternal,
-    labels,
-    sessionId,
-    showToast,
-    viewingSessionIdRef,
-    writeMap,
-  ]);
+  }, [receiveExternal, writeMap]);
 
   /** Enqueue a follow-up for the *viewed* session (ref, not stale React id). */
   const enqueue = useCallback(
