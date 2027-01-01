@@ -1054,6 +1054,8 @@ pub struct ChatMessageStored {
     pub marker: Option<String>,
 }
 
+mod snapshot;
+
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
     match fs::read_to_string(path) {
         Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
@@ -1071,8 +1073,8 @@ fn read_for_update<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Resul
 fn read_with_source<T: for<'de> Deserialize<'de> + Default>(
     path: &Path,
 ) -> Result<(T, String), String> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let raw = match snapshot::read(path) {
+        Ok(raw) => String::from_utf8(raw).map_err(|_| "read store: invalid UTF-8")?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
             return Ok((T::default(), String::new()));
         }
@@ -1109,7 +1111,7 @@ fn quarantine_if_unchanged(path: &Path, failed: &[u8]) -> Result<Option<PathBuf>
 pub(crate) fn read_json_recover<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
     // Empty and non-UTF-8 files are also corrupt. Preserve their exact bytes
     // and surface the backup to the UI, so the next transaction can proceed.
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = snapshot::read(path) else {
         return T::default();
     };
     if let Ok(value) = serde_json::from_slice(&bytes) {
