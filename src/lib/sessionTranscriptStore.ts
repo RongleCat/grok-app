@@ -459,16 +459,21 @@ class SessionTranscriptStore {
     this.bySession.set(sessionId, messages);
   }
 
-  /** A live turn becomes evictable only after a matching persisted replay. */
-  confirmJournalSnapshot(id: string, current: ChatMessage[], journal: ChatMessage[]): void {
+  isConfirmedSnapshot(id: string, projection: object): boolean {
+    return Array.isArray(projection) && this.diskSnapshots.get(projection)?.id === id;
+  }
+
+  /** A live turn becomes evictable only after a matching persisted replay.
+   * A verified, unchanged prefix may already have passed this comparison. */
+  confirmJournalSnapshot(id: string, current: ChatMessage[], journal: ChatMessage[], start = 0): void {
     if (this.bySession.get(id) !== current || this.diskSnapshots.get(current)?.id === id) return;
-    if (current.length !== journal.length) return;
+    if (current.length !== start + journal.length) return;
     // Reject stale tails before walking a long history. A repeated user prompt
     // alone cannot prove that a newly queued send has reached the host.
     let answered = false;
-    for (let i = current.length - 1; i >= 0; i--) {
+    for (let i = current.length - 1; i >= start; i--) {
       const row = current[i]!;
-      if (!matchesJournalRow(row, journal[i]!, answered)) return;
+      if (!matchesJournalRow(row, journal[i - start]!, answered)) return;
       if (row.role === "assistant") answered = true;
       if (row.role === "user") answered = false;
     }

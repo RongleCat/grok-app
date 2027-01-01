@@ -13,6 +13,7 @@ import { backgroundFleetEvents, pushFleetEvent } from "@/lib/backgroundTasksStor
 import { subagentStore } from "@/lib/subagentStore";
 import { MAX_IDLE_JOURNALS, sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import { pollSessionJournal } from "@/lib/api";
+import { cancelSessionJournalPoll } from "@/lib/sessionJournalPoll";
 import { completedSessionChanges, type SessionFileChange } from "@/lib/sessionChanges";
 import { useSessionHostEvents, type SessionHostEventsCtx } from "./useSessionHostEvents";
 
@@ -176,6 +177,53 @@ const pending: ChatMessage[] = [
   { id: "u-1", role: "user", content: "hello" },
   { id: "a-pending-1", role: "assistant", content: "", streaming: true },
 ];
+
+it.each([undefined, "auto_wake"] as const)("repairs only a fresh large-journal turn (%s) without losing older rows", async marker => {
+  vi.useFakeTimers();
+  const store = sessionTranscriptStore;
+  const id = "large";
+  const saved: ChatMessage[] = [
+    { id: "old", role: "user", content: "question" },
+    { id: "answer", role: "assistant", content: "earlier" },
+  ];
+  store.setViewingSessionId(id);
+  store.setMessages(saved);
+  const host: Partial<SessionHostEventsCtx> = {
+    viewingSessionIdRef: { current: id },
+    messagesBySessionRef: { current: store.getBySessionMap() },
+    patchSessionMessages: store.patchSession.bind(store),
+    sendInFlightBySessionRef: { current: new Set() },
+    liveHostRef: { current: IDLE_SNAPSHOT }, liveMapRef: { current: {} },
+    isSecondaryWindowRef: { current: false }, secondaryFocusSessionIdRef: { current: null },
+    setLiveHost: vi.fn(), setLiveMap: vi.fn(),
+    tryApplyAutomationFromSession: vi.fn(),
+  };
+  renderHook(() => useSessionHostEvents(host as SessionHostEventsCtx));
+  const repair = async () => act(async () => {
+    listeners.get("session://journal_reconciled")!({ sessionId: id });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  const revision = "8500000:" + "a".repeat(64);
+  const next = "8500400:" + "b".repeat(64);
+  vi.mocked(pollSessionJournal).mockResolvedValueOnce({ revision, messages: saved });
+  await repair();
+  expect(store.isConfirmedSnapshot(id, store.getCached(id)!)).toBe(true);
+  cancelSessionJournalPoll(id, "new-turn");
+  const prompt: ChatMessage = { role: "user", id: "new", content: "question", marker };
+  const reply: ChatMessage = { role: "assistant", id: "reply", content: "new answer" };
+  store.setMessages([...saved, prompt, { ...reply, content: "new" }]);
+  vi.mocked(pollSessionJournal).mockResolvedValueOnce({
+    revision: next, appendedTo: revision, messages: [prompt, reply],
+  });
+  await repair();
+  expect(pollSessionJournal).toHaveBeenLastCalledWith(id, "", revision);
+  const updated = store.getCached(id)!;
+  expect(updated).toHaveLength(4);
+  expect(updated[0]).toBe(saved[0]);
+  expect(updated[1]).toBe(saved[1]);
+  expect(updated.at(-1)?.content).toBe(reply.content);
+  expect(store.isConfirmedSnapshot(id, updated)).toBe(true);
+});
 
 it("keeps Review and live tools consistent on a late refusal, journal repair and rewind", async () => {
   vi.useFakeTimers();

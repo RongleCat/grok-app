@@ -2,6 +2,7 @@
 import type { JournalPollResult } from "./api/session";
 import type { ChatMessage } from "./session";
 import { mapStoredMessagesToChat } from "./mapStoredMessages";
+import { canRepairTail, rememberAppliedPrefix, unchangedPrefix, type AppliedPrefix } from "./sessionJournalPrefix";
 import { isSessionJournalTimeoutError, withJournalLoadDeadline } from "./sessionJournalTimeout";
 import { JOURNAL_REHYDRATE_RETRY_GAPS_MS } from "./streamLateToken";
 
@@ -18,7 +19,9 @@ type Poll = {
 // retain raw tool output, and never use the mutable live projection as a base.
 const MAX_JOURNAL_BYTES = 8 * 1024 * 1024;
 const MAX_JOURNAL_ROWS = 8_192;
-type Replay = { id: string; revision: string; rows: ChatMessage[] };
+type Replay = { id: string; revision: string } & (
+  { rows: ChatMessage[]; prefix?: never } | { rows?: never; prefix: AppliedPrefix }
+);
 
 const cancellations = new Set<(id: string, keepReplay: boolean) => void>();
 
@@ -34,7 +37,9 @@ export function createSessionJournalPoll(opts: {
   projection: (id: string) => object | undefined;
   read: (id: string, knownRevision: string, appendAfter?: string) => Promise<JournalPollResult>;
   /** Only a successfully settled projection may skip unchanged retries. */
-  apply: (id: string, rows: ChatMessage[], clearStreaming: boolean) => boolean;
+  apply: (id: string, rows: ChatMessage[], clearStreaming: boolean, prefix?: AppliedPrefix) => boolean;
+  /** Opt into applying only new turns on top of an unchanged large transcript. */
+  confirmed?: (id: string, projection: object) => boolean;
 }) {
   let current: Poll | null = null;
   let disposed = false;
@@ -54,12 +59,14 @@ export function createSessionJournalPoll(opts: {
     return false;
   }
 
-  async function repair(poll: Poll) {
+  async function repair(poll: Poll): Promise<void> {
     const id = poll.id;
     // A previous turn's retries can overlap the next stream. Do not ask
     // the host for a transcript we're already certain to discard.
     if (opts.isStreaming?.(id)) return;
-    const revision = poll.projection === opts.projection(id) ? poll.revision : "";
+    const live = opts.projection(id);
+    const revision = poll.projection === live ? poll.revision : "";
+    if (replay?.prefix && !unchangedPrefix(replay.prefix, live)) replay = undefined;
     const base = replay?.id === id ? replay : undefined;
     const result = await withJournalLoadDeadline(opts.read(id, revision, base?.revision));
     if (!active(poll) || result.messages === null || opts.isStreaming?.(id)) return;
@@ -70,8 +77,20 @@ export function createSessionJournalPoll(opts: {
       return;
     }
     const mapped = mapStoredMessagesToChat(result.messages);
-    const rows = result.appendedTo != null && base ? base.rows.concat(mapped) : mapped;
-    if (!opts.apply(id, rows, poll.clearStreaming)) {
+    const append = result.appendedTo != null ? base : undefined;
+    const prefix = append?.prefix;
+    if (prefix && !canRepairTail(prefix, opts.projection(id), mapped)) {
+      // The view changed during IPC, or disk appended to the previous turn.
+      // Retry once without a cursor, even on the last scheduled attempt.
+      replay = undefined;
+      poll.revision = "";
+      return repair(poll);
+    }
+    const rows = append?.rows ? append.rows.concat(mapped) : mapped;
+    const applied = prefix
+      ? opts.apply(id, rows, poll.clearStreaming, prefix)
+      : opts.apply(id, rows, poll.clearStreaming);
+    if (!applied) {
       poll.revision = "";
       return;
     }
@@ -79,9 +98,14 @@ export function createSessionJournalPoll(opts: {
     poll.revision = result.revision;
     poll.projection = opts.projection(id);
     const bytes = Number(/^(\d+):[a-f0-9]{64}$/.exec(result.revision)?.[1]);
-    replay = bytes > 0 && bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS
-      ? { id, revision: result.revision, rows }
-      : undefined;
+    replay = undefined;
+    if (!(bytes > 0)) return;
+    if (!prefix && bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS) {
+      replay = { id, revision: result.revision, rows };
+    } else if (opts.confirmed && poll.projection) {
+      const next = rememberAppliedPrefix(poll.projection, rows, opts.confirmed(id, poll.projection), prefix);
+      if (next) replay = { id, revision: result.revision, prefix: next };
+    }
   }
 
   async function run(poll: Poll): Promise<void> {

@@ -173,3 +173,99 @@ describe("session journal repair", () => {
     expect(read).toHaveBeenLastCalledWith("b", "", undefined);
   });
 });
+
+describe("oversized journal cursors", () => {
+  const large = "8388609:" + "a".repeat(64);
+  const next = "8388909:" + "b".repeat(64);
+  const first = [
+    { id: "user", role: "user", content: "start" },
+    { id: "answer", role: "assistant", content: "first" },
+  ];
+  const second = [
+    { id: "next", role: "user", content: "again" },
+    { id: "more", role: "assistant", content: "second" },
+  ];
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    for (const dispose of disposers.splice(0)) dispose();
+    vi.useRealTimers();
+  });
+
+  async function open(initial = first, revision = large) {
+    const state = { live: mapStoredMessagesToChat(initial), viewing: "a" };
+    const read = vi.fn<() => Promise<JournalPollResult>>()
+      .mockResolvedValueOnce({ revision, messages: initial })
+      .mockResolvedValue({ revision: next, messages: null });
+    const apply = vi.fn(() => true);
+    const poll = createSessionJournalPoll({
+      projection: () => state.live,
+      isViewing: id => state.viewing === id,
+      confirmed: () => false,
+      read, apply,
+    });
+    disposers.push(poll.dispose);
+    poll.schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    cancelSessionJournalPoll("a", "new-turn");
+    state.live = state.live.concat(mapStoredMessagesToChat(second));
+    return { ...poll, read, apply, state };
+  }
+
+  it("restricts an append to new turns and keeps an unconfirmed prefix unconfirmed", async () => {
+    const { schedule, read, apply } = await open();
+    read.mockResolvedValueOnce({ revision: next, appendedTo: large, messages: second });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenLastCalledWith("a", "", large);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(second), false,
+      expect.objectContaining({ length: 2, confirmed: false }));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(read).toHaveBeenLastCalledWith("a", next, next);
+  });
+
+  it("does not retain an oversized number of messages even in a small journal", async () => {
+    const many = Array.from({ length: 8193 }, (_, i) => ({ ...first[0]!, id: "u" + i }));
+    const small = "1250000:" + "c".repeat(64);
+    const { schedule, read, apply } = await open(many, small);
+    read.mockResolvedValueOnce({ revision: next, appendedTo: small, messages: second });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(second), false,
+      expect.objectContaining({ length: 8193 }));
+  });
+
+  it.each(["interjection", "tool_step"])("refetches the previous turn for a late %s", async marker => {
+    const { schedule, read, apply } = await open();
+    const tail = [{ ...second[0]!, role: marker === "tool_step" ? "tool" : "user", marker }];
+    read.mockResolvedValueOnce({ revision: next, appendedTo: large, messages: tail })
+      .mockResolvedValueOnce({ revision: next, messages: first.concat(tail) });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(first.concat(tail)), false);
+  });
+
+  it("rejects a prefix replaced while a verified disk tail was in flight", async () => {
+    const { schedule, read, apply, state } = await open();
+    read.mockResolvedValueOnce({ revision: next, appendedTo: large, messages: second })
+      .mockResolvedValueOnce({ revision: next, messages: first.concat(second) });
+    schedule("a");
+    expect(read).toHaveBeenLastCalledWith("a", "", large);
+    state.live[0] = { ...state.live[0]!, content: "different" };
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(first.concat(second)), false);
+  });
+
+  it("invalidates the cursor on rewind, session switch and an old prompt ID in the live view", async () => {
+    const { schedule, read, state } = await open();
+    state.live = state.live.slice(1);
+    schedule("a");
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
+    cancelSessionJournalPoll("a");
+    state.viewing = "b";
+    schedule("b");
+    expect(read).toHaveBeenLastCalledWith("b", "", undefined);
+  });
+});

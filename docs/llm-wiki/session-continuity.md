@@ -245,6 +245,14 @@ snapshot after prefix verification. Navigation, deletion, rewind and unmount
 clear it. Skip repair reads while streaming, keep the late retry window and
 check the stream state again after IPC.
 
+Above either replay limit, remember only the positions of the applied UI
+rows in a weak map. The host still verifies every byte of the previous
+journal. A new prompt, including a host wake, can limit repair to the new
+turns when the same prompt starts both tails. Recheck row identities after
+IPC. A changed prefix, mid-turn interjection, late tool or missing prompt
+falls back to a complete read. Never promote a partially repaired chat into
+the evictable disk cache unless the old prefix was already disk-confirmed.
+
 Virtualized transcripts mount a bounded tail on first restore. Match tool
 rows inside the same user turn, including tools that precede an assistant.
 The path resolver reuses scans of immutable settled rows. Preserve last-touch
@@ -286,6 +294,10 @@ changes of 128 MiB bands. Compare the same `browser_pid` across long replies,
 switches, background intervals and restores. A new PID after
 `webview_recovery` starts a new series. These samples do not measure the
 renderer heap. Recovery remains driven by WebView2 process failures.
+
+Desktop pets subscribe to the token stream only while enabled. Keep at
+most 32 short previews, drop deleted sessions and release all subscriptions
+on teardown, including registrations that resolve after unmount.
 
 **Ghost streaming heal (optimistic send never reached Host):**
 

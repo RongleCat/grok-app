@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyPetStageStream,
   foldStageDelta,
+  PET_SNIPPET_SESSION_LIMIT,
   petStageSnippetFromText,
   petStageSnippetStore,
 } from "./petStageSnippets";
@@ -95,6 +96,33 @@ describe("applyPetStageStream", () => {
 });
 
 describe("petStageSnippetStore", () => {
+  it("keeps active work and recent stages within a fixed window", () => {
+    const store = petStageSnippetStore;
+    store.resetForTests();
+    const append = (id: string) => store.applyStream(
+      { sessionId: id, text: id },
+      1,
+      10,
+      (key) => key === "live",
+    );
+    append("live");
+    for (let i = 0; i < PET_SNIPPET_SESSION_LIMIT * 3; i++) append("idle-" + i);
+    expect(Object.keys(store.getMap())).toHaveLength(PET_SNIPPET_SESSION_LIMIT);
+    expect(store.get("live")).toBe("live");
+    expect(store.get("idle-0")).toBe("");
+    expect(store.get("idle-" + (PET_SNIPPET_SESSION_LIMIT * 3 - 1))).not.toBe("");
+    store.clearAll();
+    expect(store.getMap()).toEqual({});
+  });
+
+  it("folds subsequent deltas into the clipped tail of large snapshots", () => {
+    const large = "示例".repeat(50_000) + "\n\n摘要🎉";
+    const row = applyPetStageStream(undefined, { sessionId: "chat", text: large });
+    expect(row?.text).toBe(large.slice(-2_000));
+    const next = applyPetStageStream(row!, { sessionId: "chat", text: " 更改" });
+    expect(next?.snippet).toBe("摘要🎉 更改");
+  });
+
   it("drops a snippet when a newer turn has started", () => {
     petStageSnippetStore.resetForTests();
     petStageSnippetStore.applyStream(

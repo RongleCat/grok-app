@@ -6,7 +6,11 @@
  * so concurrent chats stack instead of overwriting each other.
  */
 
+import { PET_TASK_LIMIT } from "./petTasks";
+
 export const PET_SNIPPET_MAX = 96;
+/** Room for a full stack of live chips and another stack of recent replies. */
+export const PET_SNIPPET_SESSION_LIMIT = 2 * PET_TASK_LIMIT;
 const STAGE_TEXT_CAP = 2_000;
 
 export type PetStageStreamChunk = {
@@ -53,7 +57,10 @@ export function petStageSnippetFromText(full: string): string {
 
 function capStageText(text: string): string {
   if (text.length <= STAGE_TEXT_CAP) return text;
-  return text.slice(text.length - STAGE_TEXT_CAP);
+  const tail = text.slice(-STAGE_TEXT_CAP);
+  // Chromium can retain the entire IPC snapshot behind a slice. Only
+  // materialize a copy for large snapshots, not every small stream delta.
+  return text.length > 2 * STAGE_TEXT_CAP ? tail.split("").join("") : tail;
 }
 
 export function applyPetStageStream(
@@ -96,7 +103,7 @@ export function applyPetStageStream(
 type Listener = () => void;
 
 class PetStageSnippetStore {
-  private rows: Record<string, PetStageRow> = {};
+  private readonly rows = new Map<string, PetStageRow>();
   private listeners = new Set<Listener>();
 
   subscribe = (listener: Listener): (() => void) => {
@@ -108,27 +115,39 @@ class PetStageSnippetStore {
 
   getMap(): Readonly<Record<string, string>> {
     const out: Record<string, string> = {};
-    for (const [id, row] of Object.entries(this.rows)) {
+    for (const [id, row] of this.rows) {
       if (row.snippet) out[id] = row.snippet;
     }
     return out;
   }
 
   get(sessionId: string): string {
-    return this.rows[sessionId]?.snippet ?? "";
+    return this.rows.get(sessionId)?.snippet ?? "";
   }
 
   updatedAt(sessionId: string): number {
-    return this.rows[sessionId]?.updatedAt ?? 0;
+    return this.rows.get(sessionId)?.updatedAt ?? 0;
   }
 
-  applyStream(chunk: PetStageStreamChunk, turnKey = 0, now = Date.now()): boolean {
+  applyStream(
+    chunk: PetStageStreamChunk,
+    turnKey = 0,
+    now = Date.now(),
+    isLive?: (sessionId: string) => boolean,
+  ): boolean {
     const id = chunk.sessionId?.trim();
     if (!id) return false;
-    const prev = this.rows[id];
+    const prev = this.rows.get(id);
     const next = applyPetStageStream(prev, chunk, turnKey, now);
     if (next === prev || next == null) return false;
-    this.rows[id] = next;
+    this.rows.delete(id);
+    if (this.rows.size >= PET_SNIPPET_SESSION_LIMIT) {
+      // A quiet but still-running tool must not lose its chip to idle history.
+      const ids = [...this.rows.keys()];
+      const oldest = ids.find((key) => !isLive?.(key)) ?? ids[0]!;
+      this.rows.delete(oldest);
+    }
+    this.rows.set(id, next);
     this.notify();
     return true;
   }
@@ -137,22 +156,27 @@ class PetStageSnippetStore {
   pruneStale(sessionId: string, startedAt: number | null | undefined): boolean {
     const id = sessionId.trim();
     if (!id) return false;
-    const row = this.rows[id];
+    const row = this.rows.get(id);
     if (!row) return false;
     if (!startedAt || !row.turnKey || startedAt <= row.turnKey) return false;
-    delete this.rows[id];
+    this.rows.delete(id);
     this.notify();
     return true;
   }
 
   clear(sessionId: string): void {
-    if (!(sessionId in this.rows)) return;
-    delete this.rows[sessionId];
+    if (!this.rows.delete(sessionId)) return;
+    this.notify();
+  }
+
+  clearAll(): void {
+    if (!this.rows.size) return;
+    this.rows.clear();
     this.notify();
   }
 
   resetForTests(): void {
-    this.rows = {};
+    this.rows.clear();
   }
 
   private notify(): void {

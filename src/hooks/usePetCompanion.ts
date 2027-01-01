@@ -17,8 +17,78 @@ import { listen } from "@/lib/api/host";
 import { petPrefsGet, petPushFocus, petPushTasks } from "@/lib/api/pet";
 import type { PetPrefs } from "@/lib/api/pet";
 import type { StreamPayload } from "@/lib/session";
+import { isSessionBusy } from "@/lib/session/types";
+import { sessionTranscriptStore } from "@/lib/sessionTranscriptStore";
 import { sessionLiveMapStore } from "@/lib/sessionLiveMapStore";
 import { composerDraftStore } from "@/lib/composerDraftStore";
+
+/** Tauri can finish registering after a preference change or unmount. */
+function watchPetEvent<T>(event: string, handler: (payload: T) => void) {
+  let stopped = false;
+  const registration = listen<T>(event, (payload) => {
+    if (!stopped) handler(payload);
+  }).catch((error) => {
+    if (!stopped) console.warn("[pet] listener failed", event, error);
+  });
+  return () => {
+    stopped = true;
+    void registration.then((unlisten) => unlisten?.()).catch((error) => {
+      console.warn("[pet] listener cleanup failed", event, error);
+    });
+  };
+}
+
+function isLive(sessionId: string): boolean {
+  const snap = sessionLiveMapStore.getSnapshot(sessionId);
+  return !!snap && (snap.awaitingPermission || isSessionBusy(snap.state));
+}
+
+function startTracking(
+  getSessions: () => readonly PetFocusSession[],
+  getDismissMs: () => number,
+) {
+  let lastTypeAt = 0;
+  let composingTimer: ReturnType<typeof setTimeout> | undefined;
+  const bridge = startPetFocusBridge({
+    isEnabled: () => true,
+    getSessions,
+    getDismissMs,
+    getComposing: () => petIsComposing({
+      empty: composerDraftStore.getMetaSnapshot().empty,
+      lastTypeAt,
+      now: Date.now(),
+    }),
+    push: (focus) => { void petPushFocus(focus); },
+    pushTasks: (tasks) => { void petPushTasks(tasks); },
+  });
+  const unsubDraft = composerDraftStore.subscribeMeta(() => {
+    lastTypeAt = Date.now();
+    clearTimeout(composingTimer);
+    composingTimer = setTimeout(bridge.tick, PET_COMPOSING_HOLD_MS + 40);
+    bridge.tick();
+  });
+  const unsubEviction = sessionTranscriptStore.subscribeEviction((id) => {
+    petStageSnippetStore.clear(id);
+  });
+  const unsubStream = watchPetEvent<StreamPayload>("session://stream", (chunk) => {
+    if (!chunk?.sessionId || sessionTranscriptStore.wasDeleted(chunk.sessionId)) return;
+    const snap = sessionLiveMapStore.getSnapshot(chunk.sessionId);
+    if (petStageSnippetStore.applyStream(chunk, snap?.startedAt ?? 0, Date.now(), isLive)) {
+      bridge.tick();
+    }
+  });
+  return {
+    tick: bridge.tick,
+    stop() {
+      unsubStream();
+      unsubEviction();
+      unsubDraft();
+      clearTimeout(composingTimer);
+      bridge.stop();
+      petStageSnippetStore.clearAll();
+    },
+  };
+}
 
 export function usePetCompanion(opts: {
   host: boolean;
@@ -26,79 +96,49 @@ export function usePetCompanion(opts: {
 }): void {
   const sessionsRef = useRef(opts.sessions);
   sessionsRef.current = opts.sessions;
-  const enabledRef = useRef(false);
-  const dismissMsRef = useRef(petBubbleDismissMs(undefined));
-  const lastTypeAtRef = useRef(0);
+
+  useEffect(() => {
+    if (!opts.host) return;
+    // A new session can stream before it appears in the catalog. Only a
+    // confirmed deletion may remove its snippet on a catalog refresh.
+    for (const id of Object.keys(petStageSnippetStore.getMap())) {
+      if (sessionTranscriptStore.wasDeleted(id)) petStageSnippetStore.clear(id);
+    }
+  }, [opts.host, opts.sessions]);
 
   useEffect(() => {
     if (!opts.host) return;
     let gone = false;
-    let unlistenPrefs: (() => void) | undefined;
-    let unlistenStream: (() => void) | undefined;
-    let composingTimer: ReturnType<typeof setTimeout> | null = null;
-    const composingNow = () =>
-      petIsComposing({
-        empty: composerDraftStore.getMetaSnapshot().empty,
-        lastTypeAt: lastTypeAtRef.current,
-        now: Date.now(),
-      });
-    const bridge = startPetFocusBridge({
-      isEnabled: () => !gone && enabledRef.current,
-      getSessions: () => sessionsRef.current,
-      getSnippets: () => petStageSnippetStore.getMap(),
-      getDismissMs: () => dismissMsRef.current,
-      getComposing: composingNow,
-      push: (focus) => {
-        void petPushFocus(focus);
-      },
-      pushTasks: (tasks) => {
-        void petPushTasks(tasks);
-      },
-    });
-
-    void petPrefsGet().then((p) => {
-      if (gone) return;
-      enabledRef.current = p.enabled;
-      dismissMsRef.current = petBubbleDismissMs(p);
-      bridge.tick();
-    });
-    void listen<PetPrefs>("pet://prefs", (p) => {
-      if (!p) return;
-      enabledRef.current = p.enabled;
-      dismissMsRef.current = petBubbleDismissMs(p);
-      bridge.tick();
-    }).then((u) => {
-      unlistenPrefs = u;
-    });
-    const unsubDraft = composerDraftStore.subscribeMeta(() => {
-      lastTypeAtRef.current = Date.now();
-      if (composingTimer != null) clearTimeout(composingTimer);
-      composingTimer = setTimeout(() => {
-        composingTimer = null;
-        if (!gone && enabledRef.current) bridge.tick();
-      }, PET_COMPOSING_HOLD_MS + 40);
-      if (!gone && enabledRef.current) bridge.tick();
-    });
-    void listen<StreamPayload>("session://stream", (chunk) => {
-      if (gone || !chunk?.sessionId) return;
-      const snap = sessionLiveMapStore.getSnapshot(chunk.sessionId);
-      if (
-        petStageSnippetStore.applyStream(chunk, snap?.startedAt ?? 0) &&
-        enabledRef.current
-      ) {
-        bridge.tick();
+    let receivedPrefs = false;
+    let tracking: ReturnType<typeof startTracking> | undefined;
+    let dismissMs: number;
+    const applyPrefs = (prefs: PetPrefs) => {
+      dismissMs = petBubbleDismissMs(prefs);
+      if (!prefs.enabled) {
+        tracking?.stop();
+        tracking = undefined;
+      } else if (!tracking) {
+        tracking = startTracking(() => sessionsRef.current, () => dismissMs);
+      } else {
+        tracking.tick();
       }
-    }).then((u) => {
-      unlistenStream = u;
+    };
+    const unsubPrefs = watchPetEvent<PetPrefs>("pet://prefs", (prefs) => {
+      if (!prefs) return;
+      receivedPrefs = true;
+      applyPrefs(prefs);
+    });
+    // A live preference event outranks a late startup snapshot.
+    void petPrefsGet().then((prefs) => {
+      if (!gone && !receivedPrefs) applyPrefs(prefs);
+    }).catch((error) => {
+      if (!gone) console.warn("[pet] unable to load preferences", error);
     });
 
     return () => {
       gone = true;
-      bridge.stop();
-      unlistenPrefs?.();
-      unlistenStream?.();
-      unsubDraft();
-      if (composingTimer != null) clearTimeout(composingTimer);
+      unsubPrefs();
+      tracking?.stop();
     };
   }, [opts.host]);
 }

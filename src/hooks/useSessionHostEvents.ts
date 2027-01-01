@@ -479,6 +479,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             isViewing: (sid) => !cancelled && c.viewingSessionIdRef.current === sid &&
               !sessionTranscriptStore.wasDeleted(sid),
             projection: (sid) => c.messagesBySessionRef.current.get(sid),
+            confirmed: (sid, rows) => sessionTranscriptStore.isConfirmedSnapshot(sid, rows),
             read: api.pollSessionJournal,
             isStreaming: (sid) => {
               if (connectingSend(sid)) return true;
@@ -487,7 +488,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               return (state != null && isSessionLiveStreaming(state)) ||
                 (host?.sessionId === sid && isSessionLiveStreaming(host.state));
             },
-            apply: (sid, mapped, clearStreaming) => {
+            apply: (sid, mapped, clearStreaming, prefix) => {
               const woven = weaveToolsIntoAssistantSegments(mapped);
               // Session-scoped cache only — never merge journal into the
               // previous chat's still-painted React prev (#529 pollution).
@@ -499,10 +500,12 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               // Empty cache → journal is sole source (openSession may race-write).
               // Non-empty → lift longer journal tails into this session only.
               const repaired: MessageToolSegment[] = [];
-              let next =
-                base.length === 0
-                  ? woven
-                  : upgradeMessagesFromJournal(base, woven, repaired);
+              const current = prefix ? base.slice(prefix.length) : base;
+              const updated = current.length === 0
+                ? woven
+                : upgradeMessagesFromJournal(current, woven, repaired);
+              let next = updated === current ? base
+                : prefix ? base.slice(0, prefix.length).concat(updated) : updated;
               // Lift may have filled the queued pending from disk. Settle
               // again so a complete body is frozen and replay cannot append.
               if (clearStreaming) {
@@ -516,7 +519,9 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
                 path: tool.path, input: tool.input, updatedAt: tool.completedAt ?? tool.createdAt,
                 status: tool.isError ? "failed" : tool.status,
               })), next);
-              sessionTranscriptStore.confirmJournalSnapshot(sid, next, woven);
+              if (!prefix || prefix.confirmed) {
+                sessionTranscriptStore.confirmJournalSnapshot(sid, next, woven, prefix?.length);
+              }
               // Journal often holds the full `grok-automation` fence after a
               // truncated stream. Apply must run post-rehydrate for the
               // *viewed* session too (stream `done` alone is not enough).
