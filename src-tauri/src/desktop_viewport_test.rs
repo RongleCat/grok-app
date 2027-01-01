@@ -4,6 +4,9 @@
 use std::fs;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod focus;
+
 pub(crate) fn install(window: tauri::WebviewWindow) {
     if std::env::var("GROK_APP_TEST_VIEWPORT").as_deref() != Ok("1")
         || std::env::var_os("GROK_APP_HOME").is_none()
@@ -13,9 +16,15 @@ pub(crate) fn install(window: tauri::WebviewWindow) {
     let home = crate::paths::app_data_root();
     let request = home.join("viewport-turn");
     let result = home.join("viewport-result.json");
+    #[cfg(windows)]
+    let mut probe = focus::Probe::install(&window);
     std::thread::spawn(move || {
         while home.is_dir() {
             std::thread::sleep(Duration::from_millis(150));
+            #[cfg(windows)]
+            if let Some(probe) = &mut probe {
+                probe.poll(&window, &home);
+            }
             let Ok(text) = fs::read_to_string(&request) else {
                 continue;
             };

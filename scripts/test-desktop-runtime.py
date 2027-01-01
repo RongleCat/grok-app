@@ -28,11 +28,31 @@ import uuid
 HERE = Path(__file__).resolve().parent
 HARNESS = runpy.run_path(str(HERE / "test-provider-acp.py"))
 SECOND_FILE = "复用 编号.txt"
+# Keep in sync with AgentErrorCode::as_str. A capitalized word in an HTTP
+# message is not a safe error code: messages can contain provider stderr.
+AGENT_CODES = frozenset({
+    "CLI_NOT_FOUND", "AUTH_FAILED", "NETWORK_PROVIDER", "REQUEST_DECLINED",
+    "AGENT_CRASHED", "QUOTA_EXCEEDED", "CONNECT_FAILED", "PROCESS_LIMIT",
+    "CLI_TOO_OLD", "SANDBOX_BLOCKED",
+})
+
+
+def agent_code(value):
+    return value if isinstance(value, str) and value in AGENT_CODES else "unknown"
+
+
+def focus_test_turn(platform, inspect_view, stream, turns):
+    if platform == "nt" and inspect_view and stream and turns >= 10:
+        # The fifth-turn fixtures stream Markdown. Keep subsequent turns to
+        # verify continued operation after restoring the window.
+        return (turns // 10) * 5
+    return None
 
 
 class RuntimeModel:
-    def __init__(self, project, relative=False, stream=False):
+    def __init__(self, project, relative=False, stream=False, focus_turn=None):
         self.stream = stream
+        self.focus_turn = focus_turn
         if relative:
             project = Path(".")
         self.read_original = False
@@ -106,8 +126,11 @@ class RuntimeModel:
         if not self.stream or not text.startswith("Round ") or "**检查结果**" not in text:
             yield text, 0
             return
+        # The relay applies this delay after each actual SSE flush. Only one
+        # reply must span WebView2's ten-second background grace period.
+        delay = 2.5 if self.focus_turn and text.startswith(f"Round {self.focus_turn} ready") else .035
         for i in range(16):
-            yield text[i * len(text) // 16:(i + 1) * len(text) // 16], .035
+            yield text[i * len(text) // 16:(i + 1) * len(text) // 16], delay
 
     def check_replies(self, rows):
         replies = [row["content"].strip() for row in rows if row.get("role") == "assistant"
@@ -263,6 +286,53 @@ def journal_rows(app, sid):
     return json.loads(journal.read_text(encoding="utf-8"))
 
 
+def first_turn_stage(app, sid, receipt, model):
+    """Best-effort snapshot only. Never retry or consume the queued request."""
+    if model.turns:
+        return "model_received"
+    try:
+        if any(row.get("role") == "user" for row in journal_rows(app, sid)):
+            return "journaled"
+        item_id = receipt.get("queueItemId")
+        if receipt.get("status") == "queued" and item_id:
+            queue = json.loads((app / "session-api-queue.json").read_text(encoding="utf-8"))
+            for item in queue["items"]:
+                if item.get("sessionId") == sid and item.get("itemId") == item_id:
+                    return "auth_paused" if item.get("authPaused") else "queued"
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return "unknown"
+
+
+def last_connect_stage(app, sid):
+    """Only classify host markers for this chat. Never print log text or paths."""
+    stage = "unknown"
+    try:
+        for path in sorted((app / "logs").glob("app.log.*")):
+            with path.open(encoding="utf-8", errors="replace") as log:
+                for line in log:
+                    if f" session={sid} " not in line or " session: connect " not in line:
+                        continue
+                    marker = line.partition(" session: connect ")[2]
+                    if marker.startswith("session_open_fail "):
+                        error = marker.partition(" error=")[2]
+                        if error.removeprefix("initialize: ").startswith("rpc timeout on initialize "):
+                            stage = "initialize_timeout"
+                        elif error.startswith("session/new: rpc timeout on session/new "):
+                            stage = "session_new_timeout"
+                        else:
+                            stage = "session_open_fail"
+                    elif marker.startswith(("session_open_ok ", "warm-reuse ok ")):
+                        stage = "ready"
+                    elif marker.startswith(("session_open_begin ", "prewarm reuse ")):
+                        stage = "opening"
+                    elif marker.startswith("spawn_fail "):
+                        stage = "spawn_fail"
+    except OSError:
+        pass
+    return stage
+
+
 def completed_edits(app, sid):
     return [r["content"] for r in journal_rows(app, sid) if r.get("role") == "tool"
             and r["content"].startswith(("tool_step|completed|write|", "tool_step|completed|edit|"))]
@@ -336,6 +406,80 @@ def check_viewport(values, turn):
             and (turn < 100 or (virtualized == 1 and rows < 100)))
 
 
+def window_sample(app, turn, seq, action):
+    request = app / "focus-request.json"
+    response = app / "focus-result.json"
+    request.write_text(json.dumps([seq, action, turn]), encoding="ascii")
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        time.sleep(.1)
+        try:
+            values = json.loads(response.read_text(encoding="ascii"))
+        except (FileNotFoundError, PermissionError, ValueError):
+            continue
+        # A previous sample of the same turn cannot confirm a focus change.
+        if not (isinstance(values, list) and len(values) == 5 and
+                all(type(v) is int for v in values) and values[0] == seq):
+            continue
+        _, focused, minimized, level, visible = values
+        if focused not in (-1, 0, 1) or minimized not in (0, 1) or level not in (0, 1) or visible < 0:
+            raise RuntimeError("WebView2 focus or memory target unavailable")
+        return focused, minimized, level, visible
+    raise RuntimeError("No fresh WebView2 focus sample")
+
+
+def check_focus_stream(app, turn, call):
+    """Drive the real main window while one synthetic reply is streaming."""
+    normal, low = 0, 1
+    sample, minimize, restore = 0, 1, 2
+    seq = 0
+
+    def wait_for(phase, condition, *, action=sample, budget=7):
+        nonlocal seq
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
+            seq += 1
+            focused, minimized, level, visible = window_sample(app, turn, seq, action)
+            action = sample
+            state = call()
+            content = state.get("lastAssistantMessage") or ""
+            if (state.get("status") != "running" or not content.startswith(f"Round {turn} ready")
+                    or f"End {turn}" in content):
+                raise RuntimeError(f"Stream interrupted during {phase} code={agent_code(state.get('errorCode'))}")
+            if condition(focused, minimized, level, visible, len(content)):
+                return visible, len(content)
+        raise RuntimeError(f"WebView2 focus check timed out during {phase}")
+
+    # An already focused window need not emit an initial Focused(true).
+    # Positive visible length additionally requires document.hasFocus().
+    before, _ = wait_for("foreground", lambda f, m, level, v, _: not m and level == normal and v > 0,
+                         action=restore)
+    started = time.monotonic()
+    wait_for("minimize", lambda f, m, level, *_: f == 0 and m and level == normal, action=minimize)
+
+    def background(focused, minimized, level, *_):
+        if focused != 0 or not minimized:
+            raise RuntimeError("Window regained focus before restore")
+        return level == low
+
+    _, initial = wait_for("background LOW", background, budget=18)
+    if time.monotonic() - started < 9:
+        raise RuntimeError("WebView2 entered LOW without the background grace period")
+
+    def advanced(focused, minimized, level, visible, length):
+        if not background(focused, minimized, level):
+            raise RuntimeError("WebView2 left LOW before restore")
+        return length > initial
+
+    wait_for("streaming in LOW", advanced)
+    print(f"PASS turn {turn} minimized, Focused=false, LOW with background progress", flush=True)
+    restored, progress = wait_for("restore", lambda f, m, level, v, _:
+                                  f == 1 and not m and level == normal and v > before, action=restore)
+    wait_for("render after restore", lambda f, m, level, v, length:
+             f == 1 and not m and level == normal and v > restored and length > progress)
+    print(f"PASS turn {turn} restored, Focused=true, NORMAL with visible stream progress", flush=True)
+
+
 def inspect_transcript(app, turn):
     request = app / "viewport-turn"
     response = app / "viewport-result.json"
@@ -383,6 +527,7 @@ def session_client(child, app, sid):
                                                   "Content-Type": "application/json"})
         # A cold Windows spawn can outlast the session API's 15s dispatch
         # budget. Retry only its explicit retry_later and reuse the same key.
+        started = time.monotonic()
         for attempt in range(4):
             try:
                 with opener.open(request, timeout=25) as response:
@@ -390,11 +535,12 @@ def session_client(child, app, sid):
             except urllib.error.HTTPError as exc:
                 result = json.load(exc)
                 if exc.code == 503 and result.get("status") == "retry_later" and attempt < 3:
+                    print(f"Desktop retry_later attempt={attempt + 1} elapsed={time.monotonic() - started:.1f}s",
+                          flush=True)
                     time.sleep(5)
                     continue
-                message = str(result.get("message", ""))
-                code = re.match(r"[A-Z_]{3,32}\b", message)
-                raise RuntimeError(f"Desktop HTTP {exc.code} {code[0] if code else 'unknown'}") from None
+                code = agent_code(result.get("message"))
+                raise RuntimeError(f"Desktop HTTP {exc.code} {code} elapsed={time.monotonic() - started:.1f}s") from None
 
     time.sleep(25 if os.name == "nt" else 5)
     check_profile(app)
@@ -484,20 +630,30 @@ class ConcurrentModel:
 
 
 def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_view=False):
+    startup = time.monotonic()
     call = session_client(child, app, sid)
     start = time.monotonic()
+    print(f"Desktop first turn submit at {start - startup:.1f}s", flush=True)
     missing = []
     for turn in range(1, turns + 1):
         check_alive(child)
         data = {"prompt": f"Desktop-loop-{turn}", "idempotencyKey": f"desktop-{turn}"}
         receipt = call("/turns", data)
+        if turn == 1:
+            accepted = receipt.get("status")
+            if accepted not in ("queued", "turn_started"):
+                raise RuntimeError("Unexpected first turn receipt")
+            print(f"Desktop first turn {accepted} dispatch={time.monotonic() - start:.1f}s", flush=True)
         if turn % 10 == 0 and receipt != call("/turns", data):
             raise RuntimeError("Idempotency mismatch")
         deadline = time.monotonic() + 90
+        check_focus = turn == model.focus_turn
         while True:
             time.sleep(.25)
             check_alive(child)
             state = call()
+            if state.get("status") not in ("idle", "running", "needs_input", "error"):
+                raise RuntimeError("Unexpected desktop session status")
             if policy == "ask" and state["status"] == "needs_input":
                 # Confirm it stays pending rather than briefly flashing an approval.
                 time.sleep(1)
@@ -508,8 +664,18 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                 print("PASS pending Write approval, unchanged project and journal", flush=True)
                 return
             if state["status"] in ("needs_input", "error") or time.monotonic() > deadline:
-                raise RuntimeError(f"Turn {turn}, status {state['status']}, actions {model.step}")
+                detail = f"code={agent_code(state.get('errorCode'))} elapsed={time.monotonic() - startup:.1f}s"
+                if turn == 1:
+                    detail += (f" stage={first_turn_stage(app, sid, receipt, model)}"
+                               f" connect={last_connect_stage(app, sid)}")
+                raise RuntimeError(f"Turn {turn}, status {state['status']}, actions {model.step}, {detail}")
+            if (check_focus and state["status"] == "running" and
+                    str(state.get("lastAssistantMessage")).startswith(f"Round {turn} ready")):
+                check_focus_stream(app, turn, call)
+                check_focus = False
             if state["status"] == "idle" and f"Round {turn} ready" in str(state.get("lastAssistantMessage")):
+                if check_focus:
+                    raise RuntimeError("Missed the streaming window for focus checks")
                 if policy == "ask":
                     raise RuntimeError("Project turn finished without waiting for approval")
                 break
@@ -520,7 +686,7 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                 print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
             else:
                 print("PASS reused call_3 and call_4, CLI readbacks and all three files agree", flush=True)
-        if inspect_view and turn in (1, turns // 2, turns):
+        if inspect_view and turn in (1, turns // 2, model.focus_turn, turns):
             try:
                 inspect_transcript(app, turn)
             except (OSError, subprocess.SubprocessError, RuntimeError) as error:
@@ -613,8 +779,9 @@ def run(args, root, policy):
     (project / "MEMORY.md").write_text("PROJECT", encoding="utf-8")
     (project / "__init__.py").write_text("BEFORE", encoding="utf-8")
     sid = str(uuid.uuid4())
+    focus_turn = focus_test_turn(os.name, args.inspect_transcript, args.stream, args.turns)
     model = (ConcurrentModel(project, sid) if args.concurrent_pairs else
-             RuntimeModel(project, relative=args.project_writes, stream=args.stream))
+             RuntimeModel(project, relative=args.project_writes, stream=args.stream, focus_turn=focus_turn))
     with (responses_relay(model) if args.project_writes else HARNESS["relay"](project, model)) as server:
         env = prepare(root, app, args.cli, sid, server.server_port,
                       project=project if args.project_writes else None, policy=policy)
@@ -627,6 +794,8 @@ def run(args, root, policy):
             print("Requested WebView2 --disable-gpu-compositing", flush=True)
         if args.inspect_transcript:
             env["GROK_APP_TEST_VIEWPORT"] = "1"
+        if focus_turn:
+            env["GROK_APP_TEST_FOCUS"] = "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         sampler = None
         with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
@@ -699,7 +868,8 @@ if __name__ == "__main__":
     parser.add_argument("--stream", action="store_true",
                         help="Send tables and code in 16 timed chunks every fifth turn")
     parser.add_argument("--inspect-transcript", action="store_true",
-                        help="Check rendered replies in a debug build with --features desktop-viewport-test")
+                        help="Check rendering with --features desktop-viewport-test. On Windows, "
+                             "--stream and at least 10 turns also minimize and restore the test window")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--turns", type=int, default=100)
     mode.add_argument("--concurrent-pairs", type=int,

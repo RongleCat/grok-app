@@ -8,7 +8,8 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import urllib.error
 
 runtime = runpy.run_path(str(Path(__file__).with_name("test-desktop-runtime.py")))
 summarize = runtime["summarize"]
@@ -41,6 +42,86 @@ class ProjectWritesTest(unittest.TestCase):
         self.model = runtime["RuntimeModel"](self.project, relative=True)
         runtime["prepare"](self.root, self.app, self.root / "cli", "sid", 12345,
                            project=self.project, policy="ask")
+
+    def test_first_turn_error_stops_immediately_and_discloses_only_fixed_markers(self):
+        logs = self.app / "logs"
+        logs.mkdir()
+        (logs / "app.log.1").write_text(
+            "INFO session: connect session_open_begin session=sid resume_agent=None\n"
+            "WARN session: connect session_open_fail session=sid code=NETWORK_PROVIDER "
+            "error=initialize: rpc timeout on initialize (id=1) after 45s; stderr: PRIVATE\n"
+            "INFO session: connect session_open_ok resumed=false session=sid2 agent=PRIVATE\n",
+            encoding="utf-8")
+        receipt = dict(status="queued", queueItemId="PRIVATE", queuedPrompt="PRIVATE")
+        queue = self.app / "session-api-queue.json"
+        queue.write_text(json.dumps({"items": [dict(sessionId="sid", itemId="PRIVATE")]}), encoding="utf-8")
+        state = dict(status="error", errorCode="NETWORK_PROVIDER", lastAssistantMessage="PRIVATE")
+        call = Mock(side_effect=[receipt, state])
+        child = Mock()
+        child.poll.return_value = None
+        exercise = runtime["exercise"]
+        with patch.dict(exercise.__globals__, session_client=lambda *_: call), patch("time.sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RuntimeError) as caught:
+            exercise(child, self.app, "sid", self.project, self.model, 2)
+        report = out.getvalue() + str(caught.exception)
+        self.assertIn("Turn 1, status error, actions 0, code=NETWORK_PROVIDER", report)
+        self.assertIn("stage=queued connect=initialize_timeout", report)
+        self.assertRegex(report, r"queued dispatch=\d+\.\ds")
+        self.assertRegex(report, r"elapsed=\d+\.\ds")
+        self.assertNotIn("PRIVATE", report)
+        self.assertEqual(call.call_count, 2)
+
+    def test_local_initialize_timeout_marker_without_phase_prefix(self):
+        logs = self.app / "logs"
+        logs.mkdir()
+        (logs / "app.log.1").write_text(
+            "WARN session: connect session_open_fail session=sid code=CONNECT_FAILED "
+            "error=rpc timeout on initialize (id=1) after 60s\n",
+            encoding="utf-8")
+        self.assertEqual(runtime["last_connect_stage"](self.app, "sid"), "initialize_timeout")
+
+    def test_first_turn_stage_tracks_only_this_receipt_and_tolerates_missing_files(self):
+        receipt = dict(status="queued", queueItemId="A")
+        def stage():
+            return runtime["first_turn_stage"](self.app, "sid", receipt, self.model)
+
+        queue = self.app / "session-api-queue.json"
+        self.assertEqual(stage(), "unknown")
+        for bad in ("{", "null", '{"items": [null]}'):
+            queue.write_text(bad, encoding="utf-8")
+            self.assertEqual(stage(), "unknown")
+        rows = [dict(sessionId="other", itemId="A"), dict(sessionId="sid", itemId="B")]
+        queue.write_text(json.dumps({"items": rows}), encoding="utf-8")
+        self.assertEqual(stage(), "unknown")
+        rows.append(dict(sessionId="sid", itemId="A", authPaused=True))
+        queue.write_text(json.dumps({"items": rows}), encoding="utf-8")
+        self.assertEqual(stage(), "auth_paused")
+        (self.app / "sessions" / "sid" / "messages.json").write_text('[{"role":"user"}]', encoding="utf-8")
+        self.assertEqual(stage(), "journaled")
+        self.model.turns = [1]
+        self.assertEqual(stage(), "model_received")
+
+    def test_error_codes_are_exact_and_http_retries_never_echo_provider_messages(self):
+        for unsafe in (None, {}, ["AUTH_FAILED"], "PRIVATE_KEY", "AUTH_FAILED: secret", "AUTH_FAILED\n"):
+            self.assertEqual(runtime["agent_code"](unsafe), "unknown")
+        api = dict(pid=1, url="http://127.0.0.1:12345", token="PRIVATE")
+        (self.app / "session-api.json").write_text(json.dumps(api), encoding="utf-8")
+
+        def error(code, status):
+            body = json.dumps(dict(status=status, message="PRIVATE_KEY: detail")).encode()
+            return urllib.error.HTTPError(api["url"], code, "PRIVATE", {}, io.BytesIO(body))
+
+        with patch("urllib.request.build_opener") as opener, patch("time.sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RuntimeError) as caught:
+            send = opener.return_value.open
+            send.side_effect = [error(503, "retry_later"), error(400, "error")]
+            call = runtime["session_client"](Mock(pid=1), self.app, "sid")
+            call("/turns", dict(prompt="PRIVATE", idempotencyKey="PRIVATE"))
+        self.assertEqual(send.call_count, 2)
+        self.assertIs(send.call_args_list[0].args[0], send.call_args_list[1].args[0])
+        self.assertIn("retry_later attempt=1", out.getvalue())
+        self.assertIn("Desktop HTTP 400 unknown", str(caught.exception))
+        self.assertNotIn("PRIVATE", out.getvalue() + str(caught.exception))
 
     def test_concurrent_sessions_share_ids_but_require_distinct_readbacks(self):
         model = runtime["ConcurrentModel"](self.project, "sid")
@@ -173,6 +254,73 @@ class ProjectWritesTest(unittest.TestCase):
 
 
 class DesktopRuntimeTest(unittest.TestCase):
+    def test_only_one_streamed_turn_in_windows_viewport_tests_is_extended(self):
+        select = runtime["focus_test_turn"]
+        for args in (("posix", True, True, 350), ("nt", False, True, 350),
+                     ("nt", True, False, 350), ("nt", True, True, 9)):
+            self.assertIsNone(select(*args))
+        self.assertEqual(select("nt", True, True, 10), 5)
+        turn = select("nt", True, True, 350)
+        self.assertEqual(turn, 175)
+        model = runtime["RuntimeModel"](Path("."), stream=True, focus_turn=turn)
+        for n in [5, turn, 350]:
+            reply = model.rich_reply(n)
+            parts = list(model.stream_chunks(reply))
+            self.assertEqual(len(parts), 16)
+            self.assertEqual("".join(text for text, _ in parts), reply)
+            elapsed = sum(delay for _, delay in parts)
+            self.assertTrue(30 < elapsed < 60 if n == turn else elapsed < 1)
+
+    def test_window_sample_needs_a_fresh_sequence_and_a_real_memory_level(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("time.sleep"):
+            app = Path(tmp)
+            with patch.object(Path, "read_text", side_effect=[
+                    "[1,0,1,1,0]", "[2,false,1,1,0]", "[2,0,1,1,0]"]):
+                self.assertEqual(runtime["window_sample"](app, 175, 2, 1), (0, 1, 1, 0))
+            self.assertEqual(json.loads((app / "focus-request.json").read_text()), [2, 1, 175])
+            (app / "focus-result.json").write_text("[3,1,0,-1,0]")
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                runtime["window_sample"](app, 175, 3, 0)
+
+    def test_focus_requires_real_transitions_with_live_background_and_visible_foreground_progress(self):
+        check = runtime["check_focus_stream"]
+
+        def simulate(fault=None):
+            now = 0
+            commands = []
+
+            def probe(app, turn, seq, action):
+                nonlocal now
+                now += 1
+                self.assertEqual(seq, now)
+                if action:
+                    commands.append(action)
+                if commands == [2]:
+                    return 1, 0, 0, 10
+                if commands == [2, 1]:
+                    low = now >= 12 and fault != "no_low"
+                    if fault == "early":
+                        low = now >= 3
+                    return int(fault == "focused"), 1, int(low), 0
+                return 1, 0, int(fault == "still_low"), 20 if fault == "frozen" else now * 2
+
+            def call():
+                length = 12 if fault == "stalled" else now
+                status = "error" if fault == "failed" and now == 12 else "running"
+                return dict(status=status, lastAssistantMessage="Round 175 ready PRIVATE" + "." * length)
+
+            with patch.dict(check.__globals__, window_sample=probe), patch("time.monotonic", lambda: now), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                check(None, 175, call)
+            self.assertNotIn("PRIVATE", output.getvalue())
+            self.assertEqual(commands, [2, 1, 2])
+
+        simulate()
+        for fault in ("no_low", "early", "focused", "still_low", "frozen", "stalled", "failed"):
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError) as caught:
+                simulate(fault)
+            self.assertNotIn("PRIVATE", str(caught.exception))
+
     def test_viewport_requires_one_visible_current_reply_and_bounded_long_chats(self):
         check = runtime["check_viewport"]
         self.assertTrue(check([1, 1, 1, 2, 42, 0, 0], 1))
