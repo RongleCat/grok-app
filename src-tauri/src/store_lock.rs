@@ -138,12 +138,26 @@ pub(crate) fn write_replace(
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("missing target directory")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("create temp: {e}"))?;
+    // Use normal file attributes even on Windows. TempPath::persist uses
+    // MoveFileExW alone, which can reject a destination currently open by
+    // a journal reader. std::fs::rename has a handle-based fallback.
+    let mut tmp = tempfile::Builder::new()
+        .make_in(parent, |candidate| {
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(candidate)
+        })
+        .map_err(|e| format!("create temp: {e}"))?;
     write(tmp.as_file_mut()).map_err(|e| format!("write temp: {e}"))?;
-    tmp.into_temp_path()
-        .persist(path)
-        .map_err(|e| format!("rename into place: {}", e.error))
+    let mut staged = tmp.into_temp_path();
+    fs::rename(&staged, path).map_err(|e| format!("rename into place: {e}"))?;
+    staged.disable_cleanup(true);
+    Ok(())
 }
 
 /// Write bytes to `path` via temp file + rename (caller must hold the lock).
@@ -196,6 +210,26 @@ mod tests {
         assert!(s.contains("ok"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn an_open_journal_reader_keeps_its_snapshot_across_replacement() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.json");
+        write_bytes_atomic(&path, b"[1]").unwrap();
+        let mut old = fs::File::open(&path).unwrap();
+        write_bytes_atomic(&path, b"[1,2]").unwrap();
+        let mut previous = Vec::new();
+        old.read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, b"[1]");
+        assert_eq!(fs::read(&path).unwrap(), b"[1,2]");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

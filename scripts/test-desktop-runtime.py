@@ -45,6 +45,21 @@ def agent_code(value):
     return value if isinstance(value, str) and value in AGENT_CODES else "unknown"
 
 
+def dispatch_failure_kind(message):
+    """Allow only known host categories. Never log the path or error text."""
+    if not isinstance(message, str):
+        return "unknown"
+    if message.startswith("JOURNAL_WRITE_FAILED: "):
+        detail = message.removeprefix("JOURNAL_WRITE_FAILED: ")
+        for stage in ("read store", "create temp", "write temp", "rename into place", "LOCK_BUSY"):
+            if detail.startswith(stage + ": "):
+                return "journal_" + stage.lower().replace(" ", "_")
+        return "journal_write_failed"
+    if message.startswith("connect failed: "):
+        return "connect_failed"
+    return agent_code(message)
+
+
 def focus_test_turn(platform, inspect_view, stream, turns):
     if platform == "nt" and inspect_view and stream and turns >= 10:
         # The fifth-turn fixtures stream Markdown. Keep subsequent turns to
@@ -657,7 +672,7 @@ def session_client(child, app, sid):
                           flush=True)
                     time.sleep(5)
                     continue
-                code = agent_code(result.get("message"))
+                code = dispatch_failure_kind(result.get("message"))
                 raise RuntimeError(f"Desktop HTTP {exc.code} {code} elapsed={time.monotonic() - started:.1f}s") from None
 
     time.sleep(25 if os.name == "nt" else 5)

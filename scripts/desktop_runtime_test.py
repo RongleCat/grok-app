@@ -285,6 +285,17 @@ class ProjectWritesTest(unittest.TestCase):
         self.model.turns = [1]
         self.assertEqual(stage(), "model_received")
 
+    def test_journal_failure_stage_does_not_echo_paths_or_os_errors(self):
+        classify = runtime["dispatch_failure_kind"]
+        self.assertEqual(classify("JOURNAL_WRITE_FAILED: rename into place: PRIVATE"),
+                         "journal_rename_into_place")
+        self.assertEqual(classify("JOURNAL_WRITE_FAILED: write temp: PRIVATE"), "journal_write_temp")
+        self.assertEqual(classify("JOURNAL_WRITE_FAILED: PRIVATE"), "journal_write_failed")
+        self.assertEqual(classify("connect failed: PRIVATE"), "connect_failed")
+        self.assertEqual(classify("AUTH_FAILED"), "AUTH_FAILED")
+        for unsafe in (None, [], "PRIVATE", "AUTH_FAILED: PRIVATE", "PRIVATE: rename into place: "):
+            self.assertEqual(classify(unsafe), "unknown")
+
     def test_error_codes_are_exact_and_http_retries_never_echo_provider_messages(self):
         for unsafe in (None, {}, ["AUTH_FAILED"], "PRIVATE_KEY", "AUTH_FAILED: secret", "AUTH_FAILED\n"):
             self.assertEqual(runtime["agent_code"](unsafe), "unknown")
