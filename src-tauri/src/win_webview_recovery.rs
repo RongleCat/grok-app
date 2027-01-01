@@ -144,9 +144,11 @@ fn attach(
     let lifetime = Arc::new(());
     let captured = lifetime.clone();
     let target = window_label.clone();
+    let view = webview_label.clone();
     let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
-        let _alive = &captured;
-        on_process_failed(&app, &target, sender, args);
+        if INSTALLED.with(|hooks| hooks.borrow().is_current(&view, &captured)) {
+            on_process_failed(&app, &target, sender, args);
+        }
         Ok(())
     }));
     let mut token = 0i64;
@@ -214,7 +216,22 @@ fn on_process_failed(
         return;
     }
 
-    let decision = acquire(window_label);
+    // A missing sender is not a failed Reload. Never tear down an entire
+    // window because we cannot identify the affected renderer.
+    let reload_target = if requested == RecoveryAction::Reload {
+        let Some(core) = sender else {
+            emit(&format!(
+                "label={window_label} kind={} action=log_only detail=missing_sender",
+                classified.as_str()
+            ));
+            return;
+        };
+        Some(core)
+    } else {
+        None
+    };
+
+    let decision = acquire(window_label, requested);
     emit(&recovery_log_line(
         window_label,
         classified,
@@ -227,8 +244,9 @@ fn on_process_failed(
         return;
     }
 
-    if requested == RecoveryAction::Reload {
-        if reload_sender(sender) {
+    if let Some(core) = reload_target {
+        // Calling with_webview from inside this callback re-enters wry.
+        if unsafe { core.Reload().is_ok() } {
             return;
         }
         emit(&format!(
@@ -238,16 +256,6 @@ fn on_process_failed(
     }
 
     schedule_recreate(app, window_label);
-}
-
-/// `Reload` the control that raised `ProcessFailed`. Returns false when the
-/// browser process is already gone so the caller can rebuild the window.
-/// Calling `with_webview` from inside this callback re-enters wry.
-fn reload_sender(sender: Option<ICoreWebView2>) -> bool {
-    let Some(core) = sender else {
-        return false;
-    };
-    unsafe { core.Reload().is_ok() }
 }
 
 fn failure_details(args: &ICoreWebView2ProcessFailedEventArgs) -> (Option<i32>, Option<i32>) {
@@ -406,6 +414,8 @@ fn rebuild_main(app: &AppHandle, snap: Option<&WindowSnapshot>) -> Result<(), St
         .build()
         .map_err(|error| error.to_string())?;
     paint_boot_chrome(&window);
+    #[cfg(all(debug_assertions, feature = "desktop-viewport-test"))]
+    crate::desktop_viewport_test::install(window.clone());
     crate::win_shell::ensure_main_window_shell_integration(&window);
     if snap.maximized {
         let _ = window.maximize();
@@ -611,7 +621,7 @@ fn emit(line: &str) {
     crate::logging::sync_diag(&format!("webview_recovery: {line}"));
 }
 
-fn acquire(label: &str) -> BudgetDecision {
+fn acquire(label: &str, requested: RecoveryAction) -> BudgetDecision {
     let mut guard = BUDGETS.lock().unwrap_or_else(|error| error.into_inner());
     let budgets = guard.get_or_insert_with(HashMap::new);
     let budget = budgets
@@ -621,7 +631,7 @@ fn acquire(label: &str) -> BudgetDecision {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    budget.try_acquire(now_ms)
+    budget.try_acquire(now_ms, requested)
 }
 
 fn try_begin(label: &str) -> bool {

@@ -78,6 +78,15 @@ struct DragPayload {
     position: PosPayload,
 }
 
+/// A hidden WebView2 rebuild defers OLE setup until the tray shows the
+/// replacement. Ordinary hide/show keeps its targets and pending retries.
+/// Run on the UI thread, where ACTIVE and the OLE apartment live.
+pub fn ensure_after_show(window: &WebviewWindow) {
+    if ACTIVE.with(|slot| slot.borrow().is_none()) && window.is_visible().unwrap_or(false) {
+        install_after_show(window);
+    }
+}
+
 /// Install (or refresh) OLE drop targets after the main window is shown.
 ///
 /// Safe to call more than once; retries are scheduled because WebView2 child

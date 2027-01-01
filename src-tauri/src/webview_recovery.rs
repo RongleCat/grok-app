@@ -60,6 +60,14 @@ impl LiveHooks {
             .insert(view, (window, ptr, Arc::downgrade(lifetime)));
     }
 
+    /// A queued callback may outlive its window. Labels and COM addresses
+    /// can both be reused, so only the registered handler owns this event.
+    pub fn is_current(&self, view: &str, lifetime: &Arc<()>) -> bool {
+        self.by_view
+            .get(view)
+            .is_some_and(|(_, _, token)| token.ptr_eq(&Arc::downgrade(lifetime)))
+    }
+
     pub fn forget_window(&mut self, window: &str) {
         self.by_view.retain(|_, (owner, _, _)| owner != window);
     }
@@ -116,6 +124,17 @@ pub enum RecoveryAction {
 }
 
 impl RecoveryAction {
+    /// Reserve the last slot for an actual browser-process exit. All
+    /// attempts share the same rolling window, including a failed Reload
+    /// that falls back to a window rebuild.
+    fn attempt_limit(self, max: usize) -> usize {
+        match self {
+            Self::RecreateWindow => max,
+            Self::Reload => max.saturating_sub(1),
+            Self::LogOnly => 0,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RecreateWindow => "recreate",
@@ -250,13 +269,15 @@ impl RecoveryBudget {
         Self::new(RECOVERY_MAX_ATTEMPTS, RECOVERY_WINDOW_MS)
     }
 
-    /// Record `now_ms` when fewer than `max` attempts fall inside the window.
-    /// A denied call does not record, so a later quiet period can recover again.
-    pub fn try_acquire(&mut self, now_ms: u64) -> BudgetDecision {
+    /// Denied calls never extend the cooldown or trigger a stronger action.
+    pub fn try_acquire(&mut self, now_ms: u64, action: RecoveryAction) -> BudgetDecision {
+        if action == RecoveryAction::LogOnly {
+            return BudgetDecision::Allowed { count: 0 };
+        }
         let window_ms = self.window_ms;
         self.attempts
             .retain(|stamp| now_ms.saturating_sub(*stamp) < window_ms);
-        if self.attempts.len() >= self.max {
+        if self.attempts.len() >= action.attempt_limit(self.max) {
             return BudgetDecision::Denied {
                 recent: self.attempts.len(),
             };
@@ -292,7 +313,7 @@ pub fn recovery_log_line(
         kind.as_str(),
         kind_code(kind),
         requested.as_str(),
-        RECOVERY_MAX_ATTEMPTS,
+        requested.attempt_limit(RECOVERY_MAX_ATTEMPTS),
     );
     if let ProcessFailedKind::Other(code) = kind {
         line.push_str(&format!(" other={code}"));
@@ -382,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn retired_callback_cannot_rebuild_a_healthy_replacement_at_the_same_address() {
+        let mut hooks = LiveHooks::default();
+        let old = Arc::new(());
+        let new = Arc::new(());
+        hooks.install("main".into(), "main".into(), 1, &old);
+        assert!(hooks.is_current("main", &old));
+        hooks.forget_window("main");
+        assert!(!hooks.is_current("main", &old));
+        hooks.install("main".into(), "main".into(), 1, &new);
+        assert!(!hooks.is_current("main", &old));
+        assert!(hooks.is_current("main", &new));
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
+
+    #[test]
     fn classifies_the_three_recoverable_kinds() {
         assert_eq!(
             classify_kind(KIND_BROWSER_PROCESS_EXITED),
@@ -411,24 +448,51 @@ mod tests {
     }
 
     #[test]
+    fn renderer_failures_leave_one_recovery_for_a_dead_browser() {
+        use BudgetDecision::{Allowed, Denied};
+        use ProcessFailedKind::*;
+        let mut budget = RecoveryBudget::standard();
+        let mut attempt = |now, kind| budget.try_acquire(now, action_for(kind));
+        assert_eq!(attempt(0, RenderProcessUnresponsive), Allowed { count: 1 });
+        assert_eq!(attempt(1, RenderProcessExited), Allowed { count: 2 });
+        for now in 2..100 {
+            assert_eq!(
+                attempt(now, RenderProcessUnresponsive),
+                Denied { recent: 2 }
+            );
+        }
+        assert_eq!(attempt(100, Other(9)), Allowed { count: 0 });
+        assert_eq!(attempt(101, BrowserProcessExited), Allowed { count: 3 });
+        assert_eq!(attempt(102, BrowserProcessExited), Denied { recent: 3 });
+        // Expiring one reload leaves two recent attempts. The third slot
+        // is still reserved even if an earlier rebuild just succeeded.
+        assert_eq!(attempt(60_000, RenderProcessExited), Denied { recent: 2 });
+        assert_eq!(attempt(60_001, RenderProcessExited), Allowed { count: 2 });
+        assert_eq!(attempt(60_002, BrowserProcessExited), Allowed { count: 3 });
+    }
+
+    #[test]
     fn budget_allows_three_inside_the_window_then_stops() {
         let mut budget = RecoveryBudget::standard();
-        assert_eq!(budget.try_acquire(0), BudgetDecision::Allowed { count: 1 });
         assert_eq!(
-            budget.try_acquire(1_000),
+            budget.try_acquire(0, RecoveryAction::RecreateWindow),
+            BudgetDecision::Allowed { count: 1 }
+        );
+        assert_eq!(
+            budget.try_acquire(1_000, RecoveryAction::RecreateWindow),
             BudgetDecision::Allowed { count: 2 }
         );
         assert_eq!(
-            budget.try_acquire(2_000),
+            budget.try_acquire(2_000, RecoveryAction::RecreateWindow),
             BudgetDecision::Allowed { count: 3 }
         );
         assert_eq!(
-            budget.try_acquire(3_000),
+            budget.try_acquire(3_000, RecoveryAction::RecreateWindow),
             BudgetDecision::Denied { recent: 3 }
         );
         // Denied calls must not stick, or the window could never open again.
         assert_eq!(
-            budget.try_acquire(3_001),
+            budget.try_acquire(3_001, RecoveryAction::RecreateWindow),
             BudgetDecision::Denied { recent: 3 }
         );
     }
@@ -436,17 +500,20 @@ mod tests {
     #[test]
     fn budget_drops_attempts_older_than_sixty_seconds() {
         let mut budget = RecoveryBudget::standard();
-        budget.try_acquire(0);
-        budget.try_acquire(10);
-        budget.try_acquire(20);
-        assert_eq!(budget.try_acquire(30), BudgetDecision::Denied { recent: 3 });
+        budget.try_acquire(0, RecoveryAction::RecreateWindow);
+        budget.try_acquire(10, RecoveryAction::RecreateWindow);
+        budget.try_acquire(20, RecoveryAction::RecreateWindow);
+        assert_eq!(
+            budget.try_acquire(30, RecoveryAction::RecreateWindow),
+            BudgetDecision::Denied { recent: 3 }
+        );
         // t=0 is exactly 60s old and falls out. Two remain, so one more is allowed.
         assert_eq!(
-            budget.try_acquire(60_000),
+            budget.try_acquire(60_000, RecoveryAction::RecreateWindow),
             BudgetDecision::Allowed { count: 3 }
         );
         assert_eq!(
-            budget.try_acquire(60_001),
+            budget.try_acquire(60_001, RecoveryAction::RecreateWindow),
             BudgetDecision::Denied { recent: 3 }
         );
     }
@@ -528,13 +595,13 @@ mod tests {
             "session-abc",
             ProcessFailedKind::RenderProcessExited,
             RecoveryAction::Reload,
-            BudgetDecision::Denied { recent: 3 },
+            BudgetDecision::Denied { recent: 2 },
             None,
             None,
         );
         assert!(line.contains("action=give_up"));
         assert!(line.contains("requested=reload"));
-        assert!(line.contains("count=3"));
+        assert!(line.contains("count=2 limit=2"));
         assert!(!line.contains("exit="));
     }
 

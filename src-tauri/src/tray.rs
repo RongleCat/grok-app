@@ -300,6 +300,8 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = w.run_on_main_thread(move || {
             crate::force_ns_app_activate();
             crate::point_keys_at_webview(&w_for_keys);
+            #[cfg(windows)]
+            crate::win_file_drop::ensure_after_show(&w_for_keys);
         });
         #[cfg(windows)]
         {
