@@ -313,6 +313,9 @@ Use `--concurrent-pairs 160` in place of `--turns 350` to exercise two
 simultaneous chats in one project. A barrier forces the two model requests
 to overlap. Each pair shares an idempotency key and tool IDs across chats,
 then reads back both files and checks the journals for misplaced results.
+The first pair may arrive during startup. Validate any queued receipt against
+its session, key and prompt. Every later pair must start directly. Both chats
+must finish every turn with one user row and one write in the right order.
 
 Close other copies of Grok App. Run `python3 scripts/test-desktop-runtime.py --app <desktop-executable> --cli <grok-executable> --turns 350` against a build with the UI embedded. Use a unified CLI with local provider support. The harness uses a fresh temporary home and loopback model, edits an existing file and creates a new one with a Unicode name. It verifies both CLI readbacks against disk and checks the session API, idempotency and journal. It terminates only the test instance and removes its temporary data. This measures completed turns. Check the visible transcript separately.
 
@@ -329,6 +332,11 @@ The test reads numeric counters from the main WebView for the first, middle
 and final replies, including virtualized row counts in long chats. It opens
 no debugging port. The probe requires the explicit feature, a debug build,
 the runtime test flag and a disposable app home. Release builds exclude it.
+On Windows, a streamed viewport test of at least ten turns extends one reply
+across a real minimize and restore. The check reads the WebView2 memory target,
+checks for continued progress while minimized, then checks that the visible
+reply grows again after restoration. The requested memory target is separate
+from actual browser private bytes.
 Keep this workload separate from the shorter replies in earlier reports.
 
 ### Windows smoke matrix (before shipping freeze fixes)

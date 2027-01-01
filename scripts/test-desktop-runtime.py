@@ -592,19 +592,40 @@ class ConcurrentModel:
             args["contents"] = marker
         return [(f"same_{n}_{step}", "Write" if step == 1 else "Read", args)], None
 
+    def check_receipt(self, owner, n, receipt):
+        # The window can be reconnecting its restored chat on the first POST.
+        # A queue receipt is only acceptance. Both requests still have to cross
+        # the model barrier, write the right file and finish exactly once.
+        if (receipt.get("ok") is not True or receipt.get("sessionId") != self.ids[owner]
+                or receipt.get("idempotencyKey") != f"duplicate-{n}"):
+            raise RuntimeError(f"Concurrent pair {n} chat {owner} has a mismatched receipt")
+        status = receipt.get("status")
+        if status == "queued" and n == 1:
+            if (not receipt.get("queueItemId")
+                    or receipt.get("queuedPrompt") != f"Pair-{owner}-{n}-check"):
+                raise RuntimeError("Concurrent startup has an invalid queue receipt")
+        elif status != "turn_started":
+            raise RuntimeError(f"Concurrent pair {n} chat {owner} did not start")
+        if n == 1:
+            print(f"Concurrent first pair chat {owner}: {status}", flush=True)
+
     def exercise(self, child, app, count):
         call = session_client(child, app, self.ids["A"])
         with ThreadPoolExecutor(max_workers=2) as pool:
             for n in range(1, count + 1):
-                starts = [pool.submit(call, "/turns", {
+                starts = {owner: pool.submit(call, "/turns", {
                     "prompt": f"Pair-{owner}-{n}-check", "idempotencyKey": f"duplicate-{n}",
-                }, self.ids[owner]) for owner in ("AB" if n % 2 else "BA")]
-                if any(job.result()["status"] != "turn_started" for job in starts):
-                    raise RuntimeError(f"Concurrent pair {n} did not start")
+                }, self.ids[owner]) for owner in ("AB" if n % 2 else "BA")}
+                for owner, job in starts.items():
+                    self.check_receipt(owner, n, job.result())
                 deadline = time.monotonic() + 45
                 while True:
                     check_alive(child)
                     states = {o: call(session_id=sid) for o, sid in self.ids.items()}
+                    for owner, state in states.items():
+                        if state["status"] in ("needs_input", "error"):
+                            code = agent_code(state.get("errorCode"))
+                            raise RuntimeError(f"Concurrent pair {n} chat {owner} stopped code={code}")
                     if all(state["status"] == "idle" and f"FINISHED-{o}-{n}" in
                            str(state.get("lastAssistantMessage")) for o, state in states.items()):
                         break
@@ -622,9 +643,14 @@ class ConcurrentModel:
             writes = completed_edits(app, sid)
             if len(writes) != count or not all(f"测试-{owner}.txt" in row for row in writes):
                 raise RuntimeError("Missing or misplaced concurrent writes")
+            rows = journal_rows(app, sid)
+            users = [r for r in rows if r.get("role") == "user"]
+            if len(users) != count or any(f"Pair-{owner}-{n}-check" not in row["content"]
+                                          for n, row in enumerate(users, 1)):
+                raise RuntimeError("Concurrent prompts are missing, duplicated or out of order")
             other = "A" if owner == "B" else "B"
             if any(f"测试-{other}.txt" in r["content"] or f"FINISHED-{other}-" in r["content"]
-                   for r in journal_rows(app, sid)):
+                   for r in rows):
                 raise RuntimeError("Foreign message in concurrent session")
             print(f"PASS session {owner}: {count} writes, no foreign rows", flush=True)
 

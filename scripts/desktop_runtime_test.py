@@ -123,6 +123,21 @@ class ProjectWritesTest(unittest.TestCase):
         self.assertIn("Desktop HTTP 400 unknown", str(caught.exception))
         self.assertNotIn("PRIVATE", out.getvalue() + str(caught.exception))
 
+    def test_only_matching_initial_concurrent_receipts_may_be_queued(self):
+        model = runtime["ConcurrentModel"](self.project, "sid")
+        receipt = dict(status="queued", ok=True, sessionId="sid", queueItemId="q",
+                       queuedPrompt="Pair-A-1-check", idempotencyKey="duplicate-1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            model.check_receipt("A", 1, receipt)
+            model.check_receipt("A", 1, dict(receipt, status="turn_started"))
+        for changed in [dict(ok=False), dict(sessionId=model.ids["B"]), dict(idempotencyKey="stale"),
+                        dict(queuedPrompt="Pair-B-1-check"), dict(queueItemId=None), dict(status="error")]:
+            with self.assertRaises(RuntimeError):
+                model.check_receipt("A", 1, {**receipt, **changed})
+        with self.assertRaises(RuntimeError):
+            model.check_receipt("A", 2, dict(receipt, idempotencyKey="duplicate-2",
+                                              queuedPrompt="Pair-A-2-check"))
+
     def test_concurrent_sessions_share_ids_but_require_distinct_readbacks(self):
         model = runtime["ConcurrentModel"](self.project, "sid")
         model.seed(self.app)
