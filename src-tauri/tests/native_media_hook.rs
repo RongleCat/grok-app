@@ -63,7 +63,9 @@ fn check_event(body: &str, deny: bool, hold_open: bool, timeout: Duration) {
     drop(pipe);
     assert!(output.status.success(), "hook failed: {}", output.status);
     if deny {
-        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!("missing or invalid denial for {body:?} (hold_open={hold_open}, {} bytes): {err}", output.stdout.len())
+        });
         assert_eq!(reply["decision"], "deny");
     } else {
         assert!(output.stdout.is_empty());

@@ -1,8 +1,12 @@
 //! Single-shot PreToolUse handler. No app state, shell, network or async runtime.
 use serde_json::{json, Value};
 use std::io::{self, BufReader, Read, Write};
+#[cfg(any(test, not(unix)))]
 use std::sync::mpsc;
 use std::time::Duration;
+
+const INPUT_LIMIT: u64 = 1024 * 1024;
+const INPUT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) const FLAG: &str = "--grok-app-native-media-hook";
 pub(super) const IMAGINE_TOOLS: &[&str] = &[
@@ -53,20 +57,63 @@ fn denial(event: &Value) -> Option<&'static str> {
         .then_some(READ_REASON)
 }
 
+fn first_decision(reader: impl Read) -> Option<&'static str> {
+    // Parse one self-delimiting object without waiting for a newline or EOF.
+    let input = BufReader::new(reader.take(INPUT_LIMIT));
+    let mut events = serde_json::Deserializer::from_reader(input).into_iter::<Value>();
+    events.next()?.ok().as_ref().and_then(denial)
+}
+
+// Windows anonymous pipes are not pollable. Let the dedicated process exit
+// without joining a reader stuck on an empty or truncated pipe.
+#[cfg(any(test, not(unix)))]
 fn read_decision(reader: impl Read + Send + 'static) -> Option<&'static str> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            // Parse the first self-delimiting JSON object. from_reader::<Value>
-            // alone would wait for EOF even for a complete, newline-free object.
-            let input = BufReader::new(reader.take(1024 * 1024));
-            let mut events = serde_json::Deserializer::from_reader(input).into_iter::<Value>();
-            let reason = events.next().and_then(Result::ok).as_ref().and_then(denial);
-            let _ = tx.send(reason);
+            let _ = tx.send(first_decision(reader));
         })
         .ok()?;
-    // Never join a reader stuck on an empty or truncated pipe.
-    rx.recv_timeout(Duration::from_millis(500)).ok().flatten()
+    rx.recv_timeout(INPUT_TIMEOUT).ok().flatten()
+}
+
+/// Read already queued input on the dispatch thread. During a cold macOS
+/// launch, scheduling another thread can consume the entire input budget
+/// before that thread has read even one byte. Keep one deadline across fills.
+#[cfg(unix)]
+struct TimedPipe<R> {
+    pipe: R,
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsFd> Read for TimedPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let timeout = Timespec::try_from(remaining).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut fds = [PollFd::new(&self.pipe, PollFlags::IN)];
+        if poll(&mut fds, Some(&timeout))? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.pipe.read(buf)
+    }
+}
+
+#[cfg(unix)]
+fn stdin_decision() -> Option<&'static str> {
+    use std::os::fd::AsFd;
+    // Do not poll behind stdio's internal read-ahead buffer.
+    let pipe = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+    first_decision(TimedPipe {
+        pipe,
+        deadline: std::time::Instant::now() + INPUT_TIMEOUT,
+    })
 }
 
 /// Called before Tauri and single-instance setup. Only this dedicated child
@@ -75,7 +122,11 @@ pub fn dispatch_native_media_hook() {
     if !std::env::args_os().nth(1).is_some_and(|arg| arg == FLAG) {
         return;
     }
-    if let Some(reason) = read_decision(io::stdin()) {
+    #[cfg(unix)]
+    let reason = stdin_decision();
+    #[cfg(not(unix))]
+    let reason = read_decision(io::stdin());
+    if let Some(reason) = reason {
         let reply = json!({"decision":"deny", "reason":reason});
         let _ = writeln!(io::stdout().lock(), "{reply}");
     }
@@ -123,6 +174,32 @@ mod tests {
             }
             self.bytes.read(buf)
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn queued_event_and_partial_input_share_a_single_read_deadline() {
+        use std::os::unix::net::UnixStream;
+        let (pipe, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(br#"{"toolName":"image_edit"}"#).unwrap();
+        let mut input = TimedPipe {
+            pipe,
+            deadline: Instant::now() + INPUT_TIMEOUT,
+        };
+        assert_eq!(first_decision(&mut input), Some(IMAGINE_REASON));
+        writer.write_all(br#"{"toolName":"#).unwrap();
+        // A regression to an unbounded read must not hang the test runner.
+        input
+            .pipe
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        input.deadline = Instant::now() + Duration::from_millis(40);
+        assert_eq!(first_decision(&mut input), None);
+        assert_eq!(
+            input.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(input.deadline.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

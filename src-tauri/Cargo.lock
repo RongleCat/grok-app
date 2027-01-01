@@ -1936,6 +1936,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",
+ "rustix",
  "rustls",
  "same-file",
  "scraper",
