@@ -42,6 +42,10 @@ use distribution::{Distribution, StagedBinary};
 const MIRROR_ATTEMPTS: u32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+// A unified binary can exceed 300 MiB. Slow links need longer than metadata
+// requests, but a stalled mirror should fail over promptly.
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,12 +234,21 @@ fn platform_triple() -> Result<(&'static str, &'static str), String> {
     Ok((os, arch))
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
+fn http_client_builder() -> reqwest::ClientBuilder {
     crate::proxy::apply_to_reqwest(reqwest::Client::builder())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .user_agent(format!("GrokApp/{}", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::limited(8))
+}
+
+fn download_client(
+    builder: reqwest::ClientBuilder,
+    idle_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    builder
+        .read_timeout(idle_timeout)
+        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -501,12 +514,12 @@ async fn verify_binary(path: &Path) -> Result<String, String> {
 
 async fn try_download_all_mirrors(
     app: Option<&AppHandle>,
-    client: &reqwest::Client,
     version: &str,
     preferred_mirror: &str,
     dist: Distribution,
     grok_home: &Path,
 ) -> Result<(StagedBinary, String, String), String> {
+    let client = download_client(http_client_builder(), DOWNLOAD_IDLE_TIMEOUT)?;
     let (os, arch) = platform_triple()?;
     let platform = format!("{os}-{arch}");
     let mut bases: Vec<&str> = Vec::new();
@@ -549,7 +562,7 @@ async fn try_download_all_mirrors(
                     ),
                 );
                 let _ = fs::remove_file(tmp_path);
-                match download_to_file(app, client, url, tmp_path, version, &base).await {
+                match download_to_file(app, &client, url, tmp_path, version, &base).await {
                     Ok(digest) => return Ok((staged, base, digest)),
                     Err(e) => {
                         warn!("cli_install download fail url={url}: {e}");
@@ -616,7 +629,7 @@ async fn install(
     let _guard = INSTALL
         .try_lock()
         .map_err(|_| "CLI installation already in progress")?;
-    let client = http_client()?;
+    let client = http_client_builder().build().map_err(|e| e.to_string())?;
     let (version, preferred) = resolve_version(app, &client, dist).await?;
 
     emit(
@@ -631,7 +644,7 @@ async fn install(
     );
 
     let (staged, mirror_used, digest) =
-        try_download_all_mirrors(app, &client, &version, &preferred, dist, grok_home).await?;
+        try_download_all_mirrors(app, &version, &preferred, dist, grok_home).await?;
     let tmp_path = &staged.0;
     let (os, arch) = platform_triple()?;
     let platform = format!("{os}-{arch}");
@@ -786,6 +799,56 @@ pub fn install_commands(native_windows: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn binary_download_allows_progress_but_times_out_a_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // A short metadata deadline makes this independent of network speed.
+        // The test exercises only the client. Product URLs stay allowlisted.
+        let client = download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(50)),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for stall in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\na",
+                    )
+                    .await
+                    .unwrap();
+                if stall {
+                    // Wait for the client to abandon a partial transfer.
+                    let _ = socket.read_to_end(&mut Vec::new()).await;
+                    return;
+                }
+                for byte in b"bcd" {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    socket.write_all(&[*byte]).await.unwrap();
+                }
+            }
+        });
+        let get = || async {
+            let response = client.get(&url).send().await?;
+            response.bytes().await
+        };
+        assert_eq!(get().await.unwrap().as_ref(), b"abcd");
+        let result = tokio::time::timeout(Duration::from_secs(5), get())
+            .await
+            .expect("idle transfer did not time out");
+        assert!(result.unwrap_err().is_timeout());
+        server.abort();
+    }
 
     #[test]
     fn setup_commands_match_the_selected_cli_environment() {

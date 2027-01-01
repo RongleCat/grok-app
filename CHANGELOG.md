@@ -40,6 +40,7 @@ See `docs/llm-wiki/release.md`.
 - Recovering a lost connection restores tool results and clears rejected edits from Review.
 - Sending to two chats at once no longer drops one request while connecting.
 - Long chats no longer go blank when new replies arrive in the background.
+- Slow Grok Build downloads can now continue past ten minutes.
 
 **中文 · 修复**
 
@@ -58,6 +59,7 @@ See `docs/llm-wiki/release.md`.
 - 断线恢复后会补回工具执行结果，已拒绝的改动会从审查面板移除。
 - 同时向两个会话发送消息时，两个请求都会排队连接。
 - 长会话在后台收到新回复后，切回窗口时不再一片空白。
+- 网速较慢时，Grok Build 安装包下载超过十分钟也能继续。
 
 ### Changed
 

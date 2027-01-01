@@ -34,7 +34,7 @@ Mirrors (order):
 1. `https://storage.googleapis.com/grok-build-public-artifacts/cli` (preferred — more reliable in CN)
 2. `https://x.ai/cli`
 
-Each mirror is tried multiple times before failing over.
+Each mirror is tried multiple times before failing over. The installer allows 20 seconds to connect. The CLI binary gets a 90-second idle read timeout and a two-hour limit per attempt so active downloads can continue on slow links. Version and checksum requests retain their ten-minute deadline. These limits apply to the app's installer. The separate `grok update` subprocess has its own deadline.
 
 **Checksum trust:** Fresh installs and repairs use the [official unified feed](https://docs.grok.com/build/overview) (`unified/latest`, or `unified/latest-windows`). The installer checks the downloaded and on-disk SHA-256 against the published artifact digest, checks the version before activation and requires a valid timestamped X Corp. Authenticode signature on Windows. Missing or mismatched checksums stop installation. The setup and runtime screens have no unverified install override. Manual commands point to the official unified installers.
 
