@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 use crate::paths::resolve_agent_grok_home;
 use crate::session_manager::{
-    extract_tool_input, merge_tool_journal, TOOL_OUTPUT_MAX_PUB, TOOL_OUTPUT_SENTINEL,
+    extract_tool_input, merge_tool_result, transcript_tool_id, TOOL_OUTPUT_MAX_PUB,
+    TOOL_OUTPUT_SENTINEL,
 };
 use crate::store::{self, ChatMessageStored, MessageAttachmentStored, SessionMeta};
 
@@ -1224,12 +1225,33 @@ pub fn parse_acp_updates_text(raw: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Walk CLI `chat_history.jsonl` in stream order keeping tool rows:
-/// `(role, cleaned_content, tool_call_id)` for user / assistant / tool_result.
-///
-/// Used by reconcile to rebuild sparse tool-step journal rows at the correct
-/// position (and with real names from `events.jsonl`), not just user/assistant.
-fn parse_chat_history_rows(path: &Path) -> Result<Vec<(String, String, Option<String>)>, String> {
+#[derive(Default)]
+struct HistoryRow {
+    role: String,
+    content: String,
+    tool_call_id: Option<String>,
+    failure: Option<&'static str>,
+}
+
+/// Use explicit CLI result metadata only. Text can quote the output of other
+/// tools and even a successful Read may mention a permission error.
+fn tool_failure(value: &Value) -> Option<&'static str> {
+    match value.get("status").and_then(Value::as_str) {
+        Some("cancelled" | "canceled") => Some("cancelled"),
+        Some("failed" | "error" | "rejected" | "denied") => Some("failed"),
+        _ if value["is_error"] == true
+            || value["isError"] == true
+            || value["success"] == false
+            || value["_meta"]["toolNotRun"] == "rejected" =>
+        {
+            Some("failed")
+        }
+        _ => None,
+    }
+}
+
+/// Walk CLI history in stream order. The update log supplies the tool input.
+fn parse_chat_history_rows(path: &Path) -> Result<Vec<HistoryRow>, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read chat_history: {e}"))?;
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -1261,7 +1283,11 @@ fn parse_chat_history_rows(path: &Path) -> Result<Vec<(String, String, Option<St
                     }
                     content
                 };
-                out.push((typ.to_string(), content, None));
+                out.push(HistoryRow {
+                    role: typ.to_string(),
+                    content,
+                    ..Default::default()
+                });
             }
             "tool_result" => {
                 let call_id = v
@@ -1276,7 +1302,12 @@ fn parse_chat_history_rows(path: &Path) -> Result<Vec<(String, String, Option<St
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                out.push(("tool".to_string(), content, Some(call_id)));
+                out.push(HistoryRow {
+                    role: "tool".into(),
+                    content,
+                    tool_call_id: Some(call_id),
+                    failure: tool_failure(&v),
+                });
             }
             _ => {}
         }
@@ -1513,14 +1544,11 @@ enum CoverKind {
     Extend(usize),
 }
 
-/// Map tool call id → machine tool name from CLI `events.jsonl`
-/// (`tool_started` / `tool_completed` rows carry `tool_name`).
-///
-/// The ACP `tool_call_update` terminal notifications are status-only, but the
-/// CLI's own event log records the name — reuse it to rebuild sparse journal
-/// `tool_step|completed|tool|tool` rows with real identities.
-fn load_tool_names_from_events(events_path: &std::path::Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// Older builds only have tool_started / tool_completed events. Pair the
+/// terminal event with its start, retaining later calls under the same ID.
+fn load_tool_calls_from_events(events_path: &Path) -> HashMap<String, Vec<ToolCallRecord>> {
+    let mut out: HashMap<String, Vec<ToolCallRecord>> = HashMap::new();
+    let mut open = HashSet::new();
     let raw = match std::fs::read_to_string(events_path) {
         Ok(r) => r,
         Err(_) => return out,
@@ -1538,15 +1566,12 @@ fn load_tool_names_from_events(events_path: &std::path::Path) -> HashMap<String,
         if typ != "tool_started" && typ != "tool_completed" {
             continue;
         }
-        let Some(name) = v
+        let name = v
             .get("tool_name")
             .or_else(|| v.get("toolName"))
-            .and_then(|x| x.as_str())
+            .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+            .unwrap_or_default();
         let Some(cid) = v
             .get("tool_call_id")
             .or_else(|| v.get("toolCallId"))
@@ -1556,9 +1581,21 @@ fn load_tool_names_from_events(events_path: &std::path::Path) -> HashMap<String,
         else {
             continue;
         };
-        // Prefer a later (completed) record's name, but never overwrite a name
-        // with an empty one — both rows carry the same name in practice.
-        out.insert(cid.to_string(), name.to_string());
+        let calls = out.entry(cid.to_owned()).or_default();
+        let mut record = if typ == "tool_completed" && open.remove(cid) {
+            calls.pop().unwrap_or_default()
+        } else {
+            if typ == "tool_started" {
+                open.insert(cid.to_owned());
+            }
+            ToolCallRecord::default()
+        };
+        if !name.is_empty() {
+            record.name = name.into();
+            record.label = name.into();
+        }
+        record.failure = record.failure.or_else(|| tool_failure(&v));
+        calls.push(record);
     }
     out
 }
@@ -1567,22 +1604,23 @@ fn load_tool_names_from_events(events_path: &std::path::Path) -> HashMap<String,
 /// (`updates.jsonl` persists the full `session/update` payloads, including
 /// `rawInput` and `_meta.x.ai/tool` — the identity the terminal ACP
 /// notifications drop).
+#[derive(Default)]
 struct ToolCallRecord {
     name: String,
     label: String,
-    #[allow(dead_code)]
-    kind: String,
     input: Option<String>,
     duration_ms: Option<u64>,
+    failure: Option<&'static str>,
 }
 
-/// Map tool call id → { name, label, kind, input } from `updates.jsonl`.
+/// Keep each occurrence of a relay ID in order. Sparse updates describe the
+/// last start with that ID, not every call in the conversation.
 /// Falls back to `events.jsonl` names when the update log is absent.
 fn load_tool_calls_from_updates(
     updates_path: &Path,
     events_path: &Path,
-) -> HashMap<String, ToolCallRecord> {
-    let mut out: HashMap<String, ToolCallRecord> = HashMap::new();
+) -> HashMap<String, Vec<ToolCallRecord>> {
+    let mut out: HashMap<String, Vec<ToolCallRecord>> = HashMap::new();
     let raw = std::fs::read_to_string(updates_path).unwrap_or_default();
     for line in raw.lines() {
         let line = line.trim();
@@ -1607,11 +1645,15 @@ fn load_tool_calls_from_updates(
         let duration_ms = crate::acp_client::completed_subagent_duration_ms(up);
         match up.get("sessionUpdate").and_then(|v| v.as_str()) {
             Some("tool_call") => {}
-            Some("tool_call_update") if duration_ms.is_some() => {
+            Some("tool_call_update") => {
                 // Terminal updates can omit the identity and input. Keep the
                 // start record and enrich it without an extra journal write.
-                if let Some(rec) = out.get_mut(cid) {
+                if let Some(rec) = out.get_mut(cid).and_then(|calls| calls.last_mut()) {
                     rec.duration_ms = rec.duration_ms.or(duration_ms);
+                    rec.failure = rec.failure.or_else(|| tool_failure(up));
+                    continue;
+                }
+                if duration_ms.is_none() && tool_failure(up).is_none() {
                     continue;
                 }
             }
@@ -1638,40 +1680,16 @@ fn load_tool_calls_from_updates(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| name.clone());
-        let kind = meta
-            .and_then(|m| m.get("kind"))
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_default();
-        let input = extract_tool_input(up);
-        out.insert(
-            cid.to_string(),
-            ToolCallRecord {
-                name,
-                label,
-                kind,
-                input,
-                duration_ms,
-            },
-        );
+        out.entry(cid.to_owned()).or_default().push(ToolCallRecord {
+            name,
+            label,
+            input: extract_tool_input(up).map(|s| s.chars().take(400).collect()),
+            duration_ms,
+            failure: tool_failure(up),
+        });
     }
     if out.is_empty() {
-        // Older CLI: only events.jsonl exists — names alone.
-        let names = load_tool_names_from_events(events_path);
-        for (cid, name) in names {
-            out.insert(
-                cid,
-                ToolCallRecord {
-                    label: name.clone(),
-                    name,
-                    kind: String::new(),
-                    input: None,
-                    duration_ms: None,
-                },
-            );
-        }
+        return load_tool_calls_from_events(events_path);
     }
     out
 }
@@ -1763,8 +1781,8 @@ pub fn reconcile_journal_from_chat_history(
 /// disk flush still contains that turn's old answer (#1405).
 fn reconcile_history_rows(
     journal: &mut Vec<ChatMessageStored>,
-    rows: &[(String, String, Option<String>)],
-    tool_calls: &HashMap<String, ToolCallRecord>,
+    rows: &[HistoryRow],
+    tool_calls: &HashMap<String, Vec<ToolCallRecord>>,
     fence: &rewind_fence::RewindFence,
 ) -> u32 {
     let prompts: Vec<_> = journal
@@ -1782,7 +1800,30 @@ fn reconcile_history_rows(
     // the tail after later turns).
     let mut anchor: Option<usize> = None;
 
-    for (role, content, tool_call_id) in rows {
+    // Match occurrences before applying the rewind fence or skipping unmatched
+    // prompts. Partial logs with unequal counts cannot identify the right input.
+    let mut counts = HashMap::<&str, usize>::new();
+    for call in rows.iter().filter_map(|row| row.tool_call_id.as_deref()) {
+        *counts.entry(call).or_default() += 1;
+    }
+    let mut seen = HashMap::<&str, usize>::new();
+    for HistoryRow {
+        role,
+        content,
+        tool_call_id,
+        failure,
+    } in rows
+    {
+        let rec = tool_call_id.as_deref().and_then(|id| {
+            let calls = tool_calls.get(id)?;
+            if calls.len() != counts[id] {
+                return None;
+            }
+            let index = seen.entry(id).or_default();
+            let record = calls.get(*index);
+            *index += 1;
+            record
+        });
         if role == "user" {
             active_prompt = None;
             anchor = None;
@@ -1861,8 +1902,8 @@ fn reconcile_history_rows(
         if call_id.is_empty() {
             continue;
         }
-        let mid = format!("tool-{call_id}");
-        let rec = tool_calls.get(call_id);
+        let mid = format!("tool-{}", transcript_tool_id(call_id, Some(prompt_id)));
+        let legacy_mid = format!("tool-{call_id}");
         let name = rec
             .map(|r| r.name.clone())
             .filter(|s| !s.is_empty())
@@ -1873,7 +1914,11 @@ fn reconcile_history_rows(
             .unwrap_or_else(|| tool_label_from_result(&name, content));
         // Strip the CLI's parallel-read numbering markers ("1→…") from detail.
         let detail_clean = strip_numbered_markers(content);
-        let mut row_content = format!("tool_step|completed|{name}|{label}");
+        let status = failure
+            .or_else(|| rec.and_then(|r| r.failure))
+            .unwrap_or("completed");
+        let is_error = status == "failed";
+        let mut row_content = format!("tool_step|{status}|{name}|{label}");
         if let Some(inp) = rec
             .and_then(|r| r.input.as_deref())
             .filter(|s| !s.trim().is_empty())
@@ -1905,12 +1950,20 @@ fn reconcile_history_rows(
                 );
             }
         }
-        if let Some(slot) = journal.iter_mut().find(|m| m.id == mid) {
-            // Upgrade sparse rows without dropping measured child runtime.
-            if merge_tool_journal(&mut slot.content, row_content) {
-                slot.marker = Some("tool_step".into());
-                changed += 1;
+        // Existing unscoped IDs are valid within this prompt only. Leave them
+        // intact so old sessions retain stable message IDs.
+        let window = &journal[start + 1..end];
+        if let Some(offset) = window
+            .iter()
+            .position(|m| m.id == mid)
+            .or_else(|| window.iter().position(|m| m.id == legacy_mid))
+        {
+            let at = start + 1 + offset;
+            // An unpaired generic result cannot replace live identity or input.
+            if rec.is_some() || failure.is_some() {
+                changed += u32::from(merge_tool_result(&mut journal[at], row_content, is_error));
             }
+            anchor = Some(at);
         } else {
             let row = ChatMessageStored {
                 id: mid,
@@ -1918,7 +1971,7 @@ fn reconcile_history_rows(
                 content: row_content,
                 thought: None,
                 created_at: now + chrono::Duration::milliseconds(changed as i64),
-                is_error: false,
+                is_error,
                 attachments: None,
                 marker: Some("tool_step".into()),
             };
@@ -2426,7 +2479,7 @@ mod tests {
 
         let rows = parse_chat_history_rows(&path).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].1, "real question");
+        assert_eq!(rows[0].content, "real question");
 
         let first = read_first_user_prompt(&dir).unwrap();
         assert_eq!(first, "real question");
@@ -2464,7 +2517,7 @@ mod tests {
     }
 
     #[test]
-    fn load_tool_names_from_events_parses_tool_name() {
+    fn event_fallback_pairs_reused_tool_names_and_failure_metadata() {
         let dir = std::env::temp_dir().join(format!("cli-evt-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("events.jsonl");
@@ -2484,12 +2537,25 @@ mod tests {
             r#"{{"ts":"x","type":"phase_changed","phase":"execute"}}"#
         )
         .unwrap();
-        let names = load_tool_names_from_events(&path);
-        assert_eq!(names.get("call-1").map(String::as_str), Some("read_file"));
-        assert_eq!(
-            names.get("call-2").map(String::as_str),
-            Some("run_terminal_command")
-        );
+        writeln!(f, r#"{{"type":"tool_completed","tool_call_id":"call-1"}}"#).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"tool_started","tool_name":"write","tool_call_id":"call-1"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"tool_completed","success":false,"tool_call_id":"call-1"}}"#
+        )
+        .unwrap();
+        let calls = load_tool_calls_from_updates(&dir.join("updates.jsonl"), &path);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls["call-1"].len(), 2);
+        assert_eq!(calls["call-1"][0].name, "read_file");
+        assert_eq!(calls["call-1"][0].failure, None);
+        assert_eq!(calls["call-1"][1].name, "write");
+        assert_eq!(calls["call-1"][1].failure, Some("failed"));
+        assert_eq!(calls["call-2"][0].name, "run_terminal_command");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2516,8 +2582,17 @@ mod tests {
             marker: None,
         }];
         let rows = [
-            ("user".into(), "go".into(), None),
-            ("tool".into(), "ok".into(), Some("call".into())),
+            HistoryRow {
+                role: "user".into(),
+                content: "go".into(),
+                ..Default::default()
+            },
+            HistoryRow {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_call_id: Some("call".into()),
+                ..Default::default()
+            },
         ];
         let fence = rewind_fence::RewindFence::default();
         assert_eq!(
@@ -2619,107 +2694,15 @@ mod tests {
         assert_eq!(rows.len(), 6);
         let tool_calls =
             load_tool_calls_from_updates(&dir.join("updates.jsonl"), &dir.join("events.jsonl"));
+        let fence = rewind_fence::RewindFence::default();
         assert_eq!(
-            tool_calls.get("call-16").map(|r| r.name.as_str()),
-            Some("read_file")
+            reconcile_history_rows(&mut journal, &rows, &tool_calls, &fence),
+            4
         );
         assert_eq!(
-            tool_calls.get("call-16").map(|r| r.label.as_str()),
-            Some("Read")
+            reconcile_history_rows(&mut journal, &rows, &tool_calls, &fence),
+            0
         );
-        assert_eq!(
-            tool_calls.get("call-16").and_then(|r| r.input.as_deref()),
-            Some("/Users/me/notes.md")
-        );
-        assert_eq!(
-            tool_calls.get("call-17").and_then(|r| r.input.as_deref()),
-            Some("ls -la")
-        );
-
-        // Mirror the reconcile walk (fragments upsert + sparse tool upgrade +
-        // missing tool insert in stream order).
-        let mut anchor: Option<usize> = journal.len().checked_sub(1);
-        for (role, content, cid) in &rows {
-            if role == "assistant" {
-                match journal_covers_assistant(&journal, content) {
-                    CoverKind::Covered(idx) => {
-                        if idx != usize::MAX {
-                            anchor = Some(idx);
-                        }
-                    }
-                    CoverKind::Extend(idx) => {
-                        journal[idx].content = content.clone();
-                        anchor = Some(idx);
-                    }
-                    CoverKind::Missing => {
-                        journal.push(ChatMessageStored {
-                            id: Uuid::new_v4().to_string(),
-                            role: "assistant".into(),
-                            content: content.clone(),
-                            thought: None,
-                            created_at: Utc::now(),
-                            is_error: false,
-                            attachments: None,
-                            marker: None,
-                        });
-                        anchor = Some(journal.len() - 1);
-                    }
-                }
-                continue;
-            }
-            if role != "tool" {
-                continue;
-            }
-            let Some(call_id) = cid else { continue };
-            let mid = format!("tool-{call_id}");
-            let rec = tool_calls.get(call_id);
-            let name = rec
-                .map(|r| r.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default();
-            let label = rec
-                .map(|r| r.label.clone())
-                .filter(|s| !s.is_empty() && s != "tool")
-                .unwrap_or_else(|| tool_label_from_result(&name, content));
-            let detail_clean = strip_numbered_markers(content);
-            let mut row_content = format!("tool_step|completed|{name}|{label}");
-            if let Some(inp) = rec
-                .and_then(|r| r.input.as_deref())
-                .filter(|s| !s.trim().is_empty())
-            {
-                row_content.push('\n');
-                row_content.push_str("input:");
-                row_content.push_str(&inp.chars().take(400).collect::<String>());
-            }
-            if !detail_clean.is_empty() {
-                row_content.push('\n');
-                row_content.push_str(&detail_clean.chars().take(400).collect::<String>());
-            }
-            if let Some(slot) = journal.iter_mut().find(|m| m.id == mid) {
-                merge_tool_journal(&mut slot.content, row_content);
-            } else {
-                let row = ChatMessageStored {
-                    id: mid,
-                    role: "tool".into(),
-                    content: row_content,
-                    thought: None,
-                    created_at: Utc::now(),
-                    is_error: false,
-                    attachments: None,
-                    marker: Some("tool_step".into()),
-                };
-                match anchor {
-                    Some(at) => {
-                        journal.insert(at + 1, row);
-                        anchor = Some(at + 1);
-                    }
-                    None => {
-                        journal.push(row);
-                        anchor = Some(journal.len() - 1);
-                    }
-                }
-            }
-        }
 
         // tool-call-16 upgraded from sparse to named read_file with input.
         let t16 = journal.iter().find(|m| m.id == "tool-call-16").unwrap();
@@ -2728,7 +2711,10 @@ mod tests {
             .starts_with("tool_step|completed|read_file|Read"));
         assert!(t16.content.contains("input:/Users/me/notes.md"));
         // call-17 keeps the rich label + command input.
-        let t17 = journal.iter().find(|m| m.id == "tool-call-17").unwrap();
+        let t17 = journal
+            .iter()
+            .find(|m| m.id == "tool-call-17::turn:u1")
+            .unwrap();
         assert!(t17
             .content
             .starts_with("tool_step|completed|run_terminal_command|Run Command"));
@@ -2737,7 +2723,10 @@ mod tests {
         let order: Vec<&str> = journal.iter().map(|m| m.id.as_str()).collect();
         let contents: Vec<&str> = journal.iter().map(|m| m.content.as_str()).collect();
         let i16 = order.iter().position(|x| *x == "tool-call-16").unwrap();
-        let i17 = order.iter().position(|x| *x == "tool-call-17").unwrap();
+        let i17 = order
+            .iter()
+            .position(|x| *x == "tool-call-17::turn:u1")
+            .unwrap();
         assert!(i16 < i17, "tools keep stream order: {order:?}");
         assert!(
             contents[i17 - 1].contains("正在构建信息图"),

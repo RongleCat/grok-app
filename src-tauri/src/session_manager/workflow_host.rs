@@ -200,7 +200,7 @@ impl SessionManager {
                     .unwrap_or_else(|| CUE_FALLBACK.to_string());
                 workflow_followup::arm(&s.app_session_id, &prompt_id);
                 let user_row = ChatMessageStored {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: turn_id.clone(),
                     role: "user".into(),
                     content,
                     thought: None,

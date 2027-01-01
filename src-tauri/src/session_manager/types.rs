@@ -1032,7 +1032,7 @@ pub(super) fn journal_host_tool_step(
 pub(super) struct PendingCompletedToolJournal {
     pub app_sid: String,
     pub tool_call_id: String,
-    pub mid: String,
+    pub turn_id: Option<String>,
     pub content: String,
     pub is_error: bool,
 }
@@ -1057,22 +1057,6 @@ static TOOL_JOURNAL_PERSIST_TEST_HOOK: parking_lot::Mutex<Option<ToolJournalPers
     parking_lot::Mutex::new(None);
 
 /// Disk RMW for a terminal tool_step row (live + background paths).
-pub(super) fn persist_completed_tool_journal(
-    app_sid: String,
-    tool_call_id: String,
-    mid: String,
-    content: String,
-    is_error: bool,
-) {
-    persist_completed_tool_journal_job(PendingCompletedToolJournal {
-        app_sid,
-        tool_call_id,
-        mid,
-        content,
-        is_error,
-    });
-}
-
 pub(super) fn persist_completed_tool_journal_job(job: PendingCompletedToolJournal) {
     #[cfg(test)]
     {
@@ -1080,35 +1064,10 @@ pub(super) fn persist_completed_tool_journal_job(job: PendingCompletedToolJourna
             hook(&job);
         }
     }
-    let PendingCompletedToolJournal {
-        app_sid,
-        tool_call_id,
-        mid,
-        content,
-        is_error,
-    } = job;
-    // Concurrent terminal updates must see each other's metadata. A load
-    // followed by append/save can replace a timed result with a sparse one.
-    if let Err(e) = store::update_messages(&app_sid, |msgs| {
-        if let Some(slot) = msgs.iter_mut().find(|m| m.id == mid) {
-            if !merge_tool_journal(&mut slot.content, content) {
-                return 0;
-            }
-            slot.marker = Some("tool_step".into());
-        } else {
-            msgs.push(ChatMessageStored {
-                id: mid,
-                role: "tool".into(),
-                content,
-                thought: None,
-                created_at: chrono::Utc::now(),
-                is_error,
-                attachments: None,
-                marker: Some("tool_step".into()),
-            });
-        }
-        1
-    }) {
+    let app_sid = job.app_sid.clone();
+    let tool_call_id = job.tool_call_id.clone();
+    // Merge against the latest journal under its write lock.
+    if let Err(e) = store::update_messages(&app_sid, |msgs| job.apply(msgs)) {
         tracing::error!(
             session = %app_sid,
             tool = %tool_call_id,
@@ -1120,15 +1079,7 @@ pub(super) fn persist_completed_tool_journal_job(job: PendingCompletedToolJourna
 /// Schedule completed-tool journal RMW off the caller thread (and off any
 /// session-map lock the caller just dropped).
 pub(super) fn schedule_completed_tool_journal_persist(job: PendingCompletedToolJournal) {
-    tauri::async_runtime::spawn_blocking(move || {
-        persist_completed_tool_journal(
-            job.app_sid,
-            job.tool_call_id,
-            job.mid,
-            job.content,
-            job.is_error,
-        );
-    });
+    tauri::async_runtime::spawn_blocking(move || persist_completed_tool_journal_job(job));
 }
 
 /// Test-only: invoke the persist hook without disk RMW.
@@ -2507,7 +2458,7 @@ mod background_tool_journal_lock_tests {
             PendingCompletedToolJournal {
                 app_sid: "bg-sid".into(),
                 tool_call_id: "t1".into(),
-                mid: "tool-t1".into(),
+                turn_id: Some("turn-1".into()),
                 content: "tool_step|completed|read|f".into(),
                 is_error: false,
             }

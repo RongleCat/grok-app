@@ -761,6 +761,7 @@ impl SessionManager {
                 let Some(ToolTurn { app_sid, turn_id }) = tool_target else {
                     return;
                 };
+                let transcript_id = transcript_tool_id(&tool_call_id, turn_id.as_deref());
                 let Some((project_path, (title2, kind2, name2, input2))) = self.with_tool_turn_mut(
                     &app_sid,
                     process_id,
@@ -859,7 +860,8 @@ impl SessionManager {
                             "messageId": mid,
                             "path": att.path,
                             "name": att.name,
-                            "toolCallId": tool_call_id,
+                            "toolCallId": transcript_id,
+                            "rawToolCallId": tool_call_id,
                             "kind": if is_video_fs_path(&att.path) { "video" } else { "image" },
                         }),
                     );
@@ -929,7 +931,8 @@ impl SessionManager {
                 }
                 let mut tool_payload = serde_json::json!({
                     "sessionId": app_sid,
-                    "toolCallId": tool_call_id,
+                    "toolCallId": transcript_id,
+                    "rawToolCallId": tool_call_id,
                     "title": live_title,
                     "kind": if kind_j.is_empty() { kind.clone() } else { kind_j.clone() },
                     "status": if status.is_empty() { "in_progress" } else { &status },
@@ -954,7 +957,7 @@ impl SessionManager {
                 } else {
                     status.as_str()
                 };
-                if matches!(st, "completed" | "failed" | "error" | "cancelled")
+                if crate::turn_complete::is_terminal_tool_status(st)
                     && !app_sid.is_empty()
                     && !tool_call_id.is_empty()
                 {
@@ -989,13 +992,12 @@ impl SessionManager {
                         content.push_str(&line);
                     }
                     append_tool_journal_output(&mut content, output.as_deref());
-                    let mid = format!("tool-{tool_call_id}");
-                    let is_error = matches!(st, "failed" | "error");
+                    let is_error = tool_journal::tool_failed(st);
                     // Disk RMW must not stall the ACP pump (later stream tokens).
                     schedule_completed_tool_journal_persist(PendingCompletedToolJournal {
                         app_sid: app_sid.clone(),
                         tool_call_id: tool_call_id.clone(),
-                        mid,
+                        turn_id,
                         content,
                         is_error,
                     });

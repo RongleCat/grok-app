@@ -13,9 +13,13 @@ fn reconcile_test_message(id: &str, role: &str, content: &str) -> ChatMessageSto
     }
 }
 
-fn reconcile_test_rows(rows: &[(&str, &str)]) -> Vec<(String, String, Option<String>)> {
+fn reconcile_test_rows(rows: &[(&str, &str)]) -> Vec<HistoryRow> {
     rows.iter()
-        .map(|(role, body)| (role.to_string(), body.to_string(), None))
+        .map(|(role, body)| HistoryRow {
+            role: role.to_string(),
+            content: body.to_string(),
+            ..Default::default()
+        })
         .collect()
 }
 
@@ -222,11 +226,12 @@ fn reconcile_accepts_bootstrapped_suffix_and_skips_stale_branch_tools() {
         reconcile_test_message("u2", "user", "current"),
     ];
     let mut rows = reconcile_test_rows(&[("user", "removed"), ("assistant", "stale")]);
-    rows.push((
-        "tool".into(),
-        "stale output".into(),
-        Some("stale-call".into()),
-    ));
+    rows.push(HistoryRow {
+        role: "tool".into(),
+        content: "stale output".into(),
+        tool_call_id: Some("stale-call".into()),
+        ..Default::default()
+    });
     rows.extend(reconcile_test_rows(&[
         ("user", "current"),
         ("assistant", "fresh"),
@@ -242,4 +247,71 @@ fn reconcile_accepts_bootstrapped_suffix_and_skips_stale_branch_tools() {
     );
     assert_eq!(journal.len(), 3);
     assert_eq!(journal[2].content, "fresh");
+}
+
+#[test]
+fn reused_tool_ids_match_their_prompt_inputs_and_failures_on_reload() {
+    let dir = std::env::temp_dir().join(format!("grok-tool-ids-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("chat_history.jsonl");
+    let updates = dir.join("updates.jsonl");
+    fs::write(
+        &history,
+        r#"{"type":"user","content":"gone"}
+{"type":"tool_result","tool_call_id":"call_3","content":"stale result"}
+{"type":"user","content":"first"}
+{"type":"tool_result","tool_call_id":"call_3","content":"permission denied"}
+{"type":"user","content":"second"}
+{"type":"tool_result","tool_call_id":"call_3","content":"file contains the text permission denied"}
+{"type":"tool_result","tool_call_id":"call_4","content":"error","is_error":true}
+"#,
+    )
+    .unwrap();
+    fs::write(&updates, r#"{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call_3","title":"write","rawInput":{"path":"gone.txt"}}}}
+{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call_3","title":"write","rawInput":{"path":"first.txt"}}}}
+{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"failed","_meta":{"toolNotRun":"rejected"}}}}
+{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call_3","title":"write","rawInput":{"path":"second.txt"}}}}
+{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"completed"}}}
+{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call_4","title":"write","rawInput":{"path":"third.txt"}}}}
+"#).unwrap();
+    let rows = parse_chat_history_rows(&history).unwrap();
+    let tools = load_tool_calls_from_updates(&updates, &dir.join("events.jsonl"));
+    fs::remove_dir_all(&dir).unwrap();
+    let mut journal = vec![
+        reconcile_test_message("first-id", "user", "first"),
+        reconcile_test_message("tool-call_3", "tool", "tool_step|completed|tool|tool"),
+        reconcile_test_message("second-id", "user", "second"),
+    ];
+    let fence = rewind_fence::RewindFence::default();
+    assert_eq!(
+        reconcile_history_rows(&mut journal, &rows, &tools, &fence),
+        3
+    );
+    assert_eq!(
+        reconcile_history_rows(&mut journal, &rows, &tools, &fence),
+        0
+    );
+    assert_eq!(journal.len(), 5);
+    assert_eq!(journal[1].id, "tool-call_3");
+    assert!(journal[1].is_error);
+    assert!(journal[1]
+        .content
+        .starts_with("tool_step|failed|write|write\ninput:first.txt"));
+    assert_eq!(journal[3].id, "tool-call_3::turn:second-id");
+    assert!(!journal[3].is_error);
+    assert!(journal[3]
+        .content
+        .starts_with("tool_step|completed|write|write\ninput:second.txt"));
+    assert!(journal[4].is_error);
+    assert!(journal[4]
+        .content
+        .starts_with("tool_step|failed|write|write\ninput:third.txt"));
+    assert!(journal.iter().all(|m| !m.content.contains("gone.txt")));
+
+    // A truncated update log must not attach another occurrence's path.
+    let mut truncated = tools;
+    truncated.get_mut("call_3").unwrap().pop();
+    let mut empty = vec![reconcile_test_message("second-id", "user", "second")];
+    reconcile_history_rows(&mut empty, &rows, &truncated, &fence);
+    assert!(!empty[1].content.contains("input:"));
 }

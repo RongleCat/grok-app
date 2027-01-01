@@ -21,7 +21,7 @@ fn failed_background_writes_preserve_the_reason_without_recording_regular_stdout
     let mut job = PendingCompletedToolJournal {
         app_sid: "session".into(),
         tool_call_id: "w".into(),
-        mid: "tool-w".into(),
+        turn_id: Some("turn-1".into()),
         content: "tool_step|failed|write|Write\ninput:test.txt".into(),
         is_error: true,
     };

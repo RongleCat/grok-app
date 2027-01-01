@@ -26,7 +26,14 @@ pub fn is_terminal_tool_status(status: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "completed" | "complete" | "failed" | "error" | "cancelled" | "canceled" | "rejected"
+        "completed"
+            | "complete"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "rejected"
+            | "denied"
     )
 }
 

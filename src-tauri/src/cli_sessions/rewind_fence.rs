@@ -95,7 +95,13 @@ impl RewindFence {
             return fence;
         };
         let mut users = 0u32;
-        for (role, body, tool_id) in rows {
+        for HistoryRow {
+            role,
+            content: body,
+            tool_call_id: tool_id,
+            ..
+        } in rows
+        {
             if role == "user" {
                 users = users.saturating_add(1);
                 if users > kept_prompts {

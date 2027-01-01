@@ -253,10 +253,7 @@ pub fn journal_tool_is_terminal(content: &str) -> bool {
         .strip_prefix("tool_step|")
         .and_then(|rest| rest.split('|').next())
         .unwrap_or("");
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "complete" | "failed" | "error" | "cancelled" | "canceled" | "rejected"
-    )
+    crate::turn_complete::is_terminal_tool_status(status)
 }
 
 #[cfg(test)]

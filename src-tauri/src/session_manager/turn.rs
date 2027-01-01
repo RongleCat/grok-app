@@ -239,7 +239,8 @@ impl SessionManager {
             // failed journal write must not leave the runtime in Streaming
             // with a prompt that cannot be reconstructed after reload.
             let user_row = ChatMessageStored {
-                id: Uuid::new_v4().to_string(),
+                // The same ID anchors asynchronous tool writes to this prompt.
+                id: turn_id.clone(),
                 role: "user".into(),
                 content: journal_content.clone(),
                 thought: None,

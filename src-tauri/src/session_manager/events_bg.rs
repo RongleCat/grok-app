@@ -435,10 +435,8 @@ impl SessionManager {
                         };
                         // Snapshot journal inputs only — disk RMW runs after
                         // `background` is released (same pattern as live path).
-                        let journal_job = if matches!(
-                            st.as_str(),
-                            "completed" | "failed" | "error" | "cancelled"
-                        ) && !tool_call_id.is_empty()
+                        let journal_job = if crate::turn_complete::is_terminal_tool_status(&st)
+                            && !tool_call_id.is_empty()
                         {
                             let title_line = tool_journal_one_line(&live_title, 240);
                             let mut content = format!("tool_step|{st}|{kind_store}|{title_line}");
@@ -463,9 +461,9 @@ impl SessionManager {
                             Some(PendingCompletedToolJournal {
                                 app_sid: s.app_session_id.clone(),
                                 tool_call_id: tool_call_id.clone(),
-                                mid: format!("tool-{tool_call_id}"),
+                                turn_id: turn_id.clone(),
                                 content,
-                                is_error: matches!(st.as_str(), "failed" | "error"),
+                                is_error: tool_journal::tool_failed(&st),
                             })
                         } else {
                             None
@@ -514,7 +512,8 @@ impl SessionManager {
                 let (before_snip, after_snip) = extract_tool_content_snippets(&raw);
                 let mut tool_payload = serde_json::json!({
                     "sessionId": app_sid,
-                    "toolCallId": tool_call_id,
+                    "toolCallId": transcript_tool_id(&tool_call_id, turn_id.as_deref()),
+                    "rawToolCallId": tool_call_id,
                     "title": live_title,
                     "kind": if kind_j.is_empty() { kind.clone() } else { kind_j },
                     "status": st,

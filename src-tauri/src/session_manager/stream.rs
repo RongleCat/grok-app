@@ -1,6 +1,5 @@
 //! Stream emit coalesce, journal flush, tool open-set, interjection helpers.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,8 +49,7 @@ use crate::stream_emit::{
     BACKGROUND_STREAM_EMIT_MS, DEFAULT_STREAM_EMIT_MAX_CHARS, DEFAULT_STREAM_EMIT_MS,
 };
 use crate::stream_stall::{
-    journal_tool_is_terminal, normalize_stream_stall_seconds, should_prune_open_tool_id,
-    stream_stall_message, StallTier,
+    normalize_stream_stall_seconds, should_prune_open_tool_id, stream_stall_message, StallTier,
 };
 use crate::tool_heartbeat::should_emit_tool_heartbeat;
 use crate::turn_complete::{
@@ -644,23 +642,6 @@ impl SessionManager {
         }
     }
 
-    /// Tool call ids that already have a terminal journal row (`tool-{id}`).
-    pub(super) fn journal_terminal_tool_ids(app_session_id: &str) -> HashSet<String> {
-        let mut out = HashSet::new();
-        for m in store::load_messages(app_session_id) {
-            if m.role != "tool" {
-                continue;
-            }
-            let Some(call_id) = m.id.strip_prefix("tool-") else {
-                continue;
-            };
-            if journal_tool_is_terminal(&m.content) {
-                out.insert(call_id.to_string());
-            }
-        }
-        out
-    }
-
     /// True when the journal has a non-empty, non-error assistant body (any turn).
     /// Used only as a silent heal signal when Host is stuck Streaming after work finished.
     #[allow(dead_code)]
@@ -676,7 +657,10 @@ impl SessionManager {
         if s.open_tool_ids.is_empty() {
             return 0;
         }
-        let terminal = Self::journal_terminal_tool_ids(&s.app_session_id);
+        let terminal = tool_journal::terminal_tool_ids(
+            &store::load_messages(&s.app_session_id),
+            s.active_turn_id.as_deref(),
+        );
         let mut drop_ids: Vec<String> = Vec::new();
         for id in s.open_tool_ids.iter() {
             let last = s

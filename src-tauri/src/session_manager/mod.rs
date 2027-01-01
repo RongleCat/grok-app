@@ -30,6 +30,7 @@ mod journal;
 mod post_turn_reconcile;
 mod process;
 mod stream;
+mod tool_journal;
 mod turn;
 mod types;
 mod watchdog;
@@ -65,12 +66,13 @@ use parking_lot::Mutex;
 
 use crate::session_fsm::SessionState;
 
+pub(crate) use tool_journal::{merge_tool_result, transcript_tool_id};
 use types::*;
 
 pub(crate) use types::{
-    extract_tool_input, merge_tool_journal, ExternalSessionSignals, RewindExecuteResult,
-    RewindPointDto, SessionSnapshot, StopReport, UiAskUserRequest, UiPermissionRequest,
-    TOOL_OUTPUT_MAX_PUB, TOOL_OUTPUT_SENTINEL,
+    extract_tool_input, ExternalSessionSignals, RewindExecuteResult, RewindPointDto,
+    SessionSnapshot, StopReport, UiAskUserRequest, UiPermissionRequest, TOOL_OUTPUT_MAX_PUB,
+    TOOL_OUTPUT_SENTINEL,
 };
 
 pub struct SessionManager {
