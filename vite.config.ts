@@ -75,30 +75,36 @@ function katexWoff2Only(): Plugin {
 // CMaps + JPEG 2000 decoder for the PDF preview, see src/lib/pdfjsAssets.ts.
 function pdfjsAssets(): Plugin {
   const pkg = path.join(root, "node_modules/pdfjs-dist");
+  const files = new Set(
+    ["cmaps", "wasm"].flatMap((dir) =>
+      readdirSync(path.join(pkg, dir)).map((name) => `${dir}/${name}`),
+    ).filter(isPdfjsAsset),
+  );
   return {
     name: "pdfjs-assets",
     configureServer(server) {
-      server.middlewares.use(`/${PDFJS_ASSETS_DIR}`, (req, res, next) => {
+      server.middlewares.use(`/${PDFJS_ASSETS_DIR}`, (req, res) => {
         const file = (req.url ?? "").replace(/^\/|\?.*$/g, "");
-        if (!isPdfjsAsset(file)) return next();
+        if (!files.has(file)) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
         res.setHeader(
           "Content-Type",
-          file.endsWith(".js") ? "text/javascript" : "application/octet-stream",
+          file.endsWith(".js") ? "text/javascript"
+            : file.endsWith(".wasm") ? "application/wasm" : "application/octet-stream",
         );
         res.end(readFileSync(path.join(pkg, file)));
       });
     },
     generateBundle() {
-      for (const dir of ["cmaps", "wasm"]) {
-        for (const name of readdirSync(path.join(pkg, dir))) {
-          const file = `${dir}/${name}`;
-          if (!isPdfjsAsset(file)) continue;
-          this.emitFile({
-            type: "asset",
-            fileName: `${PDFJS_ASSETS_DIR}/${file}`,
-            source: readFileSync(path.join(pkg, file)),
-          });
-        }
+      for (const file of files) {
+        this.emitFile({
+          type: "asset",
+          fileName: `${PDFJS_ASSETS_DIR}/${file}`,
+          source: readFileSync(path.join(pkg, file)),
+        });
       }
     },
   };
