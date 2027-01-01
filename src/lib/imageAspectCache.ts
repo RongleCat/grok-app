@@ -5,6 +5,7 @@
  */
 
 import { isFusedQueryKeyPath } from "@/lib/pathNormalize";
+import { cacheableImageRef } from "@/lib/imageRefCache";
 
 export const IMAGE_ASPECT_CACHE_STORAGE_KEY = "grok.imageAspectCache.v1";
 /** Cap both memory and disk entries, including aliases, by last write. */
@@ -27,17 +28,12 @@ function defaultStorage(): ImageAspectStorage {
   return { getItem: () => null, setItem: () => {} };
 }
 
-// An inline source can be the whole image. Blob URLs are document-local.
-function transientSource(value: string): boolean {
-  return /^\s*(?:data|blob):/i.test(value);
-}
-
 /** True when token looks like a local absolute filesystem path. */
 export function isLocalFsCacheKey(s: string): boolean {
   const t = s.trim();
   if (!t) return false;
   if (/^https?:\/\//i.test(t)) return false;
-  if (transientSource(t)) return false;
+  if (!cacheableImageRef(t)) return false;
   if (t.startsWith("asset:") || t.includes("asset.localhost")) return false;
   if (t.startsWith("media:") || t.includes("media.localhost")) return false;
   if (isFusedQueryKeyPath(t)) return false;
@@ -53,8 +49,8 @@ export function imageAspectCacheKey(src: string, path?: string): string {
   if (p && isLocalFsCacheKey(p)) return normalizeFsKey(p);
 
   const s = (src || "").trim();
-  if (!s) return transientSource(p) ? "" : p;
-  if (transientSource(s)) return "";
+  if (!s) return cacheableImageRef(p) ? p : "";
+  if (!cacheableImageRef(s)) return "";
 
   if (isLocalFsCacheKey(s)) return normalizeFsKey(s);
 
@@ -134,7 +130,7 @@ function hydrate(storage: ImageAspectStorage = defaultStorage()): void {
     // when migrating an oversized cache or several writes share a timestamp.
     const rows = Object.entries(parsed.e)
       .filter(([k, ent]) =>
-        k && !transientSource(k) && ent && Number.isFinite(ent.ar) && ent.ar > 0,
+        k && cacheableImageRef(k) && ent && Number.isFinite(ent.ar) && ent.ar > 0,
       )
       .sort(([, a], [, b]) => (b.ts || 0) - (a.ts || 0))
       .slice(0, IMAGE_ASPECT_CACHE_MAX);
@@ -185,7 +181,7 @@ export function getImageAspect(
   // Fallback: raw path / src keys written by older sessions, then basename
   // so tick citations reserve the same card box before abs-path resolve.
   for (const k of [path, src]) {
-    if (!k || transientSource(k)) continue;
+    if (!k || !cacheableImageRef(k)) continue;
     const hit =
       memory.get(k) ??
       memory.get(normalizeFsKey(k)) ??
@@ -207,7 +203,7 @@ export function setImageAspect(
 ): void {
   if (!(ar > 0) || !Number.isFinite(ar)) return;
   // Without a path, ImageUi's extra basename can itself be base64 content.
-  if (transientSource(src) && (!path || transientSource(path))) return;
+  if (!cacheableImageRef(src) && (!path || !cacheableImageRef(path))) return;
   hydrate(storage);
   const ts = Date.now();
   const ent: DiskEntry = { ar, ts };
@@ -217,18 +213,19 @@ export function setImageAspect(
   if (path && isLocalFsCacheKey(path)) keys.add(normalizeFsKey(path));
   if (src && isLocalFsCacheKey(src)) keys.add(normalizeFsKey(src));
   for (const k of extraKeys) {
-    if (!k || transientSource(k)) continue;
+    if (!k || !cacheableImageRef(k)) continue;
     if (isLocalFsCacheKey(k)) keys.add(normalizeFsKey(k));
     else keys.add(imageAspectCacheKey(k));
     const bn = imageAspectBasenameKey(k);
     if (bn) keys.add(bn);
   }
   for (const raw of [path, src]) {
-    const bn = raw && !transientSource(raw) ? imageAspectBasenameKey(raw) : "";
+    const bn = raw && cacheableImageRef(raw) ? imageAspectBasenameKey(raw) : "";
     if (bn) keys.add(bn);
   }
   if (keys.size === 0) return;
   for (const k of keys) {
+    if (!k || !cacheableImageRef(k)) continue;
     // Continuous decoding can keep postponing the debounced disk flush.
     memory.delete(k);
     memory.set(k, ent);

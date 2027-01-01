@@ -10,6 +10,7 @@ import {
   setImageAspect,
   type ImageAspectStorage,
 } from "./imageAspectCache";
+import { IMAGE_REF_MAX_LENGTH } from "./imageRefCache";
 
 function memStorage(): ImageAspectStorage & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -66,6 +67,18 @@ describe("imageAspectCacheKey", () => {
 });
 
 describe("get/setImageAspect", () => {
+  it("skips oversized aliases on write and when loading an old cache", () => {
+    const storage = memStorage();
+    const long = "/tmp/" + "x".repeat(IMAGE_REF_MAX_LENGTH) + ".jpg";
+    storage.setItem(IMAGE_ASPECT_CACHE_STORAGE_KEY, JSON.stringify({
+      v: 1, e: { [long]: { ar: 3, ts: 2 } },
+    }));
+    setImageAspect(long, "/tmp/card.jpg", 2, [long], storage);
+    flushImageAspectCache(storage);
+    expect(getImageAspect("/tmp/card.jpg", undefined, storage)).toBe(2);
+    expect(storage.getItem(IMAGE_ASPECT_CACHE_STORAGE_KEY)).not.toContain("x".repeat(100));
+  });
+
   it("keeps inline image bytes out of cache keys and still caches a stable path", () => {
     const s = memStorage();
     const data = "data:image/png;base64,QUJDRA==";

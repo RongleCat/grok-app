@@ -16,6 +16,7 @@ import {
 } from "@/lib/imageSrc";
 import { isFusedQueryKeyPath } from "@/lib/pathNormalize";
 import { setImageAspect } from "@/lib/imageAspectCache";
+import { cacheableImageRef, IMAGE_REF_CACHE_MAX_KEYS, ImageRefCache } from "@/lib/imageRefCache";
 
 export type ThumbResolve = {
   /** src for <img> in chat card (thumb or fallback original). */
@@ -28,12 +29,16 @@ export type ThumbResolve = {
 };
 
 /** Session memory: original path/url → displaySrc (loopback to thumb file). */
-const displayCache = new Map<string, ThumbResolve>();
+const displayCache = new ImageRefCache<ThumbResolve>((r) => [r.displaySrc, r.fullKey]);
+const pending = new Map<string, Promise<ThumbResolve | null>>();
 
 // A media server restart (new port/token) invalidates every cached loopback
 // URL — drop them so the next remount re-resolves with the live endpoint.
-onMediaEndpointChange(() => {
+onMediaEndpointChange((previous) => {
   displayCache.clear();
+  // Cold boot resolves the endpoint *inside* our first thumbnail request.
+  // Only replacing or retiring an existing endpoint invalidates that work.
+  if (previous) pending.clear();
 });
 
 function isHttpUrl(s: string): boolean {
@@ -63,7 +68,8 @@ export function canUseImageThumb(src: string, path?: string): boolean {
 function cacheKey(src: string, path?: string): string {
   const p = (path || "").trim();
   if (p && isLocalAbs(p)) return p.replace(/\\/g, "/");
-  return (src || "").trim();
+  const s = (src || "").trim();
+  return isLocalAbs(s) ? s.replace(/\\/g, "/") : s;
 }
 
 /** Sync lookup of the session thumb cache — remounts must first-paint this. */
@@ -128,114 +134,107 @@ export async function resolveChatImageThumb(
 
   const hit = displayCache.get(key);
   if (hit) return hit;
+  const inflight = pending.get(key);
+  if (inflight) return inflight;
+
+  // The cards in a large virtual list can remount before the Host finishes.
+  // Share a single lookup, including the grant retry, across all consumers.
+  // Oversized references and overflow still render, without retaining them.
+  if (
+    !cacheableImageRef(src) ||
+    (path && !cacheableImageRef(path)) ||
+    pending.size >= IMAGE_REF_CACHE_MAX_KEYS
+  ) {
+    return loadThumbnail(src, path, () => true);
+  }
+  const current = (): boolean => pending.get(key) === request;
+  const request = loadThumbnail(src, path, current)
+    .then((result) => {
+      if (!current() || !result) return null;
+      if (result.width > 0 && result.height > 0) {
+        setImageAspect(src, path, result.width / result.height, [path || "", key]);
+      }
+      return displayCache.set(key, result);
+    })
+    .finally(() => {
+      if (current()) pending.delete(key);
+    });
+  pending.set(key, request);
+  return request;
+}
+
+async function loadThumbnail(
+  src: string,
+  path: string | undefined,
+  current: () => boolean,
+): Promise<ThumbResolve | null> {
+  const fullKey = path || src;
+  const original = (url: string | null): ThumbResolve | null =>
+    url ? { displaySrc: url, fullKey, width: 0, height: 0, fromCache: false } : null;
 
   // Thumb materialization is desktop Host only (not phone mirror).
   if (!api.isDesktopHost()) {
-    const url =
-      (isViewableSrc(src) ? src : null) || (await resolveImageSrc(src));
-    if (!url) return null;
-    const r: ThumbResolve = {
-      displaySrc: url,
-      fullKey: path || src,
-      width: 0,
-      height: 0,
-      fromCache: false,
-    };
-    displayCache.set(key, r);
-    return r;
+    return original(isViewableSrc(src) ? src : await resolveImageSrc(src));
   }
+  if (!canUseImageThumb(src, path)) return original(await resolveImageSrc(fullKey));
 
-  if (!canUseImageThumb(src, path)) {
-    const url = await resolveImageSrc(path || src);
-    if (!url) return null;
-    const r: ThumbResolve = {
-      displaySrc: url,
-      fullKey: path || src,
-      width: 0,
-      height: 0,
-      fromCache: false,
-    };
-    displayCache.set(key, r);
-    return r;
-  }
-
-  const target =
-    path && isLocalAbs(path)
-      ? path
-      : isLocalAbs(src)
-        ? src
-        : src.trim();
-
+  const target = path && isLocalAbs(path) ? path : src.trim();
   try {
     await ensureMediaEndpoint();
+    if (!current()) return null;
     let thumb: api.ImageThumbResult | null = null;
     try {
       thumb = await api.mediaImageThumb(target);
     } catch {
-      // Reopen race: history paints before openSession's paths_classify grants
-      // land, so Downloads / Desktop media 403 on the first paint. Re-classify
-      // (force-grant) once, then retry the thumb materialization.
-      try {
-        await api.pathsClassify([target]);
-      } catch {
-        /* classify failure is not fatal — fall through to full resolve */
+      // History can paint before paths_classify grants have arrived.
+      // Keep the single retry, but never pass remote URLs to filesystem IPC.
+      if (!current()) return null;
+      if (isLocalAbs(target)) {
+        await api.pathsClassify([target]).catch(() => null);
+        if (!current()) return null;
       }
       thumb = await api.mediaImageThumb(target).catch(() => null);
     }
+    if (!current()) return null;
     if (thumb?.thumbPath) {
       let display =
         localPathToMediaHttpUrl(thumb.thumbPath) ||
         (await resolveImageSrc(thumb.thumbPath));
-      if (!display) {
+      if (!display && current()) {
         // Endpoint race — retry once.
         await ensureMediaEndpoint();
+        if (!current()) return null;
         display =
           localPathToMediaHttpUrl(thumb.thumbPath) ||
           (await resolveImageSrc(thumb.thumbPath));
       }
       if (display) {
-        if (thumb.width > 0 && thumb.height > 0) {
-          setImageAspect(src, path, thumb.width / thumb.height, [
-            path || "",
-            target,
-          ]);
-        }
-        const r: ThumbResolve = {
+        return {
           displaySrc: display,
-          fullKey: path || src,
+          fullKey,
           width: thumb.width || 0,
           height: thumb.height || 0,
           fromCache: !!thumb.fromCache,
         };
-        displayCache.set(key, r);
-        return r;
       }
     }
   } catch {
     /* fall through to full resolve */
   }
 
-  const url = await resolveImageSrc(path && isLocalAbs(path) ? path : src);
-  if (!url) return null;
-  const r: ThumbResolve = {
-    displaySrc: url,
-    fullKey: path || src,
-    width: 0,
-    height: 0,
-    fromCache: false,
-  };
-  displayCache.set(key, r);
-  return r;
+  return current() ? original(await resolveImageSrc(target)) : null;
 }
 
-/** Drop a sticky thumb miss so a later retry can rematerialize. */
+/** A late result must neither repopulate the cache nor drop a newer retry. */
 export function invalidateChatImageThumb(src: string, path?: string): void {
   const key = cacheKey(src, path);
-  if (key) displayCache.delete(key);
+  pending.delete(key);
+  displayCache.delete(key);
 }
 
 /** Test helper. */
 export function clearChatImageThumbClientCache(): void {
+  pending.clear();
   displayCache.clear();
 }
 

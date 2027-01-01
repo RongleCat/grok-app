@@ -177,13 +177,9 @@ fn read_source_dims_sidecar(thumb: &Path) -> Option<(u32, u32)> {
     }
 }
 
-/// Header-only dimensions from a cached JPEG thumb (old cache without sidecar).
-/// Never opens the original file.
-fn thumb_header_dims(thumb: &Path) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::open(thumb)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
+/// Header-only dimensions for a small original or an older cached JPEG.
+fn image_header_dims(path: &Path) -> Option<(u32, u32)> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let (w, h) = reader.into_dimensions().ok()?;
     if w > 0 && h > 0 {
         Some((w, h))
@@ -194,7 +190,7 @@ fn thumb_header_dims(thumb: &Path) -> Option<(u32, u32)> {
 
 fn cached_thumb_dims(thumb: &Path) -> (u32, u32) {
     read_source_dims_sidecar(thumb)
-        .or_else(|| thumb_header_dims(thumb))
+        .or_else(|| image_header_dims(thumb))
         .unwrap_or((0, 0))
 }
 
@@ -290,12 +286,9 @@ pub fn ensure_local_image_thumb(path: &str) -> Result<ImageThumbResult, String> 
     let (mtime, size) = file_meta(&canonical)?;
     // Very small local files: serve original (grant + path) without re-encode.
     if size > 0 && size <= SKIP_IF_SMALLER_THAN {
-        // Still try to read dims for aspect cache.
-        let (w, h) = fs::read(&canonical)
-            .ok()
-            .and_then(|b| decode_image_bytes(&b).ok())
-            .map(|im| (im.width(), im.height()))
-            .unwrap_or((0, 0));
+        // Small on disk can still mean millions of pixels. The WebView will
+        // decode this original itself, so the Host needs only its dimensions.
+        let (w, h) = image_header_dims(&canonical).unwrap_or((0, 0));
         path_scope::grant_path(&canonical);
         return Ok(ImageThumbResult {
             thumb_path: canonical.to_string_lossy().to_string(),
@@ -711,6 +704,30 @@ mod tests {
             None => std::env::remove_var("GROK_APP_HOME"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_original_reads_dimensions_without_decoding_pixels() {
+        let _scope = crate::path_scope::TEST_LOCK.blocking_lock();
+        let _home = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let src = std::env::temp_dir().join(format!("grok-img-{}.png", uuid::Uuid::new_v4()));
+        let mut png = Vec::new();
+        DynamicImage::new_rgb8(320, 160)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        // A valid header followed by incomplete pixels distinguishes this
+        // fast path from a full decode that happens to return the same size.
+        let data = png.windows(4).position(|w| w == b"IDAT").unwrap();
+        png.truncate(data + 4);
+        assert!(decode_image_bytes(&png).is_err());
+        fs::write(&src, png).unwrap();
+        let result = ensure_local_image_thumb(&src.to_string_lossy());
+        let _ = fs::remove_file(&src);
+        let thumb = result.unwrap();
+        assert!(thumb.is_original);
+        assert_eq!((thumb.width, thumb.height), (320, 160));
     }
 
     #[test]

@@ -5,6 +5,7 @@ import {
   canUseImageThumb,
   chatCardFirstPaintSrc,
   getThumbCacheEndpoint,
+  invalidateChatImageThumb,
   nextChatCardDisplaySrc,
   peekChatImageThumb,
   resolveChatImageThumb,
@@ -14,9 +15,12 @@ import {
   resetMediaEndpointForTests,
   setMediaEndpoint,
 } from "./imageSrc";
+import { getImageAspect, resetImageAspectCacheForTests } from "./imageAspectCache";
+import { IMAGE_REF_CACHE_MAX_KEYS, IMAGE_REF_MAX_LENGTH } from "./imageRefCache";
 
 afterEach(() => {
   clearChatImageThumbClientCache();
+  resetImageAspectCacheForTests();
   resetMediaEndpointForTests();
   vi.restoreAllMocks();
 });
@@ -179,6 +183,7 @@ describe("chatCardFirstPaintSrc — empty cache vs remount (#675)", () => {
 
 describe("resolveChatImageThumb — endpoint change drops stale loopback URLs", () => {
   it("clears cached displaySrc when the media endpoint changes", async () => {
+    vi.spyOn(api, "isDesktopHost").mockReturnValue(true);
     setMediaEndpoint({ baseUrl: "http://127.0.0.1:1", token: "old" });
     expect(getThumbCacheEndpoint()).toBe("http://127.0.0.1:1?t=old");
 
@@ -200,5 +205,90 @@ describe("resolveChatImageThumb — endpoint change drops stale loopback URLs", 
     const second = await resolveChatImageThumb("/Users/me/a.png");
     expect(second?.displaySrc).toContain("127.0.0.1:2");
     expect(second?.displaySrc).toContain("t=new");
+  });
+});
+
+describe("thumbnail lifetime across virtual list remounts", () => {
+  const endpoint = { baseUrl: "http://127.0.0.1:9", token: "test" };
+  const thumb = {
+    thumbPath: "/tmp/thumb.jpg", width: 320, height: 160,
+    fromCache: false, isOriginal: false,
+  };
+
+  it("shares one materialization and one grant retry during cold boot", async () => {
+    vi.spyOn(api, "isDesktopHost").mockReturnValue(true);
+    const grant = vi.spyOn(api, "pathsClassify").mockResolvedValue([]);
+    const load = vi.spyOn(api, "mediaImageThumb")
+      .mockRejectedValueOnce(new Error("path not yet granted"))
+      .mockResolvedValue(thumb);
+    const requests = Array.from({ length: 100 }, (_, i) =>
+      resolveChatImageThumb(i % 2 ? "C:/project/image.png" : "C:\\project\\image.png"),
+    );
+    setMediaEndpoint(endpoint);
+    const results = await Promise.all(requests);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(grant).toHaveBeenCalledTimes(1);
+    expect(results.every((r) => r?.displaySrc === localPathToMediaHttpUrl(thumb.thumbPath))).toBe(true);
+    expect(peekChatImageThumb("C:/project/image.png")).toEqual(results[0]);
+  });
+
+  it.each(["invalidate", "restart"])("discards an old result without losing its retry after %s", async (action) => {
+    setMediaEndpoint(endpoint);
+    vi.spyOn(api, "isDesktopHost").mockReturnValue(true);
+    const path = "/tmp/retry.png";
+    let first!: (result: api.ImageThumbResult) => void;
+    let second!: (result: api.ImageThumbResult) => void;
+    const load = vi.spyOn(api, "mediaImageThumb")
+      .mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { second = resolve; }));
+    const stale = resolveChatImageThumb(path);
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    if (action === "invalidate") invalidateChatImageThumb(path);
+    else setMediaEndpoint({ ...endpoint, token: "new" });
+    const fresh = resolveChatImageThumb(path);
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    first({ ...thumb, width: 480, thumbPath: "/tmp/old.jpg" });
+    expect(await stale).toBeNull();
+    expect(peekChatImageThumb(path)).toBeNull();
+    expect(getImageAspect(path)).toBeNull();
+    const joined = resolveChatImageThumb(path);
+    second(thumb);
+    const result = await fresh;
+    expect(await joined).toEqual(result);
+    expect(result?.displaySrc).toBe(localPathToMediaHttpUrl(thumb.thumbPath));
+    expect(getImageAspect(path)).toBe(2);
+    expect(peekChatImageThumb(path)).toEqual(result);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start an abandoned retry when a grant arrives late", async () => {
+    setMediaEndpoint(endpoint);
+    vi.spyOn(api, "isDesktopHost").mockReturnValue(true);
+    let finish!: () => void;
+    const grant = vi.spyOn(api, "pathsClassify").mockImplementation(() =>
+      new Promise((resolve) => { finish = () => resolve([]); }),
+    );
+    const load = vi.spyOn(api, "mediaImageThumb").mockRejectedValue(new Error("pending"));
+    const stale = resolveChatImageThumb("/tmp/a.png");
+    await vi.waitFor(() => expect(grant).toHaveBeenCalledOnce());
+    invalidateChatImageThumb("/tmp/a.png");
+    finish();
+    expect(await stale).toBeNull();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts cold images and displays transient or oversized sources without caching them", async () => {
+    vi.spyOn(api, "isDesktopHost").mockReturnValue(false);
+    const key = (i: number) => "https://example.test/" + i;
+    for (let i = 0; i < IMAGE_REF_CACHE_MAX_KEYS; i++) await resolveChatImageThumb(key(i));
+    expect(peekChatImageThumb(key(0))).toBeTruthy();
+    await resolveChatImageThumb(key(IMAGE_REF_CACHE_MAX_KEYS));
+    expect(peekChatImageThumb(key(1))).toBeNull();
+    for (const ref of ["data:image/png;base64,AA", "blob:local", key(1) + "x".repeat(IMAGE_REF_MAX_LENGTH)]) {
+      expect((await resolveChatImageThumb(ref))?.displaySrc).toBe(ref);
+      expect(peekChatImageThumb(ref)).toBeNull();
+    }
+    expect(peekChatImageThumb(key(0))).toBeTruthy();
+    expect(peekChatImageThumb(key(2))).toBeTruthy();
   });
 });

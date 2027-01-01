@@ -15,6 +15,7 @@
 
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { isTauri } from "@/lib/api";
+import { ImageRefCache } from "@/lib/imageRefCache";
 import {
   isFusedQueryKeyPath,
   isRealLocalAbsolutePath,
@@ -23,7 +24,7 @@ import {
 } from "@/lib/pathNormalize";
 
 /** Cache path → viewable URL (or null on hard failure). */
-const resolveCache = new Map<string, string | null>();
+const resolveCache = new ImageRefCache<string | null>((url) => url ? [url] : []);
 
 export type MediaServerEndpoint = {
   baseUrl: string;
@@ -37,7 +38,7 @@ let mediaEndpointPromise: Promise<MediaServerEndpoint | null> | null = null;
  * External caches (chat thumb displayCache, aspect cache) register here so a
  * media endpoint change (new port/token) drops stale loopback URLs.
  */
-type EndpointChangeListener = () => void;
+type EndpointChangeListener = (previous: MediaServerEndpoint | null) => void;
 const endpointChangeListeners = new Set<EndpointChangeListener>();
 
 /** Subscribe to media endpoint changes (returns unsubscribe). */
@@ -143,6 +144,7 @@ export function isMediaEndpointReady(): boolean {
  * (chat thumb displayCache) when the endpoint actually changed.
  */
 export function setMediaEndpoint(ep: MediaServerEndpoint | null): void {
+  const previous = mediaEndpoint;
   const changed =
     !!mediaEndpoint !== !!ep ||
     (mediaEndpoint && ep &&
@@ -152,7 +154,7 @@ export function setMediaEndpoint(ep: MediaServerEndpoint | null): void {
   if (changed) {
     for (const fn of endpointChangeListeners) {
       try {
-        fn();
+        fn(previous);
       } catch {
         /* listener errors must not break endpoint setup */
       }
@@ -202,63 +204,39 @@ export async function ensureMediaEndpoint(): Promise<MediaServerEndpoint | null>
 export function resolveImageSrcSync(pathOrUrl: string): string | null {
   const input = pathOrUrl.trim();
   if (!input) return null;
+  // Already-viewable URLs can contain an entire image. Returning them is
+  // cheaper than retaining a second reference in a process-lifetime cache.
+  if (isViewableSrc(input)) return normalizeMediaRef(input);
+  const hit = resolveCache.get(input);
+  if (hit !== undefined) return hit;
 
   const normalized = normalizeMediaRef(input);
-  if (normalized == null) {
-    // Placeholder / rejected ref (incl. fused `t:/Users/…` query keys) —
-    // cache under original key so we do not retry.
-    resolveCache.set(input, null);
-    return null;
-  }
-  if (isViewableSrc(normalized)) {
-    resolveCache.set(input, normalized);
-    return normalized;
-  }
-
-  if (resolveCache.has(input)) {
-    return resolveCache.get(input) ?? null;
-  }
+  if (normalized == null) return resolveCache.set(input, null);
+  if (isViewableSrc(normalized)) return normalized;
 
   // Ellipsis-truncated paths need host smart-open first.
   if (
     normalized.startsWith("...") ||
     normalized.startsWith("…") ||
-    normalized.includes("/.../")
+    normalized.includes("/.../") ||
+    !looksAbsoluteFsPath(normalized)
   ) {
-    resolveCache.set(input, null);
-    return null;
-  }
-
-  if (!looksAbsoluteFsPath(normalized)) {
-    resolveCache.set(input, null);
-    return null;
+    return resolveCache.set(input, null);
   }
 
   // Preferred: loopback HTTP (token + path_scope on Host).
   const httpUrl = localPathToMediaHttpUrl(normalized);
-  if (httpUrl) {
-    resolveCache.set(input, httpUrl);
-    return httpUrl;
-  }
-
-  if (!isTauri()) {
-    resolveCache.set(input, null);
-    return null;
-  }
+  if (httpUrl) return resolveCache.set(input, httpUrl);
+  if (!isTauri()) return resolveCache.set(input, null);
 
   // Cold-start fallback: custom media:// until ensureMediaEndpoint() finishes.
   try {
-    const url = convertFileSrc(normalized, "media");
-    resolveCache.set(input, url);
-    return url;
+    return resolveCache.set(input, convertFileSrc(normalized, "media"));
   } catch {
     try {
-      const url = convertFileSrc(normalized);
-      resolveCache.set(input, url);
-      return url;
+      return resolveCache.set(input, convertFileSrc(normalized));
     } catch {
-      resolveCache.set(input, null);
-      return null;
+      return resolveCache.set(input, null);
     }
   }
 }

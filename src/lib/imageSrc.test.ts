@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { IMAGE_REF_CACHE_MAX_CHARS, IMAGE_REF_MAX_LENGTH } from "./imageRefCache";
 import {
   clearImageSrcCache,
+  invalidateImageSrc,
   isMediaEndpointReady,
   isViewableSrc,
   localPathToMediaHttpUrl,
@@ -118,8 +120,29 @@ describe("onMediaEndpointChange", () => {
 
 describe("resolveImageSrcSync", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     clearImageSrcCache();
     resetMediaEndpointForTests();
+  });
+
+  it("accounts for resolved URL lengths and reclaims the character budget on invalidation", () => {
+    const key = (i: number) => "/tmp/card-" + String(i).padStart(4, "0") + ".jpg";
+    const value = "media://".padEnd(IMAGE_REF_MAX_LENGTH, "x");
+    const convert = vi.fn(() => value);
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { convertFileSrc: convert } });
+    const count = Math.floor(IMAGE_REF_CACHE_MAX_CHARS / (key(0).length + value.length));
+    for (let i = 0; i < count; i++) resolveImageSrcSync(key(i));
+    invalidateImageSrc(key(1));
+    resolveImageSrcSync(key(count));
+    resolveImageSrcSync(key(0));
+    expect(convert).toHaveBeenCalledTimes(count + 1);
+    resolveImageSrcSync(key(count + 1));
+    resolveImageSrcSync(key(2));
+    expect(convert).toHaveBeenCalledTimes(count + 3);
+    convert.mockReturnValue(value + "x");
+    expect(resolveImageSrcSync("/tmp/long.jpg")).toBe(value + "x");
+    resolveImageSrcSync("/tmp/long.jpg");
+    expect(convert).toHaveBeenCalledTimes(count + 5);
   });
 
   it("passes through already-viewable URLs without caching side effects", () => {
