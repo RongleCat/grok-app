@@ -10,6 +10,30 @@ use crate::store_lock::with_exclusive_lock;
 
 const QUEUE_CAP: usize = 200;
 
+// drain_lock serializes dispatch, but GET remains available throughout.
+// Bridge the interval after removal from disk and before a live turn owns it.
+// Keep the session ID only. Dropping a cancelled drain clears the marker.
+static HANDOFF: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+pub(super) struct QueueHandoff;
+
+impl QueueHandoff {
+    pub(super) fn start(session_id: &str) -> Self {
+        *HANDOFF.lock() = Some(session_id.to_owned());
+        Self
+    }
+
+    pub(super) fn active(session_id: &str) -> bool {
+        HANDOFF.lock().as_deref() == Some(session_id)
+    }
+}
+
+impl Drop for QueueHandoff {
+    fn drop(&mut self) {
+        *HANDOFF.lock() = None;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct PersistedQueue {
     #[serde(default)]

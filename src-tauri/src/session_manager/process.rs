@@ -326,7 +326,7 @@ impl SessionManager {
     fn signals_from_live(s: &LiveSession) -> crate::session_manager::ExternalSessionSignals {
         crate::session_manager::ExternalSessionSignals {
             state: s.fsm.state(),
-            has_last_error: s.fsm.last_error().is_some(),
+            last_error_code: s.fsm.last_error().map(|err| err.code),
             prompt_in_flight: s.prompt_in_flight,
             open_tools: !s.open_tool_ids.is_empty(),
             deferred_prompt_complete: s.deferred_prompt_complete.is_some(),

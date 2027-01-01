@@ -18,7 +18,7 @@ pub(crate) use queue::forget_external_queue;
 use queue::queue_path;
 use queue::{
     load_persisted_queue, persist_queue_item, requeue_persisted_front, take_persisted_head,
-    PersistedQueueItem,
+    PersistedQueueItem, QueueHandoff,
 };
 use receipts::{claim_idempotency, continue_once, recall_create, remember_idempotency};
 use std::fs;
@@ -36,6 +36,7 @@ use tauri::{AppHandle, Manager};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::error::AgentErrorCode;
 use crate::paths::{app_data_root, ensure_app_dirs};
 use crate::session_fsm::SessionState;
 use crate::session_manager::{ExternalSessionSignals, SessionManager, SessionSnapshot};
@@ -154,6 +155,9 @@ pub struct SessionDetail {
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     pub status: ApiSessionPhase,
+    /// No RPC text or provider response. Older journals have no typed reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<AgentErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assistant_message: Option<String>,
     pub updated_at: String,
@@ -275,7 +279,7 @@ fn auth_failure(result: &TurnResult) -> bool {
 }
 
 fn queue_session_ready(signals: Option<ExternalSessionSignals>) -> bool {
-    signals.is_some_and(|s| s.state == SessionState::Ready && !s.has_last_error)
+    signals.is_some_and(|s| s.state == SessionState::Ready && s.last_error_code.is_none())
 }
 
 fn take_drainable_head(
@@ -331,6 +335,7 @@ pub async fn drain_ready_external_queues(app: &AppHandle, mgr: &Arc<SessionManag
             .auth_paused
             .then(|| mgr.external_session_signals(&item.session_id))
             .flatten();
+        let _handoff = QueueHandoff::start(&item.session_id);
         let Some(head) = take_drainable_head(&item, &focused, signals) else {
             continue;
         };
@@ -1503,7 +1508,7 @@ pub fn map_api_session_phase(
     if running {
         return ApiSessionPhase::Running;
     }
-    if signals.has_last_error || last_assistant_is_error {
+    if signals.last_error_code.is_some() || last_assistant_is_error {
         ApiSessionPhase::Error
     } else {
         ApiSessionPhase::Idle
@@ -1539,17 +1544,21 @@ pub fn session_detail(mgr: &SessionManager, id: &str) -> Result<SessionDetail, B
     let (last_assistant_message, last_is_error) =
         last_assistant_preview(&store::load_messages(&meta.id));
     let signals = mgr.external_session_signals(&meta.id);
-    // Switching focus can retire a disconnected slot. Its held prompt is
-    // still waiting for authentication, not an idle successful chat.
     let mut status = map_api_session_phase(signals.as_ref(), last_is_error);
-    if status == ApiSessionPhase::Idle
-        && !queue_session_ready(signals)
-        && load_persisted_queue()
-            .items
-            .iter()
-            .any(|e| e.session_id == meta.id && e.auth_paused)
-    {
-        status = ApiSessionPhase::Error;
+    let mut error_code = signals.and_then(|s| s.last_error_code);
+    if matches!(status, ApiSessionPhase::Idle | ApiSessionPhase::Error) && error_code.is_none() {
+        // A receipt can outlive the disconnected slot. An accepted prompt
+        // still waiting for dispatch is not a successfully completed chat.
+        let queue = load_persisted_queue();
+        let head = queue.items.iter().find(|item| item.session_id == meta.id);
+        if head.is_some_and(|item| item.auth_paused) && !queue_session_ready(signals) {
+            status = ApiSessionPhase::Error;
+            error_code = Some(AgentErrorCode::AuthFailed);
+        } else if status == ApiSessionPhase::Idle
+            && (head.is_some() || QueueHandoff::active(&meta.id))
+        {
+            status = ApiSessionPhase::Running;
+        }
     }
     Ok(SessionDetail {
         id: meta.id,
@@ -1557,6 +1566,7 @@ pub fn session_detail(mgr: &SessionManager, id: &str) -> Result<SessionDetail, B
         project_id: meta.project_id,
         project_name,
         status,
+        error_code: error_code.filter(|_| status == ApiSessionPhase::Error),
         last_assistant_message,
         updated_at: meta.updated_at.to_rfc3339(),
         source: meta.source,
@@ -2550,7 +2560,7 @@ mod tests {
             ApiSessionPhase::Error
         );
         let mut failed = idle;
-        failed.has_last_error = true;
+        failed.last_error_code = Some(AgentErrorCode::NetworkProvider);
         failed.state = SessionState::Disconnected;
         assert_eq!(
             map_api_session_phase(Some(&failed), false),
@@ -2737,10 +2747,11 @@ mod tests {
             assert!(paused.auth_paused);
             assert!(take_drainable_head(paused, &unfocused, None).is_none());
         }
-        assert_eq!(
-            session_detail(&mgr, &sid).unwrap().status,
-            ApiSessionPhase::Error
-        );
+        let detail = session_detail(&mgr, &sid).unwrap();
+        assert_eq!(detail.status, ApiSessionPhase::Error);
+        let json = serde_json::to_value(detail).unwrap();
+        assert_eq!(json["errorCode"], AgentErrorCode::AuthFailed.as_str());
+        assert!(!json.to_string().contains("private details"));
         let replay =
             continue_once(&sid, Some("same"), || async { unreachable!("duplicate") }).await;
         assert_eq!(replay.queue_item_id, receipt.queue_item_id);
@@ -2755,6 +2766,46 @@ mod tests {
         assert_eq!(resumed.prompt, "original");
         assert_eq!(resumed.created_at, 1);
         assert_eq!(load_persisted_queue().items[0].item_id, "q-second");
+    }
+
+    #[test]
+    fn retained_or_dispatching_queue_is_not_idle_and_only_affects_its_owner() {
+        let _lock = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = Home::enter();
+        let mgr = SessionManager::new();
+        let sid = store::create_session(None, None, false).unwrap().id;
+        let other = store::create_session(None, None, false).unwrap().id;
+        persist_queue_item(PersistedQueueItem {
+            session_id: sid.clone(),
+            item_id: "q-cold".into(),
+            prompt: "private queued prompt".into(),
+            created_at: 1,
+            auth_paused: false,
+        })
+        .unwrap();
+        let waiting = session_detail(&mgr, &sid).unwrap();
+        assert_eq!(waiting.status, ApiSessionPhase::Running);
+        assert!(!serde_json::to_string(&waiting)
+            .unwrap()
+            .contains("private queued prompt"));
+        {
+            let _handoff = QueueHandoff::start(&sid);
+            assert!(take_persisted_head(&sid, false).is_some());
+            assert_eq!(
+                session_detail(&mgr, &sid).unwrap().status,
+                ApiSessionPhase::Running
+            );
+            assert_eq!(
+                session_detail(&mgr, &other).unwrap().status,
+                ApiSessionPhase::Idle
+            );
+        }
+        assert_eq!(
+            session_detail(&mgr, &sid).unwrap().status,
+            ApiSessionPhase::Idle
+        );
     }
 
     #[test]
@@ -2982,6 +3033,10 @@ mod tests {
         let detail = session_detail(&mgr, &first.session_id).unwrap();
         assert_eq!(detail.status, ApiSessionPhase::Idle);
         assert!(detail.last_assistant_message.is_none());
+        assert!(serde_json::to_value(&detail)
+            .unwrap()
+            .get("errorCode")
+            .is_none());
         assert_eq!(detail.project_name.as_deref(), Some(project.name.as_str()));
         assert_eq!(detail.source.as_deref(), Some("grok-bot"));
         assert!(detail.worktree_path.is_none());
@@ -3005,6 +3060,7 @@ mod tests {
         .unwrap();
         let detail = session_detail(&mgr, &first.session_id).unwrap();
         assert_eq!(detail.status, ApiSessionPhase::Error);
+        assert!(detail.error_code.is_none());
         let preview = detail.last_assistant_message.unwrap();
         assert_eq!(preview.chars().count(), LAST_ASSISTANT_MAX_CHARS);
         assert!(preview.ends_with('…'));

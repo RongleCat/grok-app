@@ -106,7 +106,7 @@ pub struct SessionSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalSessionSignals {
     pub state: SessionState,
-    pub has_last_error: bool,
+    pub last_error_code: Option<crate::error::AgentErrorCode>,
     pub prompt_in_flight: bool,
     pub open_tools: bool,
     pub deferred_prompt_complete: bool,
@@ -120,7 +120,7 @@ impl ExternalSessionSignals {
     pub fn parked_idle() -> Self {
         Self {
             state: SessionState::Ready,
-            has_last_error: false,
+            last_error_code: None,
             prompt_in_flight: false,
             open_tools: false,
             deferred_prompt_complete: false,

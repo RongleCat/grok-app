@@ -61,6 +61,8 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 
 队列最多接受 200 条等待消息。达到上限后保留已接受的消息，新的请求返回 `retry_later`。只有队列成功写入后才返回 `queued`。
 
+已经接受的消息在排队和派发交接期间保持 `running`，实际审批和错误优先。Grok Build 首个 `initialize` 回复最多等待 60 秒。超时归为 `CONNECT_FAILED`，HTTP 的 15 秒等待上限不变。
+
 已入队的消息遇到 `AUTH_FAILED` 时，Host 保留该会话的队首、顺序和回执，并停止反复启动 CLI。恢复认证后重新连接该会话，连接就绪时自动续发。其他会话仍可发送，临时连接失败和 `retry_later` 不触发认证暂停。
 
 `idempotencyKey` 命中则回放上次结果（磁盘 cap 200，续跑与新建共用同一个文件）。续跑按会话 ID 和 key 去重，兼容本会话的旧记录。同一会话并发提交相同 key 只派发一次。重复请求会返回原回执，即使原先返回 `queued` 也不会重新插入队列或通知界面。续跑的 `retry_later` 可以用原 key 重试。新建的 key 使用独立的 `session-new:` 前缀。校验失败（空 prompt、`source` 非法、项目找不到 / 未信任 / 路径缺失、`worktreePath` 不合法）**不写入**幂等记录，修好后可以用同一个 key 再试。会话行一旦写进 `sessions_index`，结果就会记住（含第一轮 `retry_later` 或连接失败），同 key 再请求不会再开第二条。
@@ -86,7 +88,8 @@ App 启动后 Host 绑定 `127.0.0.1:0`，把 `{url, token, pid}` 写到：
 | `id` `title` `projectId` `projectName` `updatedAt` | 索引行 |
 | `source` | 有则返回 |
 | `worktreePath` | 有绑定的 worktree 时返回 canonicalize 之后的绝对路径。没有则省略 |
-| `status` | `running`（连接中 / 流式 / 工具仍开）· `needs_input`（权限、提问、计划门；优先于 running）· `error`（Host `last_error`，或空闲时最后一条助手是错误）· `idle`（含「幽灵 Streaming」：FSM 停在 Streaming 但没有 prompt / 工具 / 门） |
+| `status` | `running`（连接中 / 流式 / 工具仍开 / 已入队等待派发）· `needs_input`（权限、提问、计划门；优先于 running）· `error`（Host `last_error`，或空闲时最后一条助手是错误）· `idle`（含「幽灵 Streaming」：FSM 停在 Streaming 但没有 prompt / 工具 / 门） |
+| `errorCode` | 可选。仅在 `status=error` 且原因已知时返回 Host 的固定错误码，如 `NETWORK_PROVIDER`。等待重新登录的队列返回 `AUTH_FAILED`。历史消息可能没有错误码。此字段不含原始错误文本。 |
 | `lastAssistantMessage` | 最后一条非 marker 助手正文，最多 2000 个字符，超出末尾加 `…` |
 
 没有这条会话 → 404 `not_found`。

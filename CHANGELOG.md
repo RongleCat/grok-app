@@ -42,6 +42,12 @@ See `docs/llm-wiki/release.md`.
 - Long chats no longer go blank when new replies arrive in the background.
 - Slow Grok Build downloads can now continue past ten minutes.
 - Local integrations no longer read an empty connection file during startup.
+- Slow Grok Build launches get more time to connect before the first message.
+- Accept Edits now checks the tool name and target file before approving edits.
+- Queued messages no longer appear finished while waiting to send.
+- Rewinding a chat clears outdated file changes from Review.
+- Review shows the current Git diff when it differs from an earlier edit.
+- Closing a terminal or browser tab during startup releases its listeners.
 
 **中文 · 修复**
 
@@ -62,6 +68,12 @@ See `docs/llm-wiki/release.md`.
 - 长会话在后台收到新回复后，切回窗口时不再一片空白。
 - 网速较慢时，Grok Build 安装包下载超过十分钟也能继续。
 - 本地应用连接 Grok App 时，不会再读到刚创建的空连接文件。
+- Grok Build 启动较慢时，首次发送会多等一会儿再判断连接是否超时。
+- 自动接受编辑前，会核对工具名称和目标文件。
+- 消息还在排队时，会话状态不再提前显示空闲。
+- 回退会话后，审查面板会移除已撤回的变更记录。
+- 旧的修改记录与当前文件不一致时，审查面板默认显示 Git 的实际差异。
+- 终端或浏览器标签页在启动途中关闭时，会及时移除监听器。
 
 ### Changed
 
