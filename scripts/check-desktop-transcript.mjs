@@ -1,13 +1,11 @@
 // Node 22. Only used by test-desktop-runtime.py with a disposable local
 // WebView2 profile. Return counts and booleans, never text or session ids.
-import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const [, , portFile, turnArg] = process.argv;
+const [, , port, turnArg] = process.argv;
 const turn = Number(turnArg);
 if (!Number.isSafeInteger(turn) || turn < 1) throw Error("Invalid test turn");
-const [port, browser] = (await readFile(portFile, "utf8")).trim().split(/\r?\n/);
-if (!/^\d{1,5}$/.test(port) || !/^\/devtools\/browser\/[\w-]+$/.test(browser)) {
+if (!/^\d{1,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
   throw Error("Invalid test browser endpoint");
 }
 const local = "127.0.0.1:" + port;
@@ -18,8 +16,6 @@ async function get(path) {
   if (!res.ok) throw Error("Missing test browser metadata");
   return res.json();
 }
-const version = await get("/json/version");
-if (new URL(version.webSocketDebuggerUrl).pathname !== browser) throw Error("Browser changed");
 const targets = await get("/json/list");
 const views = targets.filter((target) => target.type === "page" || target.type === "webview");
 const pages = views.filter((target) =>
@@ -34,7 +30,10 @@ if (!/^\/devtools\/page\/[\w-]+$/.test(path)) throw Error("Unexpected test targe
 // cannot prove that the actual client received and rendered a reply.
 function inspect(n) {
   const root = document.querySelector(".lobe-chat__inner");
-  if (!root) return { mounted: false };
+  if (!root) return {
+    mounted: false, ready: document.readyState, nodes: document.body?.childElementCount,
+    composer: !!document.querySelector(".composer"), dialogs: document.querySelectorAll('[role="dialog"]').length,
+  };
   const viewport = root.parentElement;
   const marker = "Round " + n + " ready";
   const matches = [...root.querySelectorAll("[data-message-id]")].filter(

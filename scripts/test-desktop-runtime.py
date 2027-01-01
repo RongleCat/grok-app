@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -328,13 +329,39 @@ def check_project_location(root, app):
             raise RuntimeError("Relative project write escaped into a fallback directory")
 
 
-def inspect_transcript(profile, turn):
-    # DevToolsActivePort is created by the runtime inside this disposable
-    # profile. Never attach to an existing installed app or a fixed port.
-    ports = list(profile.rglob("DevToolsActivePort"))
-    if len(ports) != 1:
-        raise RuntimeError(f"Expected one test browser endpoint, found {len(ports)}")
-    subprocess.run(["node", HERE / "check-desktop-transcript.mjs", ports[0], str(turn)],
+def test_debug_port():
+    # WebView2 does not reliably write DevToolsActivePort for port zero.
+    # Pick a free port and verify the actual owner before each connection.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def verify_debug_owner(rows, endpoints, port):
+    # Only the existing sampler's direct/descendant WebView2 processes qualify.
+    sample = max((int(row["Sample"]) for row in rows if row["Role"] == "browser"), default=-1)
+    webview = {row["PID"] for row in rows if row["Role"] != "app" and int(row["Sample"]) == sample}
+    listeners = set()
+    for line in endpoints.splitlines():
+        parts = line.split()
+        if (len(parts) == 5 and parts[0] == "TCP" and parts[1] == f"127.0.0.1:{port}"
+                and parts[2] == "0.0.0.0:0"):
+            listeners.add(parts[4])
+    if len(listeners) != 1 or not listeners.issubset(webview):
+        raise RuntimeError(f"Test listener ownership failed ({len(listeners)} listeners, {len(webview)} WebView processes)")
+
+
+def inspect_transcript(root, port, turn):
+    report = next(root.glob("grok-wv2-*.csv"), None)
+    if not report:
+        raise RuntimeError("Missing WebView2 sample report")
+    with report.open(encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    endpoints = subprocess.check_output(
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "netstat.exe"), "-ano", "-p", "TCP"],
+        timeout=10, encoding="ascii", errors="replace")
+    verify_debug_owner(rows, endpoints, port)
+    subprocess.run(["node", HERE / "check-desktop-transcript.mjs", str(port), str(turn)],
                    check=True, timeout=20)
 
 
@@ -458,7 +485,7 @@ class ConcurrentModel:
             print(f"PASS session {owner}: {count} writes, no foreign rows", flush=True)
 
 
-def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_profile=None):
+def exercise(child, app, sid, project, model, turns, policy="accept_edits", debug_port=None):
     call = session_client(child, app, sid)
     start = time.monotonic()
     missing = []
@@ -495,9 +522,9 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
                 print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
             else:
                 print("PASS reused call_3 and call_4, CLI readbacks and all three files agree", flush=True)
-        if inspect_profile and turn in (1, turns // 2, turns):
+        if debug_port and turn in (1, turns // 2, turns):
             try:
-                inspect_transcript(inspect_profile, turn)
+                inspect_transcript(app.parent, debug_port, turn)
             except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                 detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
                 print(f"Desktop transcript check failed on turn {turn}: {detail}", flush=True)
@@ -600,12 +627,12 @@ def run(args, root, policy):
         if args.disable_gpu_compositing:
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu-compositing"
             print("Requested WebView2 --disable-gpu-compositing", flush=True)
-        inspect_profile = None
+        debug_port = None
         if args.inspect_transcript:
-            inspect_profile = root / "WebView2"
+            debug_port = test_debug_port()
             flags = env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                flags + " --remote-debugging-address=127.0.0.1 --remote-debugging-port=0").strip()
+                flags + f" --remote-debugging-address=127.0.0.1 --remote-debugging-port={debug_port}").strip()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         sampler = None
         with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
@@ -620,7 +647,7 @@ def run(args, root, policy):
                                                 "-AppPid", str(child.pid), "-DurationSeconds", "1800",
                                                 "-IntervalSeconds", "3"], cwd=root)
                 missing = exercise(child, app, sid, project, model,
-                                   2 if args.project_writes else args.turns, policy, inspect_profile)
+                                   2 if args.project_writes else args.turns, policy, debug_port)
                 if args.project_writes:
                     check_project_location(root, app)
                     print(f"PASS Responses project, shared, workspace, relative paths, {policy}", flush=True)
