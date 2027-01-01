@@ -2,6 +2,10 @@ name: Windows runtime checks
 on:
   workflow_dispatch:
     inputs:
+      inspect_transcript:
+        description: Stream Markdown tables and code, check the first, middle and final reply in the actual viewport
+        type: boolean
+        default: false
       compare_155:
         description: Also run the same desktop soak on WebView2 155.0.4283.62 (issue 1411)
         type: boolean
@@ -93,7 +97,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'WebView2 report tests failed' }
           powershell.exe -NoProfile -File scripts/Sample-GrokWebView2.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Sampler self-test failed' }
-          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.compare_155 && '--disable-gpu-compositing' || '' }}
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} ${{ inputs.compare_155 && '--disable-gpu-compositing' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'Installed runtime soak failed' }
       - name: Compare the same session workload on WebView2 155.0.4283.62
         if: ${{ !cancelled() && inputs.compare_155 && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}
@@ -114,7 +118,7 @@ jobs:
           $sig = Get-AuthenticodeSignature $exe
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') { throw 'Unexpected WebView2 signature' }
           if ((Get-Item $exe).VersionInfo.FileVersion -ne $version) { throw 'Unexpected WebView2 version' }
-          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 --disable-gpu-compositing --fixed-webview2 $dir $version
+          python -u scripts/test-desktop-runtime.py --app src-tauri/target/debug/grok-app.exe --cli "$env:RUNNER_TEMP\grok.exe" --turns 350 ${{ inputs.inspect_transcript && '--stream --inspect-transcript' || '' }} --disable-gpu-compositing --fixed-webview2 $dir $version
           if ($LASTEXITCODE -ne 0) { throw 'Fixed runtime soak failed' }
       - name: Run Windows native and real CLI integration tests
         if: ${{ !cancelled() && hashFiles('src-tauri/target/debug/grok-app.exe') != '' }}

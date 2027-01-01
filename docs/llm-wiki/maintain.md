@@ -311,9 +311,19 @@ Look for these when correlating freezes:
 
 Close other copies of Grok App. Run `python3 scripts/test-desktop-runtime.py --app <desktop-executable> --cli <grok-executable> --turns 350` against a build with the UI embedded. Use a unified CLI with local provider support. The harness uses a fresh temporary home and loopback model, edits an existing file and creates a new one with a Unicode name. It verifies both CLI readbacks against disk and checks the session API, idempotency and journal. It terminates only the test instance and removes its temporary data. This measures completed turns. Check the visible transcript separately.
 
-Replace `--turns 350` with `--project-writes` to test the Responses protocol in two separate trusted projects. Both use relative filenames, shared session mode and workspace sandboxing in disposable homes. The first requires a successful edit and creation. The second must stop at the first Write approval with the original files intact and no completed edits. Neither test contacts a real inference provider.
+Replace `--turns 350` with `--project-writes` to test the Responses protocol in two separate trusted projects. Both use relative filenames, shared session mode and workspace sandboxing in disposable homes. The first requires a successful edit and creation, then reuses both the write and read call IDs on another file in turn two. Each result must remain under its own prompt after reconciliation. The second must stop at the first Write approval with the original files intact and no completed edits. Neither test contacts a real inference provider.
 
 On Windows, `scripts/Sample-GrokWebView2.ps1` samples the test instance and WebView2 descendants by process role. The manual Windows runtime workflow also exercises a fresh install, hook, permission, resume and parallel child scenarios. To compare with #1411, select `compare_155` in that workflow. It requests `--disable-gpu-compositing` on both runs and repeats the soak with a verified Microsoft Fixed Version archive in the runner's temporary directory. The script checks the live browser version and process continuity. For local comparison, append `--disable-gpu-compositing --fixed-webview2 <directory-containing-msedgewebview2.exe> <four-part-version>` to the Windows soak. This only sets the runtime for the test child. A browser-process OOM report still requires matching OS, runtime and workload evidence.
+
+For heavier testing, add `--stream` to the soak. Every fifth reply sends a
+table and a code block in 16 delayed chunks. The final journal must contain
+each complete reply in order. The Windows workflow's `inspect_transcript`
+option combines this with `--inspect-transcript` (Node 22). It enables a
+temporary loopback debugging endpoint only on the isolated test WebView2
+process. The probe checks the first, middle and final reply in the chat
+viewport, including virtualized row counts in long chats. Use a disposable
+runner. The release build and ordinary launches do not enable this endpoint.
+Keep this workload separate from the shorter replies in earlier reports.
 
 ### Windows smoke matrix (before shipping freeze fixes)
 

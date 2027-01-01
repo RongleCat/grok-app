@@ -35,6 +35,8 @@ See `docs/llm-wiki/release.md`.
 - Review opens the right file when several folders contain the same filename.
 - Review no longer shows a clean tracked file as entirely new.
 - Deleted chats stay cleared when late messages arrive.
+- Tool results stay with the right turn when a provider reuses a call ID.
+- Earlier replies no longer show a later edit to the same file.
 
 **中文 · 修复**
 
@@ -48,14 +50,20 @@ See `docs/llm-wiki/release.md`.
 - 不同目录有同名文件时，审查面板会定位到点选的文件。
 - 已跟踪的文件没有改动时，审查面板不再把全文标成新增。
 - 删除会话后，迟到的消息不会再让记录重新出现。
+- 提供商重复使用工具编号时，各轮的执行结果不再相互覆盖。
+- 同一文件改过多次，旧回复里不会再显示后来那次修改。
 
 ### Changed
 
 - Long sessions release tool details and saved chats sooner to reduce memory use.
+- Long chats open faster and load tool details as you scroll.
+- Repeated images share a single thumbnail request.
 
 **中文 · 优化**
 
 - 长时间使用时，应用会及时释放已结束的工具调用和已保存的会话缓存。
+- 长会话打开更快，展开大量工具记录时会随滚动加载详情。
+- 同一张图片在多处显示时，只需请求一次缩略图。
 
 ## [0.2.54] - 2026-12-24
 

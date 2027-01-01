@@ -177,6 +177,7 @@ def relay(project, responder):
             # Session title and other background prompts aren't part of this turn.
             index = self.server.step if {"Read", "Write"} <= tools else len(calls)
             frames = []
+            delays = {}
 
             def frame(delta, reason=None):
                 chunk = {
@@ -203,7 +204,15 @@ def relay(project, responder):
             if actions:
                 frame({}, "tool_calls")
             elif content:
-                frame({"content": content})
+                # Desktop stress fixtures opt in. Other ACP fixtures retain
+                # their original single-write timing and cancellation behavior.
+                chunker = getattr(responder, "stream_chunks", None)
+                if chunker and {"Read", "Write"} <= tools:
+                    for text, delay in chunker(content):
+                        frame({"content": text})
+                        delays[len(frames) - 1] = delay
+                else:
+                    frame({"content": content})
                 frame({}, "stop")
             else:
                 return  # A cancelled child request gets no model response.
@@ -212,7 +221,16 @@ def relay(project, responder):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not any(delays.values()):
+                self.wfile.write(body)
+                return
+            for i, event in enumerate(frames):
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+                if delays.get(i):
+                    time.sleep(delays[i])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.step = 0

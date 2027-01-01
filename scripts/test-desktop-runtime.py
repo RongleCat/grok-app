@@ -3,7 +3,8 @@
 Close other copies of the desktop app first. The Windows sampler only sees the
 test instance's own WebView2 tree. Never reuse existing homes, tokens or logs.
 Default: Chat Completions soak with WebView2 sampling on Windows.
---project-writes: two separate Responses projects for accept_edits and ask (#1401).
+--project-writes: a two-turn Responses project reusing tool IDs, then a separate
+project awaiting approval for its first edit (#1401).
 """
 import argparse
 import csv
@@ -25,10 +26,12 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 HARNESS = runpy.run_path(str(HERE / "test-provider-acp.py"))
+SECOND_FILE = "复用 编号.txt"
 
 
 class RuntimeModel:
-    def __init__(self, project, relative=False):
+    def __init__(self, project, relative=False, stream=False):
+        self.stream = stream
         if relative:
             project = Path(".")
         self.read_original = False
@@ -43,13 +46,20 @@ class RuntimeModel:
             ("Read", {"path": new_file}),
         ]
         self.step = 0
+        self.reuse_calls = relative
+        self.call_offset = 0
         self.turns = []
         self.readbacks = []
 
     def writes_match(self, project):
-        return self.readbacks == [True, True] and all(
+        expected_files = [("__init__.py", "AFTER"), ("新建 文件.md", "CREATED")]
+        if self.reuse_calls and self.turns == [1, 2]:
+            expected_files.append((SECOND_FILE, "SECOND"))
+        elif (project / SECOND_FILE).exists():
+            return False
+        return self.read_original and self.readbacks == [True] * len(expected_files) and all(
             (project / filename).read_text(encoding="utf-8").strip() == expected
-            for filename, expected in (("__init__.py", "AFTER"), ("新建 文件.md", "CREATED"))
+            for filename, expected in expected_files
         )
 
     def respond(self, request):
@@ -59,19 +69,54 @@ class RuntimeModel:
             if not matches:
                 return [], "Local test"
             self.turns.append(int(matches[-1]))
-        if self.step == 2:
+            if self.reuse_calls and self.turns == [1, 2]:
+                # A relay can restart its numbering on each prompt. Reuse the
+                # original Write and Read IDs for a different relative path.
+                self.step = 0
+                self.call_offset = 2
+                self.actions = [
+                    ("Write", {"path": SECOND_FILE, "contents": "SECOND"}),
+                    ("Read", {"path": SECOND_FILE}),
+                ]
+        if self.turns == [1] and self.step == 2:
             self.read_original = last["role"] == "tool" and "BEFORE" in str(last["content"])
-        # Each read follows a write. Verify what the CLI returned, then
-        # independently verify both files from the test process.
-        if len(self.turns) == 1 and self.step >= 2:
+        # Check each read after a write independently of the files on disk.
+        if last["role"] == "tool" and self.step >= 2:
             (prev, args), (current, _) = self.actions[self.step - 2:self.step]
             if prev == "Write" and current == "Read":
-                self.readbacks.append(last["role"] == "tool" and args["contents"] in str(last["content"]))
+                self.readbacks.append(args["contents"] in str(last["content"]))
         if self.step < len(self.actions):
             action = self.actions[self.step]
             self.step += 1
-            return [(f"call_{self.step}", *action)], None
+            return [(f"call_{self.call_offset + self.step}", *action)], None
+        if self.stream and self.turns[-1] % 5 == 0:
+            return [], self.rich_reply(self.turns[-1])
         return [], f"Round {self.turns[-1]} ready\n\n- **Desktop**\n- `local`\n"
+
+
+    @staticmethod
+    def rich_reply(turn):
+        table = "".join(f"| 模块 {i} | 已完成 | {turn * i} |\n" for i in range(1, 13))
+        return (f"Round {turn} ready\n\n**检查结果**\n\n"
+                f"| 模块 | 状态 | 记录 |\n| --- | --- | ---: |\n{table}\n"
+                f"```ts\nexport const turn = {turn};\n```\n\nEnd {turn}")
+
+    def stream_chunks(self, text):
+        if not self.stream or not text.startswith("Round ") or "**检查结果**" not in text:
+            yield text, 0
+            return
+        for i in range(16):
+            yield text[i * len(text) // 16:(i + 1) * len(text) // 16], .035
+
+    def check_replies(self, rows):
+        replies = [row["content"].strip() for row in rows if row.get("role") == "assistant"
+                   and row["content"].strip().startswith("Round ")]
+        if len(replies) != len(self.turns):
+            raise RuntimeError("Missing or duplicated assistant replies in journal")
+        for turn, text in zip(self.turns, replies):
+            if (not text.startswith(f"Round {turn} ready")
+                    or (turn % 5 == 0 and text != self.rich_reply(turn))):
+                raise RuntimeError(f"Incomplete or misplaced streamed reply on turn {turn}")
 
 
 def responses_stream(request, model):
@@ -212,11 +257,54 @@ def check_alive(child):
         raise RuntimeError(f"Desktop exited early ({child.returncode})")
 
 
-def completed_edits(app, sid):
+def journal_rows(app, sid):
     journal = app / "sessions" / sid / "messages.json"
-    rows = json.loads(journal.read_text(encoding="utf-8"))
-    return [r["content"] for r in rows if r.get("role") == "tool" and
-            r["content"].startswith(("tool_step|completed|write|", "tool_step|completed|edit|"))]
+    return json.loads(journal.read_text(encoding="utf-8"))
+
+
+def completed_edits(app, sid):
+    return [r["content"] for r in journal_rows(app, sid) if r.get("role") == "tool"
+            and r["content"].startswith(("tool_step|completed|write|", "tool_step|completed|edit|"))]
+
+
+def check_project_journal(rows):
+    """Verify each write and its readback under the right prompt after reconciliation."""
+    expected = {
+        (1, "tool-call_3"): ("write", "__init__.py"),
+        (1, "tool-call_4"): ("read_file", "__init__.py"),
+        (1, "tool-call_5"): ("write", "新建 文件.md"),
+        (1, "tool-call_6"): ("read_file", "新建 文件.md"),
+        (2, "tool-call_3"): ("write", SECOND_FILE),
+        (2, "tool-call_4"): ("read_file", SECOND_FILE),
+    }
+    turn = 0
+    prompt_id = None
+    seen_ids = set()
+    for row in rows:
+        content = row["content"]
+        if row["role"] == "user":
+            turn += 1
+            prompt_id = row["id"]
+            if content != f"Desktop-loop-{turn}":
+                raise RuntimeError("Unexpected journal prompt order")
+        if row["role"] != "tool":
+            continue
+        call, _, owner = row["id"].partition("::turn:")
+        if call not in ("tool-call_3", "tool-call_4", "tool-call_5", "tool-call_6"):
+            if content.startswith(("tool_step|completed|write|", "tool_step|completed|edit|")):
+                raise RuntimeError("Unexpected completed edit in project journal")
+            continue
+        key = (turn, call)
+        if key not in expected or owner != prompt_id or row["id"] in seen_ids:
+            raise RuntimeError("Duplicate or misplaced project tool in journal")
+        seen_ids.add(row["id"])
+        kind, path = expected.pop(key)
+        details = content.partition("\n\x01output")[0].splitlines()
+        if (row.get("isError") or not content.startswith(f"tool_step|completed|{kind}|")
+                or not any(line.startswith("input:") and line.endswith(path) for line in details)):
+            raise RuntimeError(f"Wrong journal tool or path for turn {turn} {call}")
+    if turn != 2 or expected:
+        raise RuntimeError("Missing project calls after tool ID reuse")
 
 
 def check_pending_write(app, sid, project, model):
@@ -228,17 +316,28 @@ def check_pending_write(app, sid, project, model):
             or not lease.get("permissionPending") or pending.get("toolCallId") != "call_3"):
         raise RuntimeError("Expected approval for the first project Write")
     if ((project / "__init__.py").read_bytes() != b"BEFORE"
-            or (project / "新建 文件.md").exists() or completed_edits(app, sid)):
+            or (project / "新建 文件.md").exists() or (project / SECOND_FILE).exists()
+            or completed_edits(app, sid)):
         raise RuntimeError("Pending project edit changed disk or was marked completed")
 
 
 def check_project_location(root, app):
     for other in (root, app, app / "workspaces" / "general"):
-        if any((other / name).exists() for name in ("__init__.py", "新建 文件.md")):
+        if any((other / name).exists() for name in ("__init__.py", "新建 文件.md", SECOND_FILE)):
             raise RuntimeError("Relative project write escaped into a fallback directory")
 
 
-def exercise(child, app, sid, project, model, turns, policy="accept_edits"):
+def inspect_transcript(profile, turn):
+    # DevToolsActivePort is created by the runtime inside this disposable
+    # profile. Never attach to an existing installed app or a fixed port.
+    ports = list(profile.rglob("DevToolsActivePort"))
+    if len(ports) != 1:
+        raise RuntimeError(f"Expected one test browser endpoint, found {len(ports)}")
+    subprocess.run(["node", HERE / "check-desktop-transcript.mjs", ports[0], str(turn)],
+                   check=True, timeout=20)
+
+
+def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_profile=None):
     path = app / "session-api.json"
     deadline = time.monotonic() + 45
     while not path.is_file():
@@ -274,6 +373,7 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits"):
     time.sleep(25 if os.name == "nt" else 5)
     check_profile(app)
     start = time.monotonic()
+    missing = []
     for turn in range(1, turns + 1):
         check_alive(child)
         data = {"prompt": f"Desktop-loop-{turn}", "idempotencyKey": f"desktop-{turn}"}
@@ -300,10 +400,20 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits"):
                 if policy == "ask":
                     raise RuntimeError("Project turn finished without waiting for approval")
                 break
-        if turn == 1:
+        if turn == 1 or (turn == 2 and model.reuse_calls):
             if not model.writes_match(project):
                 raise RuntimeError("Disk or CLI readback differs")
-            print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
+            if turn == 1:
+                print("PASS Unicode paths, edit and create, CLI readbacks and disk agree", flush=True)
+            else:
+                print("PASS reused call_3 and call_4, CLI readbacks and all three files agree", flush=True)
+        if inspect_profile and turn in (1, turns // 2, turns):
+            try:
+                inspect_transcript(inspect_profile, turn)
+            except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+                print(f"Desktop transcript check failed on turn {turn}: {detail}", flush=True)
+                missing.append(turn)
         if turn % 25 == 0 or turn == turns:
             print(f"Turns {turn} / {turns}, elapsed {time.monotonic() - start:.1f}s", flush=True)
         time.sleep(.25)
@@ -311,13 +421,21 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits"):
         raise RuntimeError("Lost or duplicate inference")
     time.sleep(10)
     check_alive(child)
-    edits = completed_edits(app, sid)
-    if len(edits) != 2 or any(
-        sum(name in row for row in edits) != 1 for name in ("__init__.py", "新建 文件.md")
-    ):
-        raise RuntimeError("Missing or duplicated confirmed edit in desktop journal")
-    print("PASS one edit and one creation in the desktop journal")
+    if model.stream:
+        model.check_replies(journal_rows(app, sid))
+        print(f"PASS {turns // 5} streamed Markdown replies of 16 chunks each, full journal bodies")
+    if model.reuse_calls:
+        check_project_journal(journal_rows(app, sid))
+        print("PASS separate write and read records per turn after tool ID reuse")
+    else:
+        edits = completed_edits(app, sid)
+        if len(edits) != 2 or any(
+            sum(name in row for row in edits) != 1 for name in ("__init__.py", "新建 文件.md")
+        ):
+            raise RuntimeError("Missing or duplicated confirmed edit in desktop journal")
+        print("PASS one edit and one creation in the desktop journal")
     print(f"PASS desktop: {turns} turns, {turns // 10} duplicate submissions")
+    return missing
 
 
 def summarize(root, expected_version=None):
@@ -381,7 +499,7 @@ def run(args, root, policy):
     project.mkdir(parents=True)
     (project / "MEMORY.md").write_text("PROJECT", encoding="utf-8")
     (project / "__init__.py").write_text("BEFORE", encoding="utf-8")
-    model = RuntimeModel(project, relative=args.project_writes)
+    model = RuntimeModel(project, relative=args.project_writes, stream=args.stream)
     sid = str(uuid.uuid4())
     with (responses_relay(model) if args.project_writes else HARNESS["relay"](project, model)) as server:
         env = prepare(root, app, args.cli, sid, server.server_port,
@@ -391,6 +509,12 @@ def run(args, root, policy):
         if args.disable_gpu_compositing:
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu-compositing"
             print("Requested WebView2 --disable-gpu-compositing", flush=True)
+        inspect_profile = None
+        if args.inspect_transcript:
+            inspect_profile = root / "WebView2"
+            flags = env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                flags + " --remote-debugging-address=127.0.0.1 --remote-debugging-port=0").strip()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         sampler = None
         with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
@@ -401,7 +525,8 @@ def run(args, root, policy):
                     sampler = subprocess.Popen(["powershell.exe", "-NoProfile", "-File", script,
                                                 "-AppPid", str(child.pid), "-DurationSeconds", "1800",
                                                 "-IntervalSeconds", "3"], cwd=root)
-                exercise(child, app, sid, project, model, 1 if args.project_writes else args.turns, policy)
+                missing = exercise(child, app, sid, project, model,
+                                   2 if args.project_writes else args.turns, policy, inspect_profile)
                 if args.project_writes:
                     check_project_location(root, app)
                     print(f"PASS Responses project, shared, workspace, relative paths, {policy}", flush=True)
@@ -430,6 +555,8 @@ def run(args, root, policy):
             if sampler.returncode:
                 raise RuntimeError("WebView2 sampler failed")
             summarize(root, args.fixed_webview2[1] if args.fixed_webview2 else None)
+        if missing:
+            raise RuntimeError(f"Desktop did not show the expected replies: {missing}")
 
 
 if __name__ == "__main__":
@@ -440,12 +567,16 @@ if __name__ == "__main__":
                         help="Run the Windows soak against a specific runtime and verify its live version")
     parser.add_argument("--disable-gpu-compositing", action="store_true",
                         help="Request the WebView2 compositing setting reported in #1411")
+    parser.add_argument("--stream", action="store_true",
+                        help="Send tables and code in 16 timed chunks every fifth turn")
+    parser.add_argument("--inspect-transcript", action="store_true",
+                        help="Check rendered replies in the isolated Windows test WebView with Node 22")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--turns", type=int, default=100)
     mode.add_argument("--project-writes", action="store_true",
                       help="Exercise Responses project writes with approval granted and pending")
     args = parser.parse_args()
-    if (args.fixed_webview2 or args.disable_gpu_compositing) and (os.name != "nt" or args.project_writes):
+    if (args.fixed_webview2 or args.disable_gpu_compositing or args.inspect_transcript) and (os.name != "nt" or args.project_writes):
         parser.error("WebView2 options require a Windows soak with sampling")
     if args.fixed_webview2:
         if not (Path(args.fixed_webview2[0]) / "msedgewebview2.exe").is_file():
@@ -454,6 +585,8 @@ if __name__ == "__main__":
         setattr(args, name, getattr(args, name).absolute())
         if not getattr(args, name).is_file():
             parser.error(f"Missing {name} binary")
+    if args.stream and (args.project_writes or args.turns < 5):
+        parser.error("--stream requires a soak of at least five turns")
     if args.turns <= 0:
         parser.error("Need at least one turn")
     for policy in (("accept_edits", "ask") if args.project_writes else ("accept_edits",)):

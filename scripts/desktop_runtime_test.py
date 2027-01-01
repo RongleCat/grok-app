@@ -26,6 +26,22 @@ class ProjectWritesTest(unittest.TestCase):
         runtime["prepare"](self.root, self.app, self.root / "cli", "sid", 12345,
                            project=self.project, policy="ask")
 
+    def test_streamed_replies_are_complete_and_ordered(self):
+        model = runtime["RuntimeModel"](self.project, stream=True)
+        model.turns = [4, 5]
+        parts = list(model.stream_chunks(model.rich_reply(5)))
+        self.assertEqual(len(parts), 16)
+        self.assertTrue(all(delay > 0 for _, delay in parts))
+        rows = [dict(role="assistant", content="Round 4 ready"),
+                dict(role="assistant", content="".join(part for part, _ in parts))]
+        model.check_replies(rows)
+        for invalid in [rows[1:], rows[::-1], rows + rows]:
+            with self.assertRaises(RuntimeError):
+                model.check_replies(invalid)
+        rows[1]["content"] = rows[1]["content"][:-4]
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            model.check_replies(rows)
+
     def test_project_uses_shared_home_and_responses(self):
         settings = json.loads((self.app / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(settings["permissionPolicy"], "ask")
@@ -66,6 +82,52 @@ class ProjectWritesTest(unittest.TestCase):
         (self.project / "__init__.py").write_bytes(b"AFTER")
         with self.assertRaisesRegex(RuntimeError, "changed disk"):
             check(item["call_id"])
+
+    def test_second_prompt_reuses_ids_and_requires_both_readbacks_and_disk(self):
+        def prompt(turn, results):
+            actions, _ = self.model.respond({"messages": [{"role": "user", "content": f"Desktop-loop-{turn}"}]})
+            calls = []
+            for result in results:
+                (call_id, name, args), = actions
+                calls.append((call_id, name, args["path"]))
+                actions, _ = self.model.respond({"messages": [{"role": "tool", "content": result}]})
+            self.assertEqual(actions, [])
+            return calls
+
+        first = prompt(1, ["PROJECT", "BEFORE", "ok", "AFTER", "ok", "CREATED"])
+        self.assertEqual(first[2:4], [("call_3", "Write", "__init__.py"), ("call_4", "Read", "__init__.py")])
+        (self.project / "__init__.py").write_bytes(b"AFTER")
+        (self.project / "新建 文件.md").write_bytes(b"CREATED")
+        self.assertTrue(self.model.writes_match(self.project))
+        second = prompt(2, ["ok", "SECOND"])
+        self.assertEqual(second, [("call_3", "Write", "复用 编号.txt"), ("call_4", "Read", "复用 编号.txt")])
+        (self.project / "复用 编号.txt").write_bytes(b"WRONG")
+        self.assertFalse(self.model.writes_match(self.project))
+        (self.project / "复用 编号.txt").write_bytes(b"SECOND")
+        self.assertTrue(self.model.writes_match(self.project))
+        self.model.readbacks[-1] = False
+        self.assertFalse(self.model.writes_match(self.project))
+
+    def test_journal_requires_distinct_ids_and_paths_in_the_correct_turn(self):
+        def pair(turn, call, path):
+            return [dict(role="tool", id=f"tool-call_{call + n}::turn:{turn}",
+                         content=f"tool_step|completed|{kind}|label\ninput:{path}")
+                    for n, kind in enumerate(("write", "read_file"))]
+
+        first = [dict(role="user", id="1", content="Desktop-loop-1"),
+                 *pair(1, 3, "__init__.py"), *pair(1, 5, "新建 文件.md")]
+        second = [dict(role="user", id="2", content="Desktop-loop-2"), *pair(2, 3, "复用 编号.txt")]
+        check = runtime["check_project_journal"]
+        check(first + second)
+        for broken in (
+            first + second[:1],  # old deduplication dropped turn two
+            first + second[1:] + second[:1],  # correct files under the wrong prompt
+            first + second[:1] + pair(1, 3, "复用 编号.txt"),  # ID collision
+            first + second[:1] + pair(2, 3, "__init__.py"),  # stale path
+            first + second + second[1:],  # duplicate completion
+        ):
+            with self.subTest(rows=broken), self.assertRaises(RuntimeError):
+                check(broken)
 
     def test_general_workspace_is_not_the_project(self):
         general = self.app / "workspaces" / "general"
