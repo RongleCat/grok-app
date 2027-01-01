@@ -80,6 +80,7 @@ import {
   gateClockKey,
   resumeGateClock,
 } from "@/lib/gateClock";
+import { resolveSessionPermission } from "@/lib/sessionPermission";
 import { WallpaperMediaLayer } from "@/components/WallpaperMediaLayer";
 import { SidebarCliImportCta } from "@/components/SidebarCliImportCta";
 import { useCliCallLogImport } from "@/hooks/useCliCallLogImport";
@@ -10660,34 +10661,23 @@ export function AppWorkbench() {
       decision: "allow_once" | "allow_session" | "deny",
       optionId: string,
     ) => {
-      return api
-        .sessionResolvePermission({
-          rpcId: p.rpcId,
-          decision,
-          optionId,
-          scopeKey: p.scopeKey,
-          // Background turns raise permissions on their own ACP child.
-          sessionId: p.sessionId,
-          // Host re-coerces wire optionIds from this list when pending is empty (#542).
-          options: p.options,
-          toolName: p.toolName,
-        })
-        .then(() => {
-          clearPendingGates(p.sessionId);
-          setPerm(null);
-        })
-        .catch((e) => {
-          const code =
-            e && typeof e === "object" && "code" in e
-              ? String((e as { code?: string }).code)
-              : "";
-          const msg =
-            code === "UNSUPPORTED" ? tr("mirror.unsupported") : String(e);
-          showToast(msg, 4000);
-          throw e instanceof Error ? e : new Error(msg);
-        });
+      return resolveSessionPermission(
+        { pendingPermBySessionRef, permRaisedAtRef, setPerm },
+        p,
+        decision,
+        optionId,
+      ).catch((e) => {
+        const code =
+          e && typeof e === "object" && "code" in e
+            ? String((e as { code?: string }).code)
+            : "";
+        const msg =
+          code === "UNSUPPORTED" ? tr("mirror.unsupported") : String(e);
+        showToast(msg, 4000);
+        throw e instanceof Error ? e : new Error(msg);
+      });
     },
-    [clearPendingGates, showToast, tr],
+    [showToast, tr],
   );
 
   const denyActivePermission = useCallback(

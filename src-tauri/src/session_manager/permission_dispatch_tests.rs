@@ -159,6 +159,75 @@ fn session_grant_survives_warm_handoffs_but_never_moves_to_a_new_binding() {
 }
 
 #[test]
+fn parent_enveloped_permission_keeps_the_actual_requester() {
+    use super::permission_dispatch::PermissionDispatch::*;
+    use crate::acp_client::{decode_permission_request, parse_subagent_update, AcpClient};
+    use serde_json::json;
+    let mgr = SessionManager::new();
+    let source = AcpClient::test_stub(true);
+    let mut parent = bare_live_session("chat", "process");
+    parent.acp = Some(Arc::clone(&source));
+    parent.meta.agent_session_id = Some("parent".into());
+    parent.sent_prompt_this_visit = true;
+    parent.policy = PermissionPolicy::Ask;
+    *mgr.inner.lock() = Some(parent);
+    let Some(AcpEvent::Subagent(spawned)) = parse_subagent_update(
+        "subagent_spawned",
+        &json!({"subagent_id":"child", "child_session_id":"child"}),
+    ) else {
+        panic!("spawn frame")
+    };
+    source.note_subagent("parent", &spawned);
+    let request = |id, requester| {
+        let gate = decode_permission_request(
+            id,
+            &json!({
+                "sessionId":"parent",
+                "toolCall": {
+                    "toolCallId":"workerwrite3", "kind":"edit",
+                    "_meta":{"x.ai/tool":{"name":"write"}, "x.ai/requestingSessionId":requester}
+                }
+            }),
+        );
+        mgr.prepare_permission(&source, "process", Some("parent"), &gate)
+    };
+    assert!(matches!(request(0, "parent"), Cancel));
+    assert!(matches!(request(1, "unknown-child"), Cancel));
+    let Ask(card) = request(2, "child") else {
+        panic!("missing child card")
+    };
+    assert_eq!(card.child_agent_id.as_deref(), Some("child"));
+    assert_eq!(card.session_id, "chat");
+    assert_eq!(card.tool_call_id, "workerwrite3");
+    assert!(mgr
+        .take_finished_child_permission(
+            "process",
+            "parent",
+            "child",
+            &mut Vec::new(),
+            &mut Vec::new()
+        )
+        .is_some());
+    mgr.with_session_mut("chat", |s| {
+        s.fsm.begin_stream().unwrap();
+        s.prompt_in_flight = true;
+    });
+    let Ask(card) = request(3, "parent") else {
+        panic!("missing parent card")
+    };
+    assert!(card.child_agent_id.is_none());
+    assert!(mgr
+        .take_finished_child_permission(
+            "process",
+            "parent",
+            "child",
+            &mut Vec::new(),
+            &mut Vec::new()
+        )
+        .is_none());
+}
+
+#[test]
 fn normal_permission_uses_the_current_turn_even_without_a_child() {
     use super::permission_dispatch::PermissionDispatch::*;
     use crate::acp_client::{decode_permission_request, AcpClient};

@@ -20,6 +20,39 @@ pub(super) struct ToolTurn {
     pub(super) turn_id: Option<String>,
 }
 
+/// Grok Build 2.0.31 mirrors a child's proposed edit into the parent before
+/// requesting approval. Only the child receives the tool's start and end.
+/// A diff-only patch can enrich a known call, but opening one here would
+/// block parent completion on a terminal frame that will never arrive.
+fn orphan_edit_preview(session: &LiveSession, event: &AcpEvent) -> bool {
+    let AcpEvent::ToolCall {
+        tool_call_id,
+        title,
+        kind,
+        status,
+        raw,
+    } = event
+    else {
+        return false;
+    };
+    status.is_empty()
+        && title.is_empty()
+        && kind.is_empty()
+        && !session.open_tool_ids.contains(tool_call_id)
+        && raw.get("sessionUpdate").and_then(|v| v.as_str()) == Some("tool_call_update")
+        && raw.get("rawInput").is_none()
+        && raw.get("rawOutput").is_none()
+        && raw
+            .get("content")
+            .and_then(|v| v.as_array())
+            .is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|p| p.get("type").and_then(|v| v.as_str()) == Some("diff"))
+            })
+}
+
 impl SessionManager {
     /// Both live and background chats preserve the final buffered text and
     /// wait for open tools and human decisions before becoming ready (#52).
@@ -193,11 +226,12 @@ impl SessionManager {
         let target = sid
             .and_then(|id| {
                 self.with_session_mut(id, |s| {
-                    s.accepts_tool_event(process_id, session_id)
-                        .then(|| ToolTurn {
-                            app_sid: id.to_owned(),
-                            turn_id: s.active_turn_id.clone(),
-                        })
+                    (s.accepts_tool_event(process_id, session_id)
+                        && !orphan_edit_preview(s, inner_event))
+                    .then(|| ToolTurn {
+                        app_sid: id.to_owned(),
+                        turn_id: s.active_turn_id.clone(),
+                    })
                 })
             })
             .flatten();

@@ -65,6 +65,9 @@ pub enum AcpEvent {
     },
     PermissionRequest {
         rpc_id: u64,
+        /// A child can request a tool on the parent's wire session. This
+        /// identifies the requester, not a replacement routing destination.
+        requesting_session_id: Option<String>,
         tool_call_id: String,
         tool_name: String,
         title: String,
@@ -3810,7 +3813,21 @@ pub fn wire_jsonrpc_result(rpc_id: u64, result: Value) -> Value {
 
 /// Decode `session/request_permission` params into a host event.
 pub fn decode_permission_request(rpc_id: u64, params: &Value) -> AcpEvent {
-    let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+    let tool_call = params
+        .get("toolCall")
+        .or_else(|| params.get("tool_call"))
+        .unwrap_or(&Value::Null);
+    // Build 2.0.31 uses toolCall._meta["x.ai/requestingSessionId"] for
+    // parent and child alike. Never infer ownership from tool arguments.
+    let requesting_session_id = [tool_call, params].into_iter().find_map(|source| {
+        let meta = source.get("_meta")?;
+        meta.get("x.ai/requestingSessionId")
+            .or_else(|| meta.get("x.ai/requesting_session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    });
     let tool_call_id = tool_call
         .get("toolCallId")
         .or_else(|| tool_call.get("tool_call_id"))
@@ -3859,6 +3876,7 @@ pub fn decode_permission_request(rpc_id: u64, params: &Value) -> AcpEvent {
         .unwrap_or_else(|| json!([]));
     AcpEvent::PermissionRequest {
         rpc_id,
+        requesting_session_id,
         tool_call_id,
         tool_name,
         title,

@@ -43,6 +43,7 @@ import { usePrMonitor } from "@/hooks/usePrMonitor";
 import { prListRows } from "@/lib/prMonitor";
 import { buildPrHubDeepLink } from "@/lib/prHubDeepLink";
 import { AskUserBar } from "@/components/AskUserBar";
+import { PermissionActions } from "@/components/PermissionActions";
 import { PermissionCountdown } from "@/components/PermissionCountdown";
 import { SuperGrokMark } from "@/components/SuperGrokMark";
 import { IconFileDiff, IconGitBranch } from "@/components/icons";
@@ -52,13 +53,12 @@ import { isMirrorClient } from "@/lib/mirrorTransport";
 import {
   displayPermissionPreview,
   formatPermissionSummary,
-  mapPermissionButtons,
 } from "@/lib/permissionOptions";
 import {
   canClaimAskUserSettle,
   settleAskUserDecision,
 } from "@/lib/askUser/askUserSettle";
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { ComposerModelMenu } from "@/components/ComposerModelMenu";
 import type { FastModeControl } from "@/hooks/useComposerFastMode";
@@ -368,8 +368,6 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
     handleEffortPick,
   } = p;
   const multiRoot = useMultiRootWorkspace();
-  const [permBusy, setPermBusy] = useState(false);
-  const [permError, setPermError] = useState<string | null>(null);
   const askUserSettlingRpcRef = useRef<number | null>(null);
   const askUserLiveRef = useRef(askUser);
   askUserLiveRef.current = askUser;
@@ -402,10 +400,6 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
   // In chat the environment menu already reports both change counts.
   const showChangesChips = mainPane !== "chat" && (!!sessionChangesSummary || !!gitDirtySummary);
   const previewText = displayPermissionPreview(perm?.preview);
-  useEffect(() => {
-    setPermBusy(false);
-    setPermError(null);
-  }, [perm?.rpcId, perm?.sessionId]);
   useEffect(() => {
     if (!welcomeMotionEnabled || !welcomeIntroActive) return;
     const id = window.setTimeout(() => setWelcomeIntroActive(false), 1300);
@@ -582,57 +576,7 @@ export function WorkbenchComposerColumn(p: WorkbenchComposerColumnProps) {
                 {previewText ? (
                   <pre className="perm-bar__preview">{previewText}</pre>
                 ) : null}
-                {permError ? (
-                  <p className="perm-bar__error" role="alert">
-                    {permError}
-                  </p>
-                ) : null}
-                <div className="perm-bar__actions" role="group">
-                  {mapPermissionButtons(
-                    perm.options,
-                    {
-                      allowOnce: tr("perm.allowOnce"),
-                      allowSession: tr("perm.allowSession"),
-                      deny: tr("perm.deny"),
-                    },
-                    perm.toolName,
-                  ).map((btn) => (
-                    <button
-                      key={btn.decision + btn.optionId}
-                      type="button"
-                      className={
-                        "perm-bar__btn" +
-                        (btn.decision === "allow_once"
-                          ? " perm-bar__btn--allow"
-                          : btn.decision === "deny"
-                            ? " perm-bar__btn--deny"
-                            : " perm-bar__btn--session")
-                      }
-                      disabled={permBusy}
-                      title={
-                        btn.decision === "allow_once"
-                          ? tr("perm.hintOnce")
-                          : btn.decision === "allow_session"
-                            ? tr("perm.hintSession")
-                            : tr("perm.hintDeny")
-                      }
-                      onClick={() => {
-                        if (permBusy) return;
-                        setPermBusy(true);
-                        setPermError(null);
-                        void Promise.resolve(
-                          resolvePermission(perm, btn.decision, btn.optionId),
-                        )
-                          .catch((e: unknown) => {
-                            setPermError(String(e));
-                          })
-                          .finally(() => setPermBusy(false));
-                      }}
-                    >
-                      {btn.label}
-                    </button>
-                  ))}
-                </div>
+                <PermissionActions perm={perm} tr={tr} resolvePermission={resolvePermission} />
               </div>
             ) : null}
             <div className={"composer-stack" + (phoneLayout ? "" : " composer-stack--with-context")}>

@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { createT } from "@/i18n";
-import { dropGateClock, gateClockKey } from "@/lib/gateClock";
+import { settleSessionPermission } from "@/lib/sessionPermission";
 import type { ContextUsageState } from "@/lib/contextUsage";
 import { sessionTranscriptStore, type MessagesReducer } from "@/lib/sessionTranscriptStore";
 import type { CompactPendingBefore } from "@/hooks/useCompactDialog";
@@ -1606,20 +1606,12 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             if (cancelled || !p) return;
             const viewing = c.viewingSessionIdRef.current;
             if (p.reason === "subagent_finished") {
-              // The parent is still live. A newer request can arrive before
-              // this event, so check the parked and rendered cards separately.
+              // The parent and its other gates are still live.
               for (const row of Array.isArray(p.sessions) ? p.sessions : []) {
                 const sid = row?.sessionId;
                 const rpcId = row?.permissionRpcId;
                 if (!sid || typeof rpcId !== "number") continue;
-                const parked = c.pendingPermBySessionRef.current;
-                if (parked.get(sid)?.rpcId === rpcId) parked.delete(sid);
-                dropGateClock(c.permRaisedAtRef.current, gateClockKey(sid, rpcId));
-                if (sid === viewing) {
-                  c.setPerm((prev) =>
-                    prev?.sessionId === sid && prev.rpcId === rpcId ? null : prev,
-                  );
-                }
+                settleSessionPermission(c, { sessionId: sid, rpcId });
               }
               return;
             }

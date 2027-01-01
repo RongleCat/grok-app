@@ -754,3 +754,40 @@ fn routing_cannot_see_the_temporary_gap_during_a_busy_handoff() {
     assert_eq!(route, TurnEventRoute::Background("stall-session".into()));
     assert_eq!(owner.as_deref(), Some("stall-session"));
 }
+
+#[test]
+fn mirrored_child_diff_does_not_open_a_parent_tool_in_live_or_background() {
+    use crate::acp_client::AcpEvent;
+    let mgr = SessionManager::new();
+    let update = |status: &str| AcpEvent::ToolCall {
+        tool_call_id: "workerwrite".into(),
+        title: String::new(),
+        kind: String::new(),
+        status: status.into(),
+        raw: json!({
+            "sessionUpdate":"tool_call_update",
+            "toolCallId":"workerwrite",
+            "content":[{"type":"diff","path":"child.txt","oldText":null,"newText":"A"}]
+        }),
+    };
+    let route = |ev: &AcpEvent| mgr.event_target("process-stall", Some("agent-1"), ev).0;
+    *mgr.inner.lock() = Some(streaming_session(Instant::now(), |s| {
+        s.open_tool_ids.insert("parent-task".into());
+    }));
+    assert_eq!(route(&update("")), TurnEventRoute::Drop);
+    // Status-bearing frames are independently meaningful, even for a
+    // sparse stream where a start was not observed.
+    assert_eq!(route(&update("failed")), TurnEventRoute::Live);
+    assert_eq!(route(&update("in_progress")), TurnEventRoute::Live);
+    let parent = mgr.inner.lock().take().unwrap();
+    let id = parent.app_session_id.clone();
+    mgr.background.lock().insert(id.clone(), parent);
+    assert_eq!(route(&update("")), TurnEventRoute::Drop);
+    mgr.background
+        .lock()
+        .get_mut(&id)
+        .unwrap()
+        .open_tool_ids
+        .insert("workerwrite".into());
+    assert_eq!(route(&update("")), TurnEventRoute::Background(id));
+}

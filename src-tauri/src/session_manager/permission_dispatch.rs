@@ -38,6 +38,7 @@ impl SessionManager {
         use PermissionDispatch::*;
         let AcpEvent::PermissionRequest {
             rpc_id,
+            requesting_session_id,
             tool_call_id,
             tool_name,
             title,
@@ -53,12 +54,17 @@ impl SessionManager {
         let _handoff = self.focus_handoff.write();
         // A child may have finished while the pump was busy. Another
         // sibling's activity must not authorize that stale request.
-        let child = raw
-            .get("sessionId")
-            .or_else(|| raw.get("session_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.is_empty() && Some(*id) != agent);
-        let child_active = agent.is_some_and(|agent| source.has_active_child_for(agent, child));
+        let requester = requesting_session_id.as_deref().or_else(|| {
+            raw.get("sessionId")
+                .or_else(|| raw.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+        });
+        let child = requester.filter(|id| Some(*id) != agent);
+        // When the CLI explicitly identifies the parent itself, an unrelated
+        // active child cannot qualify the parent for a detached permission.
+        let child_active = (child.is_some() || requesting_session_id.is_none())
+            && agent.is_some_and(|agent| source.has_active_child_for(agent, child));
         if child.is_some() && !child_active {
             return Cancel;
         }

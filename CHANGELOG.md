@@ -50,6 +50,7 @@ See `docs/llm-wiki/release.md`.
 - Closing a terminal or browser tab during startup releases its listeners.
 - After you relocate a project, existing chats use the new folder for relative paths.
 - Subagents still ask for approval when required after the parent finishes its reply.
+- Approving or denying a subagent's edit no longer leaves the parent chat busy.
 - A late model error stays with the turn that caused it.
 - Saving a chat stops if the existing history cannot be read.
 
@@ -80,6 +81,7 @@ See `docs/llm-wiki/release.md`.
 - 终端或浏览器标签页在启动途中关闭时，会及时移除监听器。
 - 重新定位项目后，原有会话会在新目录中读写相对路径的文件。
 - 主会话回复结束后，仍在运行的子代理会继续按设置请求审批。
+- 允许或拒绝子代理修改文件后，主会话能正常结束并接收下一条消息。
 - 模型延迟返回的错误会显示在对应的那轮对话里。
 - 读取已有会话记录失败时会停止写入，避免覆盖历史消息。
 
