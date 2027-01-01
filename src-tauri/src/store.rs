@@ -1505,6 +1505,22 @@ fn try_update_settings<R>(
     })
 }
 
+/// A custom route may be activated while another window is saving settings.
+/// Work from the locked current row, preserving every field except the mode.
+/// Use the same settings → independent config lock order as the Settings form.
+pub(crate) fn enter_independent_profile() -> Result<bool, String> {
+    try_update_settings(|current| {
+        if current.session_data_mode == "independent" {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        next.session_data_mode = "independent".into();
+        crate::agent_config_edit::sync_runtime_preferences(current, &next)?;
+        *current = next;
+        Ok(true)
+    })
+}
+
 pub async fn save_settings_form(s: &AppSettings) -> Result<(String, String), String> {
     let s = s.clone();
     tokio::task::spawn_blocking(move || {
@@ -4186,6 +4202,60 @@ mod tests {
                 );
                 assert_eq!(text, spawned);
             }
+        });
+    }
+
+    #[test]
+    fn activating_a_custom_route_syncs_existing_runtime_choices_only_to_its_profile() {
+        with_temp_app_home("custom-runtime", |_| {
+            let path = crate::paths::agent_config_toml();
+            fs::write(
+                &path,
+                "[models]\ndefault = \"relay\"\n[model.relay]\nmodel = \"demo\"\nbase_url = \"http://127.0.0.1:8080/v1\"\napi_key = \"test-only\"\n",
+            ).unwrap();
+            update_settings(|s| {
+                s.session_data_mode = "shared".into();
+                s.permission_policy = "deny".into();
+                s.composer_prefs_scope = "session".into();
+                s.subagents_enabled = false;
+                s.experimental_memory = true;
+                s.workflows_enabled = false;
+                s.auto_wake_enabled = true;
+                s.two_pass_compaction_enabled = true;
+            })
+            .unwrap();
+            assert!(crate::providers::ensure_independent_for_custom_route());
+            assert!(!crate::providers::ensure_independent_for_custom_route());
+            let saved = load_settings();
+            assert_eq!(saved.session_data_mode, "independent");
+            assert_eq!(saved.permission_policy, "deny");
+            assert_eq!(saved.composer_prefs_scope, "session");
+            let text = fs::read_to_string(&path).unwrap();
+            let doc: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(doc["model"]["relay"]["api_key"].as_str(), Some("test-only"));
+            assert_eq!(doc["subagents"]["enabled"].as_bool(), Some(false));
+            assert_eq!(doc["memory"]["enabled"].as_bool(), Some(true));
+            assert_eq!(doc["workflows"]["enabled"].as_bool(), Some(false));
+            assert_eq!(doc["workflows_enabled"].as_bool(), Some(false));
+            assert_eq!(doc["features"]["auto_wake"].as_bool(), Some(true));
+            assert_eq!(doc["features"]["two_pass_compaction"].as_bool(), Some(true));
+            assert!(!fs::read_to_string(settings_file())
+                .unwrap()
+                .contains("test-only"));
+        });
+    }
+
+    #[test]
+    fn rejected_runtime_edit_does_not_switch_the_data_directory() {
+        with_temp_app_home("custom-runtime-reject", |_| {
+            let path = crate::paths::agent_config_toml();
+            let conflicting = "workflows = { enabled = true }\n";
+            fs::write(&path, conflicting).unwrap();
+            update_settings(|s| s.session_data_mode = "shared".into()).unwrap();
+            let original = fs::read(settings_file()).unwrap();
+            assert!(enter_independent_profile().is_err());
+            assert_eq!(fs::read(settings_file()).unwrap(), original);
+            assert_eq!(fs::read_to_string(&path).unwrap(), conflicting);
         });
     }
 

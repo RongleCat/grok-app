@@ -725,6 +725,7 @@ fn edit_config<T>(
 ) -> Result<(String, T), String> {
     let path = agent_config_toml();
     with_config_write_lock(|| {
+        crate::agent_home_config::check_independent_config(&path)?;
         let before = read_config_file(&path)?;
         let mut text = before.clone();
         let result = edit(&mut text)?;
@@ -1915,17 +1916,21 @@ pub fn ensure_independent_for_custom_route() -> bool {
         ActiveRoute::Custom { .. } => {}
         ActiveRoute::Official => return false,
     }
-    let mut settings = crate::store::load_settings();
-    if settings.session_data_mode == "independent" {
+    // Fast path on every subsequent spawn. Recheck inside the transaction
+    // after releasing the provider config lock, never save a stale snapshot.
+    if crate::store::load_settings().session_data_mode == "independent" {
         return false;
     }
-    settings.session_data_mode = "independent".into();
-    if let Err(e) = crate::store::save_settings(&settings) {
-        tracing::warn!(
-            target: "providers",
-            "failed to switch session_data_mode to independent for custom route: {e}"
-        );
-        return false;
+    match crate::store::enter_independent_profile() {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            tracing::warn!(
+                target: "providers",
+                "failed to switch session_data_mode to independent for custom route: {e}"
+            );
+            return false;
+        }
     }
     tracing::info!(
         target: "providers",

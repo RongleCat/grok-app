@@ -43,6 +43,37 @@ pub fn normalize_mode(session_data_mode: &str) -> &'static str {
 pub const SHARED_MODE_REFUSED: &str =
     "shared session mode: agent-home config.toml writes refused (never rewrite ~/.grok)";
 
+/// An independent profile can be linked to a user-chosen location, but a
+/// link or hard link back to the terminal profile must never receive App
+/// runtime settings or custom channel credentials.
+pub(crate) fn check_independent_config(path: &Path) -> Result<(), String> {
+    check_profile_boundary(path, &crate::process_util::user_home().join(".grok"))
+}
+
+fn check_profile_boundary(path: &Path, shared: &Path) -> Result<(), String> {
+    let shared = match shared.canonicalize() {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("resolve shared agent home: {e}")),
+    };
+    let target = match path.canonicalize() {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            let parent = path.parent().ok_or("missing agent profile directory")?;
+            parent
+                .canonicalize()
+                .map_err(|e| format!("resolve independent agent home: {e}"))?
+        }
+        Err(e) => return Err(format!("resolve independent config: {e}")),
+    };
+    if target.starts_with(&shared)
+        || same_file::is_same_file(path, shared.join("config.toml")).unwrap_or(false)
+    {
+        return Err(SHARED_MODE_REFUSED.into());
+    }
+    Ok(())
+}
+
 /// Resolve App agent-home `config.toml` for writes.
 ///
 /// - independent → `…/agent-home/config.toml` (ensures app dirs)
@@ -655,6 +686,40 @@ pub fn update_config_toml_if_independent(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn independent_config_rejects_shared_profile_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("terminal");
+        let separate = tmp.path().join("independent");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&separate).unwrap();
+        let target = separate.join("config.toml");
+        let terminal = shared.join("config.toml");
+        // Refuse a redirected directory even before the terminal has a file.
+        assert!(check_profile_boundary(&terminal, &shared).is_err());
+        check_profile_boundary(&target, &shared).unwrap();
+        fs::write(&terminal, "terminal = true").unwrap();
+        fs::hard_link(&terminal, &target).unwrap();
+        assert!(check_profile_boundary(&target, &shared).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_file(&target).unwrap();
+            symlink(&terminal, &target).unwrap();
+            assert!(check_profile_boundary(&target, &shared).is_err());
+            let linked_home = tmp.path().join("alias");
+            symlink(&shared, &linked_home).unwrap();
+            assert!(check_profile_boundary(&linked_home.join("config.toml"), &shared).is_err());
+            // Independent profiles may point at a separately managed file.
+            fs::remove_file(&target).unwrap();
+            let managed = tmp.path().join("managed.toml");
+            fs::write(&managed, "custom = true").unwrap();
+            symlink(&managed, &target).unwrap();
+            check_profile_boundary(&target, &shared).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&terminal).unwrap(), "terminal = true");
+    }
 
     fn temp_app_home(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

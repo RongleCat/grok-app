@@ -349,6 +349,7 @@ pub(crate) fn sync_runtime_preferences(
     }
     let path = crate::agent_home_config::resolve_writable_config_path(&next.session_data_mode)?;
     crate::agent_home_config::edit_config_file(&path, |existing| {
+        crate::agent_home_config::check_independent_config(&path)?;
         let updated = apply_patch_to_toml(existing, &patch)?;
         // Refuse a conflicting custom layout (e.g. an inline table) instead
         // of leaving an unreadable file for the next agent.

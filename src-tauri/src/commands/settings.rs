@@ -80,9 +80,6 @@ pub async fn settings_set(
     let subagent_wt_snap_flip =
         prev.subagent_worktree_snapshot_enabled != settings.subagent_worktree_snapshot_enabled;
     let auto_wake_flip = prev.auto_wake_enabled != settings.auto_wake_enabled;
-    let workflows_flip = crate::agent_home_config::normalize_mode(&settings.session_data_mode)
-        == "independent"
-        && prev.workflows_enabled != settings.workflows_enabled;
     let two_pass_compaction_flip =
         prev.two_pass_compaction_enabled != settings.two_pass_compaction_enabled;
     let preferred_agent_flip = prev.preferred_agent.trim() != settings.preferred_agent.trim();
@@ -200,6 +197,11 @@ pub async fn settings_set(
                 "settings_set: custom route self-healed session_data_mode shared → independent"
             );
         }
+    }
+    // A custom route can self-heal back to the original profile. It must
+    // not terminate active turns when the effective directory did not change.
+    let directory_changed = prev.session_data_mode != settings.session_data_mode;
+    if directory_changed {
         // Rebuild media/fs roots so shared (`~/.grok`) vs independent agent-home
         // switch takes effect for media:// previews immediately.
         crate::path_scope::refresh_from_store();
@@ -208,11 +210,16 @@ pub async fn settings_set(
 
     // The settings form already committed these switches in a single
     // profile edit. In shared mode spawn flags still apply except workflows.
-    let mut need_soft_respawn = memory_flip
+    let workflows_flip = crate::agent_home_config::normalize_mode(&settings.session_data_mode)
+        == "independent"
+        && prev.workflows_enabled != settings.workflows_enabled;
+    let runtime_changed = memory_flip
         || subagents_flip
+        || subagent_wt_snap_flip
         || auto_wake_flip
         || workflows_flip
         || two_pass_compaction_flip;
+    let mut need_soft_respawn = false;
     if todo_gate_flip {
         if let Err(e) = crate::agent_todo_gate::sync_todo_gate_to_agent_profile(
             &settings.session_data_mode,
@@ -230,7 +237,6 @@ pub async fn settings_set(
         ) {
             tracing::warn!("settings_set sync subagent_wt_snap profile: {e}");
         }
-        need_soft_respawn = true;
     }
     if web_search_flip
         || official_aux_inject_flip
@@ -251,8 +257,12 @@ pub async fn settings_set(
     {
         need_soft_respawn = true;
     }
-    if need_soft_respawn {
-        mgr.soft_respawn_with_reason(&app, "settings_spawn").await;
+    if !directory_changed {
+        if runtime_changed {
+            mgr.refresh_runtime_preferences(&app).await;
+        } else if need_soft_respawn {
+            mgr.soft_respawn_with_reason(&app, "settings_spawn").await;
+        }
     }
 
     if let Err(e) = crate::tray::refresh_menu(&app) {

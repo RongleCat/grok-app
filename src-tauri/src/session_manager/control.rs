@@ -153,6 +153,59 @@ impl SessionManager {
         }
     }
 
+    /// Runtime switches are copied once, at spawn, including on ownerless
+    /// prewarms. Wait for a connect to finish publishing before invalidating
+    /// the old bindings. Do not clear session IDs, approvals or turn state.
+    pub(crate) async fn refresh_runtime_preferences(&self, app: &AppHandle) {
+        let (prewarm, sessions) = {
+            let _connect = self.connect_lock.lock().await;
+            self.mark_runtime_preferences_changed()
+        };
+        // Sends and connects check the pending flag before reusing a binding.
+        // A running parent or a detached child keeps it until safe to reload.
+        let refresh = futures_util::future::join_all(
+            sessions
+                .iter()
+                .map(|id| self.flush_pending_soft_respawn(app, id)),
+        );
+        // Teardown has a per-process timeout. A pool of idle agents must not
+        // make a single settings save wait for those timeouts in sequence.
+        tokio::join!(refresh, async {
+            if let Some(acp) = prewarm {
+                Self::kill_acp_bounded(&acp).await;
+            }
+        });
+    }
+
+    fn mark_runtime_preferences_changed(&self) -> (Option<Arc<AcpClient>>, Vec<String>) {
+        let prewarm = self.retire_prewarm();
+        let _handoff = self.focus_handoff.write();
+        let mut ids = Vec::new();
+        if let Some(s) = self.inner.lock().as_ref().filter(|s| s.acp.is_some()) {
+            ids.push(s.app_session_id.clone());
+        }
+        for s in self.background.lock().values().filter(|s| s.acp.is_some()) {
+            ids.push(s.app_session_id.clone());
+        }
+        ids.extend(self.parked.lock().keys().cloned());
+        let mut pending = self.pending_soft_respawn.lock();
+        for id in &ids {
+            pending
+                .entry(id.clone())
+                .or_insert_with(|| "settings_spawn".into());
+        }
+        (prewarm, ids)
+    }
+
+    fn retire_prewarm(&self) -> Option<Arc<AcpClient>> {
+        let mut slot = self.prewarm.lock();
+        self.invalidate_prewarm_epoch();
+        match std::mem::replace(&mut *slot, PrewarmState::None) {
+            PrewarmState::Ready(p) => Some(p.acp),
+            PrewarmState::Spawning { .. } | PrewarmState::None => None,
+        }
+    }
+
     /// Soft-respawn and tell the UI why the agent process was reloaded.
     pub async fn soft_respawn_with_reason(&self, app: &AppHandle, reason: &str) {
         if self.detach_live_for_soft_respawn(reason).await {
@@ -603,16 +656,11 @@ impl SessionManager {
 
         // New-chat prewarm (spawn+init+auth, no session). Connect prefers this
         // slot — leaving it alive after auth rebind reuses stale credentials.
-        self.invalidate_prewarm_epoch();
-        let prewarm_count = {
-            let mut pw = self.prewarm.lock();
-            match std::mem::replace(&mut *pw, PrewarmState::None) {
-                PrewarmState::Ready(p) => {
-                    acps.push(p.acp);
-                    1
-                }
-                PrewarmState::Spawning { .. } | PrewarmState::None => 0,
-            }
+        let prewarm_count = if let Some(acp) = self.retire_prewarm() {
+            acps.push(acp);
+            1
+        } else {
+            0
         };
 
         DrainedAgents {
@@ -1521,6 +1569,103 @@ mod recycle_tests {
     use crate::store::SessionMeta;
 
     include!("relocation_tests.rs");
+
+    #[test]
+    fn runtime_refresh_discards_ready_and_inflight_prewarms() {
+        let mgr = SessionManager::new();
+        let acp = AcpClient::test_stub(true);
+        *mgr.prewarm.lock() = PrewarmState::Ready(PrewarmedProcess {
+            acp: acp.clone(),
+            process_id: "warming".into(),
+            policy: PermissionPolicy::Ask,
+            effort: None,
+            sandbox_profile: None,
+            model_id: None,
+            created_at: Instant::now(),
+            created_wall: chrono::Utc::now(),
+            backend: "grok_agent_stdio".into(),
+        });
+        let (retired, ids) = mgr.mark_runtime_preferences_changed();
+        assert!(Arc::ptr_eq(&retired.unwrap(), &acp));
+        assert!(ids.is_empty());
+        assert!(matches!(*mgr.prewarm.lock(), PrewarmState::None));
+
+        let epoch = mgr.prewarm_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        *mgr.prewarm.lock() = PrewarmState::Spawning {
+            since: Instant::now(),
+        };
+        assert!(mgr.mark_runtime_preferences_changed().0.is_none());
+        assert!(matches!(*mgr.prewarm.lock(), PrewarmState::None));
+        assert_ne!(
+            mgr.prewarm_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            epoch
+        );
+    }
+
+    #[test]
+    fn runtime_refresh_preserves_busy_parents_children_and_existing_policy_changes() {
+        use crate::acp_client::{parse_subagent_update, AcpEvent};
+        let mgr = SessionManager::new();
+        let mut parent = ready_session("parent", "parent-p", "wire", "official");
+        let child_owner = AcpClient::test_stub(true);
+        parent.acp = Some(child_owner.clone());
+        parent.sent_prompt_this_visit = true;
+        *mgr.inner.lock() = Some(parent);
+        mgr.try_park_live().unwrap();
+        let note = |kind| {
+            let Some(AcpEvent::Subagent(sub)) =
+                parse_subagent_update(kind, &serde_json::json!({"subagent_id": "child"}))
+            else {
+                panic!("missing subagent event");
+            };
+            child_owner.note_subagent("wire", &sub);
+        };
+        note("subagent_spawned");
+
+        let mut bg = ready_session("background", "bg-p", "bg-wire", "official");
+        bg.acp = Some(AcpClient::test_stub(true));
+        bg.prompt_in_flight = true;
+        mgr.background.lock().insert("background".into(), bg);
+        let mut live = ready_session("live", "live-p", "live-wire", "official");
+        live.acp = Some(AcpClient::test_stub(true));
+        live.policy = PermissionPolicy::Deny;
+        live.pending_permission_rpc_id = Some(8);
+        *mgr.inner.lock() = Some(live);
+        mgr.pending_soft_respawn
+            .lock()
+            .insert("live".into(), "permission_policy".into());
+
+        let (_, ids) = mgr.mark_runtime_preferences_changed();
+        assert_eq!(ids.len(), 3);
+        for id in &ids {
+            assert!(mgr.take_pending_respawn(id).is_none());
+        }
+        assert!(child_owner.is_alive());
+        assert_eq!(mgr.pending_soft_respawn.lock().len(), 3);
+        {
+            let mut live = mgr.inner.lock();
+            let s = live.as_mut().unwrap();
+            assert_eq!(s.policy, PermissionPolicy::Deny);
+            assert_eq!(s.pending_permission_rpc_id.take(), Some(8));
+        }
+        let detached = mgr.take_pending_respawn("live").unwrap();
+        assert!(detached.live);
+        assert_eq!(detached.reason, "permission_policy");
+        let live = mgr.inner.lock();
+        let s = live.as_ref().unwrap();
+        assert_eq!(s.meta.agent_session_id.as_deref(), Some("live-wire"));
+        assert!(s.acp.is_none());
+        drop(live);
+        mgr.background
+            .lock()
+            .get_mut("background")
+            .unwrap()
+            .prompt_in_flight = false;
+        assert!(!mgr.take_pending_respawn("background").unwrap().live);
+        note("subagent_finished");
+        assert!(!mgr.take_pending_respawn("parent").unwrap().live);
+        assert!(mgr.pending_soft_respawn.lock().is_empty());
+    }
 
     #[test]
     fn session_is_busy_is_false_when_untracked() {
