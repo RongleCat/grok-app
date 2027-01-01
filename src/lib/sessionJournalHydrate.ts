@@ -404,6 +404,17 @@ export async function hydrateSessionJournal(opts: {
     store.rememberDiskSnapshot(sessionId, fromDisk ? undefined : cachedBeforePaint, stripped);
     if (fromDisk && revision) seedSessionJournalPoll(sessionId, revision, stripped);
     if (warm) seedSessionJournalPoll(sessionId, revision, stripped, warm.prefix);
+    // A host prompt can arrive before the first snapshot. Reuse only the
+    // exact disk rows, never the prompt itself or a mixed/optimistic cache.
+    if (revision && !initial?.length && cachedBeforePaint?.length === 1 &&
+        mapped.length && stripped.length === mapped.length + 1) {
+      const prompt = cachedBeforePaint[0]!;
+      if (prompt === stripped[mapped.length] && prompt.role === "user" &&
+          !prompt.marker && !prompt.streaming && !prompt.isError && isHostPromptId(prompt.id) &&
+          mapped.every((row, i) => row === stripped[i] && row.id !== prompt.id)) {
+        seedSessionJournalPoll(sessionId, revision, stripped, { disk: mapped, length: mapped.length });
+      }
+    }
 
     const refinePromise = reconcile
       ? undefined

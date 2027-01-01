@@ -157,6 +157,43 @@ it("never seeds a mixed projection when a live send wins the cold read race", as
   expect(read).toHaveBeenLastCalledWith(id, "", undefined);
 });
 
+const firstPrompt = { role: "user", id: "550e8400-e29b-41d4-a716-446655440000", content: "new" } as const;
+
+it("reuses an exact cold disk prefix without confirming an early host prompt", async () => {
+  const read = vi.mocked(api.pollSessionJournal)
+    .mockResolvedValueOnce({ revision: revision(0), messages: history })
+    .mockResolvedValueOnce({ revision: revision(1), messages: null });
+  const poll = startPoll();
+  const pending = open();
+  store.setMessages([firstPrompt]);
+  expect((await pending).status).toBe("applied");
+  const painted = store.getMessages();
+  expect(painted.map(row => row.content)).toEqual(["old", "complete", "new"]);
+  expect(store.isConfirmedSnapshot(id, painted)).toBe(false);
+  cancelSessionJournalPoll(id, "new-turn");
+  store.setMessages([...painted, { role: "assistant", id: "a2", content: "new reply" }]);
+  poll.schedule(id);
+  expect(read).toHaveBeenLastCalledWith(id, "", revision(0));
+});
+
+it.each([
+  { name: "queued", rows: [{ ...firstPrompt, id: "queued" }] },
+  { name: "interjection", rows: [{ ...firstPrompt, marker: "interjection" }] },
+  { name: "wake", rows: [{ ...firstPrompt, marker: "auto_wake" }] },
+  { name: "corrected reply", rows: [{ role: "assistant" as const, id: "a", content: "latest" }, firstPrompt] },
+])("does not reuse a cold prefix with an early $name", async ({ rows }) => {
+  const read = vi.mocked(api.pollSessionJournal)
+    .mockResolvedValueOnce({ revision: revision(0), messages: history })
+    .mockResolvedValueOnce({ revision: revision(1), messages: null });
+  const poll = startPoll();
+  const pending = open();
+  store.setMessages(rows);
+  expect((await pending).status).toBe("applied");
+  expect(store.isConfirmedSnapshot(id, store.getMessages())).toBe(false);
+  poll.schedule(id);
+  expect(read).toHaveBeenLastCalledWith(id, "", undefined);
+});
+
 function warmToolHistory() {
   const rows = Array.from({ length: 8200 }, (_, i) => ({
     id: String(i), role: i % 2 ? "assistant" : "user", content: "row " + i, createdAt,
