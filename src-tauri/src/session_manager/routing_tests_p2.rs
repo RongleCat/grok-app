@@ -591,6 +591,7 @@ fn parked_for(live: &LiveSession, sent_prompt_this_visit: bool) -> ParkedAgent {
         product_mode: live.product_mode.clone(),
         project_path: live.project_path.clone(),
         policy: live.policy,
+        allow_cache: SessionAllowCache::default(),
         sandbox_profile: None,
         needs_history_bootstrap: live.needs_history_bootstrap,
         backend: live.backend.clone(),

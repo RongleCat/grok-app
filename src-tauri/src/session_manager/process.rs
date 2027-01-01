@@ -10,7 +10,6 @@ use uuid::Uuid;
 use crate::acp_client::AcpClient;
 use crate::error::{AgentError, AgentErrorCode};
 use crate::journal_throttle::JournalWriteThrottle;
-use crate::permission::SessionAllowCache;
 use crate::process_limits::{
     can_spawn_process, is_idle_expired, normalize_idle_minutes, normalize_max_concurrent,
     parked_slots_to_free_for_spawn, process_limit_message,
@@ -519,7 +518,7 @@ impl SessionManager {
         Self::clear_provider_retry_memory(s);
     }
 
-    fn parked_agent_from_ready(s: &LiveSession, acp: Arc<AcpClient>) -> ParkedAgent {
+    fn parked_agent_from_ready(s: &mut LiveSession, acp: Arc<AcpClient>) -> ParkedAgent {
         let sandbox_profile = acp.sandbox_profile();
         ParkedAgent {
             process_id: s.process_id.clone(),
@@ -532,6 +531,7 @@ impl SessionManager {
             product_mode: s.product_mode.clone(),
             project_path: s.project_path.clone(),
             policy: s.policy,
+            allow_cache: std::mem::take(&mut s.allow_cache),
             sandbox_profile,
             needs_history_bootstrap: s.needs_history_bootstrap,
             backend: s.backend.clone(),
@@ -709,6 +709,7 @@ impl SessionManager {
 
     /// If a background session finished its turn (Ready, no open tools), park warm.
     pub(super) fn promote_background_ready_to_parked(&self, app_session_id: &str) {
+        let _handoff = self.focus_handoff.write();
         let mut bg = self.background.lock();
         let ready = bg.get(app_session_id).is_some_and(|s| {
             matches!(s.fsm.state(), SessionState::Ready)
@@ -719,6 +720,7 @@ impl SessionManager {
                 && s.deferred_prompt_complete.is_none()
                 && s.pending_plan_rpc_id.is_none()
                 && s.pending_ask_user_rpc_id.is_none()
+                && s.pending_permission_rpc_id.is_none()
                 && s.acp.as_ref().is_some_and(|c| c.is_alive())
         });
         if !ready {
@@ -731,7 +733,7 @@ impl SessionManager {
         let Some(acp) = s.acp.take() else {
             return;
         };
-        let parked = Self::parked_agent_from_ready(&s, acp);
+        let parked = Self::parked_agent_from_ready(&mut s, acp);
         self.parked
             .lock()
             .insert(parked.app_session_id.clone(), parked);
@@ -741,7 +743,8 @@ impl SessionManager {
         );
     }
 
-    /// Promote a parked agent into the live slot (caller must have cleared live).
+    /// The caller holds focus_handoff.write() through insertion into either
+    /// live or background. Never leave the shell detached during an RPC.
     pub(super) fn unpark_to_live(&self, app_session_id: &str) -> Option<LiveSession> {
         let parked = self.parked.lock().remove(app_session_id)?;
         if !parked.acp.is_alive() {
@@ -771,7 +774,7 @@ impl SessionManager {
             effort: parked.effort,
             product_mode: parked.product_mode,
             project_path: parked.project_path,
-            allow_cache: SessionAllowCache::default(),
+            allow_cache: parked.allow_cache,
             policy: parked.policy,
             provider_retry_attempt: 0,
             provider_retry_aborted: false,
@@ -810,6 +813,12 @@ impl SessionManager {
     /// at park time: a viewed-only chat stays closed, and a chat that already
     /// sent can still open the follow-up.
     pub(super) fn requeue_parked_as_background(&self, app_session_id: &str) -> bool {
+        let _handoff = self.focus_handoff.write();
+        self.requeue_parked_as_background_locked(app_session_id)
+    }
+
+    /// A child permission already owns focus_handoff.write() during lookup.
+    pub(super) fn requeue_parked_as_background_locked(&self, app_session_id: &str) -> bool {
         if self.background.lock().contains_key(app_session_id) {
             return true;
         }
@@ -828,7 +837,7 @@ impl SessionManager {
         self.background.lock().insert(sid, live);
         tracing::info!(
             session = %app_session_id,
-            "workflow follow-up requeued parked session to background"
+            "requeued parked session to background"
         );
         true
     }
@@ -841,8 +850,13 @@ impl SessionManager {
     /// temporaries), locking background→inner while `try_park_live` locked
     /// inner→background — an ABBA deadlock that froze streaming ("thinking"
     /// stuck) and every session command (export, stop, state) until force-quit.
+    #[cfg(test)]
     pub(super) fn promote_background_to_live(&self, target_sid: &str) -> bool {
         let _handoff = self.focus_handoff.write();
+        self.promote_background_to_live_locked(target_sid)
+    }
+
+    pub(super) fn promote_background_to_live_locked(&self, target_sid: &str) -> bool {
         let removed = self.background.lock().remove(target_sid);
         let Some(live) = removed else {
             return false;
@@ -946,9 +960,12 @@ impl SessionManager {
         }) {
             return Ok(true);
         }
-        let in_background = self.background.lock().contains_key(target_sid);
-        let in_parked = self.parked.lock().contains_key(target_sid);
-        if !in_background && !in_parked {
+        let warm = {
+            let _handoff = self.focus_handoff.read();
+            let in_background = self.background.lock().contains_key(target_sid);
+            in_background || self.parked.lock().contains_key(target_sid)
+        };
+        if !warm {
             return Ok(false);
         }
 
@@ -964,20 +981,20 @@ impl SessionManager {
         }
         let _ = self.inner.lock().take();
 
-        if in_background && self.promote_background_to_live(target_sid) {
-            tracing::info!("acp focus: background → live sid={target_sid}");
-            self.emit_live_pending_stream(app);
-            Self::emit_state(app, &self.snapshot());
-            return Ok(true);
+        // The target may have moved in either direction while the previous
+        // live shell was being parked. Re-check both under one handoff.
+        {
+            let _handoff = self.focus_handoff.write();
+            if !self.promote_background_to_live_locked(target_sid) {
+                let Some(live) = self.unpark_to_live(target_sid) else {
+                    return Ok(false);
+                };
+                *self.inner.lock() = Some(live);
+            }
         }
-        if let Some(live) = self.unpark_to_live(target_sid) {
-            *self.inner.lock() = Some(live);
-            tracing::info!("acp focus: parked → live sid={target_sid}");
-            Self::emit_state(app, &self.snapshot());
-            return Ok(true);
-        }
-        // Parked process died between the check and the promote → cold spawn.
-        Ok(false)
+        self.emit_live_pending_stream(app);
+        Self::emit_state(app, &self.snapshot());
+        Ok(true)
     }
 
     /// Ensure `target_sid` can accept a prompt **without** demoting a different
@@ -1023,20 +1040,10 @@ impl SessionManager {
                 && s.acp.as_ref().is_some_and(|c| c.is_alive())
                 && Self::live_session_is_busy(s)
         });
-        if live_busy_other && self.parked.lock().contains_key(target_sid) {
-            if let Some(live) = self.unpark_to_live(target_sid) {
-                // unpark_to_live builds a LiveSession; place it into background
-                // so the busy live focus is not demoted.
-                let sid = live.app_session_id.clone();
-                let snap = Self::snapshot_from_live(&live);
-                self.background.lock().insert(sid.clone(), live);
-                tracing::info!(
-                    "acp promptable: parked → background sid={sid} (live busy preserved)"
-                );
-                Self::emit_runtime(app, &snap);
-                return Ok(true);
-            }
-            // Parked process died — fall through to focus / cold path.
+        let parked_target = live_busy_other && self.parked.lock().contains_key(target_sid);
+        if parked_target && self.requeue_parked_as_background(target_sid) {
+            self.emit_for_session(app, target_sid);
+            return Ok(true);
         }
 
         // Default: promote into live focus (may demote Ready live → parked,
@@ -1643,6 +1650,25 @@ impl SessionManager {
         }
     }
 
+    pub(super) fn turn_error_row(id: String, code: &str, detail: &str) -> ChatMessageStored {
+        // Persist machine-readable code first so the frontend can i18n the summary.
+        let content = if detail.is_empty() {
+            format!("**{code}**")
+        } else {
+            format!("**{code}**\n\n{detail}")
+        };
+        ChatMessageStored {
+            id,
+            role: "assistant".into(),
+            content,
+            thought: None,
+            created_at: chrono::Utc::now(),
+            is_error: true,
+            attachments: None,
+            marker: None,
+        }
+    }
+
     /// Prepare a chat-visible error for a failed turn (retries exhausted, RPC fail, …).
     /// Caller commits via [`Self::commit_turn_boundary_persist`] after locks drop so
     /// the optimistic thinking bubble becomes a record without holding session locks
@@ -1669,12 +1695,8 @@ impl SessionManager {
         let mid = turn_error_message_id(s.streaming_message_id.as_deref(), keep_partial);
         let code = err.code.as_str();
         let detail = sanitize_error_detail(err.message.trim());
-        // Persist machine-readable code first so the frontend can i18n the summary.
-        let content = if detail.is_empty() {
-            format!("**{code}**")
-        } else {
-            format!("**{code}**\n\n{detail}")
-        };
+        let message = Self::turn_error_row(mid.clone(), code, &detail);
+        let content = message.content.clone();
         s.meta.updated_at = chrono::Utc::now();
         // Clear *all* busy markers (including deferred prompt_complete / open tools).
         // Leaving them set after fail_with left the session as Disconnected+busy,
@@ -1684,16 +1706,7 @@ impl SessionManager {
         PendingTurnBoundaryPersist {
             stream_flush,
             session_id: s.app_session_id.clone(),
-            message: ChatMessageStored {
-                id: mid.clone(),
-                role: "assistant".into(),
-                content: content.clone(),
-                thought: None,
-                created_at: chrono::Utc::now(),
-                is_error: true,
-                attachments: None,
-                marker: None,
-            },
+            message,
             meta: s.meta.clone(),
             emit_event: "session://turn_error",
             emit_payload: serde_json::json!({

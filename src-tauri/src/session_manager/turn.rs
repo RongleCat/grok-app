@@ -6,7 +6,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
-use crate::acp_client::{AcpClient, AskUserOutcome, PermissionOutcome};
+use crate::acp_client::{AcpClient, AskUserOutcome, PermissionOutcome, PromptTurn};
 use crate::error::AgentErrorCode;
 use crate::journal_throttle::is_paragraph_break;
 use crate::mock_acp::{self, StreamChunk};
@@ -643,7 +643,11 @@ impl SessionManager {
             // bound” id may belong to another App session — prompts must
             // target this chat's own agent session.
             let outcome = acp
-                .prompt_for(&agent_sid, &agent_prompt, Some(&turn_id))
+                .prompt_for(
+                    &agent_sid,
+                    &agent_prompt,
+                    Some(PromptTurn::new(&turn_sid, &turn_id)),
+                )
                 .await;
             match outcome {
                 Err(e) => {

@@ -7,13 +7,9 @@ use uuid::Uuid;
 
 use crate::acp_client::{
     provider_retry_abort_error, provider_retry_abort_rpc_message, should_abort_provider_retry_ex,
-    AcpEvent, PermissionOutcome, StreamKind, HOST_PROVIDER_MAX_RETRIES,
+    AcpEvent, StreamKind, HOST_PROVIDER_MAX_RETRIES,
 };
 use crate::journal_throttle::is_paragraph_break;
-use crate::permission::{
-    coerce_wire_option_id_for_tool, extract_shell_command, may_auto_allow, may_auto_deny,
-    permission_path_target, permission_preview_text, resolve_reject_option_id, scope_key,
-};
 use crate::session_fsm::SessionState;
 use crate::store::{self, ChatMessageStored};
 
@@ -248,6 +244,20 @@ impl SessionManager {
         session_id: Option<&str>,
         ev: AcpEvent,
     ) {
+        // A fallback's real result can arrive after focus changed or another
+        // prompt began, even after the original shell was parked. Never use
+        // the current process owner as a proxy for the originating App turn.
+        if let AcpEvent::Error { turn, error } = ev {
+            self.record_late_prompt_error(app, process_id, session_id, turn, error)
+                .await;
+            return;
+        }
+        if let (Some(agent), AcpEvent::Subagent(sub)) = (session_id, &ev) {
+            if sub.phase == crate::acp_client::SubagentPhase::Finished {
+                self.finish_child_permission(app, process_id, agent, &sub.subagent_id)
+                    .await;
+            }
+        }
         if self.forward_task_update(process_id, session_id, &ev, |topic, payload| {
             let _ = app.emit(topic, payload);
         }) {
@@ -553,202 +563,9 @@ impl SessionManager {
                 Self::emit_state(app, &self.snapshot());
                 Self::emit_empty_run_if_any(app, empty_run);
             }
-            AcpEvent::PermissionRequest {
-                rpc_id,
-                tool_call_id,
-                tool_name,
-                title,
-                options,
-                raw,
-            } => {
-                // During session/load replay, never surface a permission UI or
-                // leave the agent blocked on a historical tool approval.
-                let replay_acp = {
-                    let guard = self.inner.lock();
-                    guard.as_ref().and_then(|s| {
-                        if Self::is_session_load_replay(s) {
-                            s.acp.clone()
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(acp) = replay_acp {
-                    // CLI wire optionIds are hyphenated (#523 / #542).
-                    let option_id =
-                        coerce_wire_option_id_for_tool("allow_once", None, &options, &tool_name);
-                    tracing::debug!(
-                        "acp permission auto-resolved during load replay tool={tool_name}"
-                    );
-                    let _ = acp
-                        .respond_permission(rpc_id, PermissionOutcome::Selected { option_id })
-                        .await;
-                    return;
-                }
-
-                let preview = permission_preview_text(&raw, &title);
-                let path_target = permission_path_target(&raw, &tool_name);
-                let shell_command = extract_shell_command(&raw);
-                let sk_source = if path_target.is_empty() {
-                    title.clone()
-                } else {
-                    path_target.clone()
-                };
-                let sk = scope_key(&tool_name, &sk_source);
-                let (auto, auto_deny, session_id, project_path) = {
-                    let mut guard = self.inner.lock();
-                    if let Some(s) = guard.as_mut() {
-                        Self::touch_activity_locked(s);
-                        let _ = s.fsm.await_permission();
-                        // Use live session policy (updated by chip / settings_set / set_policy).
-                        // Do NOT re-read only global settings — project/session scope would break.
-                        let root = s.project_path.as_ref().map(std::path::PathBuf::from);
-                        let auto = may_auto_allow(
-                            s.policy,
-                            &s.allow_cache,
-                            &sk,
-                            root.as_deref(),
-                            &path_target,
-                            &tool_name,
-                            &shell_command,
-                        );
-                        let auto_deny = !auto && may_auto_deny(s.policy);
-                        (
-                            auto,
-                            auto_deny,
-                            s.app_session_id.clone(),
-                            s.project_path.clone(),
-                        )
-                    } else {
-                        return;
-                    }
-                };
-                if auto {
-                    let acp = self.inner.lock().as_ref().and_then(|s| s.acp.clone());
-                    if let Some(acp) = acp {
-                        // Grok Build CLI publishes hyphenated wire optionIds
-                        // (`allow-once`, `always-allow`, …). Underscore fallbacks
-                        // are rejected as "unknown permission option" (#523 / #542).
-                        let option_id = coerce_wire_option_id_for_tool(
-                            "allow_once",
-                            None,
-                            &options,
-                            &tool_name,
-                        );
-                        let _ = acp
-                            .respond_permission(rpc_id, PermissionOutcome::Selected { option_id })
-                            .await;
-                        crate::audit_ledger::record_permission(
-                            Some(&session_id),
-                            project_path.as_deref(),
-                            &tool_name,
-                            "auto_allow",
-                            Some(&title),
-                        );
-                        let mut pending_emits = Vec::new();
-                        let mut pending_persists = Vec::new();
-                        let empty = {
-                            let mut guard = self.inner.lock();
-                            if let Some(s) = guard.as_mut() {
-                                if s.fsm.state() == SessionState::AwaitingPermission {
-                                    let _ = s.fsm.permission_resolved_continue();
-                                }
-                                Self::try_finish_deferred_prompt_complete(
-                                    s,
-                                    Some(&mut pending_emits),
-                                    Some(&mut pending_persists),
-                                )
-                                .flatten()
-                            } else {
-                                None
-                            }
-                        };
-                        Self::emit_stream_payloads(app, pending_emits);
-                        Self::commit_session_persists(Some(app), pending_persists);
-                        Self::emit_empty_run_if_any(app, empty);
-                    }
-                } else if auto_deny {
-                    let acp = self.inner.lock().as_ref().and_then(|s| s.acp.clone());
-                    if let Some(acp) = acp {
-                        let option_id = resolve_reject_option_id(&options);
-                        let _ = acp
-                            .respond_permission(rpc_id, PermissionOutcome::Selected { option_id })
-                            .await;
-                        crate::audit_ledger::record_permission(
-                            Some(&session_id),
-                            project_path.as_deref(),
-                            &tool_name,
-                            "auto_deny",
-                            Some(&title),
-                        );
-                        let mut pending_emits = Vec::new();
-                        let mut pending_persists = Vec::new();
-                        let empty = {
-                            let mut guard = self.inner.lock();
-                            if let Some(s) = guard.as_mut() {
-                                if s.fsm.state() == SessionState::AwaitingPermission {
-                                    let _ = s.fsm.permission_resolved_continue();
-                                }
-                                Self::try_finish_deferred_prompt_complete(
-                                    s,
-                                    Some(&mut pending_emits),
-                                    Some(&mut pending_persists),
-                                )
-                                .flatten()
-                            } else {
-                                None
-                            }
-                        };
-                        Self::emit_stream_payloads(app, pending_emits);
-                        Self::commit_session_persists(Some(app), pending_persists);
-                        Self::emit_empty_run_if_any(app, empty);
-                    }
-                } else {
-                    crate::audit_ledger::remember_permission(
-                        &session_id,
-                        rpc_id,
-                        &tool_name,
-                        Some(&title),
-                    );
-                    let req = UiPermissionRequest {
-                        rpc_id,
-                        session_id,
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        title,
-                        preview: preview.chars().take(2000).collect(),
-                        scope_key: sk,
-                        options: options.clone(),
-                    };
-                    // Track pending permission + process generation so recycle
-                    // can invalidate stale UI bars (#524). Keep the full UI
-                    // payload so a remounted WebView can recover the card.
-                    {
-                        let mut guard = self.inner.lock();
-                        if let Some(s) = guard.as_mut() {
-                            s.pending_permission_rpc_id = Some(rpc_id);
-                            s.pending_permission_options = Some(options);
-                            s.pending_permission_tool_name = Some(tool_name.clone());
-                            s.pending_permission_ui = Some(req.clone());
-                            let command = crate::session_manager::extract_tool_input(&raw)
-                                .unwrap_or_default();
-                            crate::turn_lease::update_active(
-                                &s.app_session_id,
-                                "permission_prompt",
-                                true,
-                                Some(crate::turn_lease::PendingTool {
-                                    tool_call_id: tool_call_id.clone(),
-                                    tool_name: tool_name.clone(),
-                                    title: req.title.clone(),
-                                    command,
-                                }),
-                            );
-                        }
-                    }
-                    crate::mirror::fanout_event(app, "session://permission", &req);
-                    Self::emit_state(app, &self.snapshot());
-                }
-            }
+            // Reverse permission RPCs are resolved by the source pump
+            // before ordinary turn routing, including for parked parents.
+            AcpEvent::PermissionRequest { .. } | AcpEvent::Error { .. } => (),
             AcpEvent::ToolCall {
                 tool_call_id,
                 title,
@@ -1105,28 +922,6 @@ impl SessionManager {
                 };
                 // Emit the stored payload so a restore and a live emit cannot drift.
                 crate::mirror::fanout_event(app, "session://ask_user", &pending);
-            }
-            AcpEvent::Error { error } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                {
-                    let mut guard = self.inner.lock();
-                    if let Some(s) = guard.as_mut() {
-                        if !s.provider_retry_aborted {
-                            pending_persists.push(PendingSessionPersist::TurnBoundary(Box::new(
-                                Self::prepare_turn_error(s, &error, &mut pending_emits),
-                            )));
-                        } else {
-                            // Retry path already recorded the error; still drop busy
-                            // markers so reconnect is not stuck Disconnected+busy.
-                            Self::release_failed_turn_markers(s, Some(&mut pending_emits));
-                        }
-                        let _ = s.fsm.fail_with(error);
-                    }
-                }
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
-                Self::emit_state(app, &self.snapshot());
             }
             AcpEvent::ProcessExited { code } => {
                 let mut gate_invalidations: Vec<serde_json::Value> = Vec::new();

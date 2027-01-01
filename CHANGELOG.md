@@ -48,6 +48,10 @@ See `docs/llm-wiki/release.md`.
 - Rewinding a chat clears outdated file changes from Review.
 - Review shows the current Git diff when it differs from an earlier edit.
 - Closing a terminal or browser tab during startup releases its listeners.
+- After you relocate a project, existing chats use the new folder for relative paths.
+- Subagents still ask for approval when required after the parent finishes its reply.
+- A late model error stays with the turn that caused it.
+- Saving a chat stops if the existing history cannot be read.
 
 **中文 · 修复**
 
@@ -74,18 +78,26 @@ See `docs/llm-wiki/release.md`.
 - 回退会话后，审查面板会移除已撤回的变更记录。
 - 旧的修改记录与当前文件不一致时，审查面板默认显示 Git 的实际差异。
 - 终端或浏览器标签页在启动途中关闭时，会及时移除监听器。
+- 重新定位项目后，原有会话会在新目录中读写相对路径的文件。
+- 主会话回复结束后，仍在运行的子代理会继续按设置请求审批。
+- 模型延迟返回的错误会显示在对应的那轮对话里。
+- 读取已有会话记录失败时会停止写入，避免覆盖历史消息。
 
 ### Changed
 
 - Long sessions release tool details and saved chats sooner to reduce memory use.
 - Long chats open faster and load tool details as you scroll.
 - Repeated images share a single thumbnail request.
+- Long chats update faster as replies and tool results arrive.
+- Saving one busy chat no longer holds up writes to unrelated chats.
 
 **中文 · 优化**
 
 - 长时间使用时，应用会及时释放已结束的工具调用和已保存的会话缓存。
 - 长会话打开更快，展开大量工具记录时会随滚动加载详情。
 - 同一张图片在多处显示时，只需请求一次缩略图。
+- 长会话收到新回复和工具结果时，界面更新更快。
+- 一个会话保存较慢时，其他会话也能同时写入。
 
 ## [0.2.54] - 2026-12-24
 

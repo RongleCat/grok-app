@@ -22,6 +22,25 @@ use super::fork_trim::{
 };
 use super::*;
 
+/// A queued UI/API connect may still carry the path from before a project
+/// relocation. Resolve the binding *inside* connect_lock from the fresh index.
+/// A linked worktree belongs to the session, not to the sidebar's parent row.
+pub(super) fn session_cwd<'a>(
+    project: Option<&'a store::Project>,
+    worktree: Option<&'a str>,
+    hint: Option<&'a str>,
+) -> Option<&'a str> {
+    let Some(project) = project else {
+        return hint;
+    };
+    Some(
+        worktree
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !project.is_ssh_remote())
+            .unwrap_or(&project.path),
+    )
+}
+
 /// Drops `connect_lock` holder diagnostics when the lock guard goes out of
 /// scope — including on task abort, where tokio drops the future's stack.
 struct ConnectHolderGuard {
@@ -369,50 +388,32 @@ impl SessionManager {
         }
 
         let projects = store::load_projects();
-        let bound_alias = meta.project_id.as_deref().and_then(|pid| {
-            projects
-                .iter()
-                .find(|p| p.id == pid)
-                .and_then(|p| p.ssh_alias.as_deref())
-        });
+        let bound_project = meta
+            .project_id
+            .as_deref()
+            .and_then(|pid| projects.iter().find(|p| p.id == pid));
+        let bound_alias = bound_project.and_then(|p| p.ssh_alias.as_deref());
         let path_hint = project_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let path_alias = path_hint.and_then(|path| {
-            projects
-                .iter()
-                .find(|p| p.path == path)
-                .and_then(|p| p.ssh_alias.as_deref())
-        });
+        let path_alias = path_hint
+            .filter(|_| bound_project.is_none())
+            .and_then(|path| projects.iter().find(|p| p.path == path))
+            .and_then(|p| p.ssh_alias.as_deref());
         let ssh_alias = crate::ssh_remote::pick_ssh_alias(
             ssh_alias_explicit.as_deref(),
             bound_alias,
             path_alias,
         );
 
-        // Resolve cwd: explicit path → session's project path → general workspace.
         // Never use process cwd (Dock-launched macOS apps often have cwd `/`).
-        let cwd = {
-            let from_arg = project_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from);
-            let from_meta = meta.project_id.as_deref().and_then(|pid| {
-                if pid == store::GENERAL_PROJECT_ID {
-                    return None;
-                }
-                projects
-                    .iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| std::path::PathBuf::from(&p.path))
-            });
-            from_arg.or(from_meta).unwrap_or_else(|| {
+        let cwd = session_cwd(bound_project, meta.worktree_path.as_deref(), path_hint)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
                 let _ = store::ensure_general_workspace_dir();
                 crate::paths::general_workspace_dir()
-            })
-        };
+            });
         let project_path = Some(cwd.to_string_lossy().to_string());
         if meta.project_id.is_none() {
             if let Some(alias) = ssh_alias.as_deref() {
@@ -578,133 +579,34 @@ impl SessionManager {
             }
         }
 
-        // Target already streaming in background → promote to focus.
-        if !pending_fork && self.background.lock().contains_key(&meta.id) {
+        // A background finish or child permission can move the target between
+        // the two maps. Look it up again once the previous focus is parked.
+        let warm = !pending_fork && {
+            let _handoff = self.focus_handoff.read();
+            let background = self.background.lock().contains_key(&meta.id);
+            background || self.parked.lock().contains_key(&meta.id)
+        };
+        if warm {
             if let Err(e) = self.try_park_live_emit(&app) {
                 Self::emit_process_limit(&app, Some(&meta.id), max_concurrent);
                 return Err(format!("{}: {}", e.code.as_str(), e.message));
             }
-            // Lock discipline: promote helper releases `background` before it
-            // takes `inner` (the old inline if-let held both — ABBA deadlock
-            // against try_park_live's inner→background order).
-            if self.promote_background_to_live(&meta.id) {
+            if self
+                .restore_warm(
+                    &meta.id,
+                    &prefs,
+                    &session_model,
+                    &route,
+                    project_path.as_deref(),
+                )
+                .await?
+            {
                 self.emit_live_pending_stream(&app);
                 let snap = self.snapshot();
                 Self::emit_state(&app, &snap);
-                tracing::info!("acp promoted background session to live sid={}", meta.id);
+                tracing::info!("acp restored warm session={}", meta.id);
                 return Ok(snap);
             }
-        }
-
-        // Target already parked (warm multi-session) → unpark.
-        if !pending_fork && self.parked.lock().contains_key(&meta.id) {
-            // Park current live if needed (busy → demote to background / park).
-            if let Err(e) = self.try_park_live_emit(&app) {
-                Self::emit_process_limit(&app, Some(&meta.id), max_concurrent);
-                return Err(format!("{}: {}", e.code.as_str(), e.message));
-            }
-            if let Some(live) = self.unpark_to_live(&meta.id) {
-                // Spawn flags are process-level. Effort / policy mismatch
-                // cannot be hot-patched — kill and fall through to cold spawn.
-                let effort_ok = live.effort.as_deref() == Some(prefs.effort.as_str());
-                let policy_ok = live.policy == policy;
-                let route_ok = live
-                    .acp
-                    .as_ref()
-                    .is_none_or(|acp| acp.route_provider_id() == route);
-                if !effort_ok || !policy_ok || !route_ok {
-                    tracing::info!(
-                        session = %meta.id,
-                        parked_effort = ?live.effort,
-                        want_effort = %prefs.effort,
-                        parked_policy = ?live.policy,
-                        "unpark spawn-flag mismatch — cold spawn"
-                    );
-                    if let Some(acp) = live.acp {
-                        let shared_with_other =
-                            self.has_other_process_tenant(&live.process_id, &meta.id);
-                        if !shared_with_other {
-                            Self::kill_acp_bounded(&acp).await;
-                        } else {
-                            tracing::info!(
-                                session = %meta.id,
-                                process = %live.process_id,
-                                "unpark spawn-flag mismatch — skip kill, mid-turn cohabitant"
-                            );
-                        }
-                    }
-                } else {
-                    // Refresh prefs on shell (model may have changed in UI).
-                    let mut live = live;
-                    live.model_id = Some(prefs.model_id.clone());
-                    live.effort = Some(prefs.effort.clone());
-                    live.product_mode = Some(prefs.mode.clone());
-                    live.policy = policy;
-                    live.project_path = project_path.clone();
-                    live.meta.model_id = Some(prefs.model_id.clone());
-                    live.meta.mode = Some(prefs.mode.clone());
-                    live.meta.effort = Some(prefs.effort.clone());
-                    live.meta.permission_policy = Some(prefs.permission_policy.clone());
-                    // Best-effort align agent process to channel prefs. Target the
-                    // session explicitly — on a shared process the "recently bound"
-                    // agent session id may belong to another App session.
-                    let mut allowlist_refusal = false;
-                    if let Some(acp) = live.acp.clone() {
-                        if let Some(sid) = live.meta.agent_session_id.clone() {
-                            if let Err(e) =
-                                Self::with_soft_rpc_budget(acp.set_model_for(&sid, &session_model))
-                                    .await
-                            {
-                                if set_model_refusal_is_allowlist(&e) {
-                                    tracing::warn!(
-                                        "acp set_model on unpark refused by allowed_models: {e}"
-                                    );
-                                    allowlist_refusal = true;
-                                } else {
-                                    tracing::warn!("acp set_model on unpark soft-fail: {e}");
-                                }
-                            }
-                            if !allowlist_refusal {
-                                if let Err(e) =
-                                    Self::with_soft_rpc_budget(acp.set_mode_for(&sid, &prefs.mode))
-                                        .await
-                                {
-                                    tracing::warn!("acp set_mode on unpark soft-fail: {e}");
-                                }
-                            }
-                        }
-                    }
-                    if allowlist_refusal {
-                        // The parked child already fell back to another provider.
-                        // Drop it and cold-spawn so the sealed home sees the
-                        // updated allowlist. A cohabitant keeps its process.
-                        tracing::info!(
-                            session = %meta.id,
-                            "unpark allowed_models refusal — cold spawn"
-                        );
-                        if let Some(acp) = live.acp {
-                            let shared_with_other =
-                                self.has_other_process_tenant(&live.process_id, &meta.id);
-                            if !shared_with_other {
-                                Self::kill_acp_bounded(&acp).await;
-                            } else {
-                                tracing::info!(
-                                    session = %meta.id,
-                                    process = %live.process_id,
-                                    "unpark allowed_models refusal — skip kill, cohabitant"
-                                );
-                            }
-                        }
-                    } else {
-                        *self.inner.lock() = Some(live);
-                        let snap = self.snapshot();
-                        Self::emit_state(&app, &snap);
-                        tracing::info!("acp unparked warm session={}", meta.id);
-                        return Ok(snap);
-                    }
-                }
-            }
-            // Parked process died — fall through to cold spawn.
         }
 
         // Multi-session: never steal another App session's process (no same-cwd
@@ -1465,7 +1367,7 @@ impl SessionManager {
             acp: client.clone(),
         });
 
-        self.start_event_pump(app.clone(), process_id.clone(), events);
+        self.start_event_pump(app.clone(), process_id.clone(), &client, events);
 
         // Bind ACP before initialize so Stop / wall-clock abort can kill a
         // hung handshake (otherwise LiveSession.acp is None until Ready).
@@ -1774,90 +1676,6 @@ impl SessionManager {
         }
     }
 
-    /// Legacy helper: move a parked agent into `background`.
-    ///
-    /// **Must not** be used to apply turn events. Parked is always idle Ready;
-    /// rescuing with `prompt_in_flight=true` caused P0 cross-session journal
-    /// corruption when another chat's `session/load` ran on the shared process.
-    /// Event routing now **drops** parked/unstamped load traffic instead
-    /// (`resolve_turn_event_route`). Kept for diagnostics / rare recovery only
-    /// and always sets `prompt_in_flight=false` so apply gates drop replay.
-    #[allow(dead_code)]
-    pub(super) fn rescue_parked_to_background(&self, process_id: &str) -> Option<String> {
-        let key = {
-            let parked = self.parked.lock();
-            parked
-                .iter()
-                .find(|(_, p)| p.process_id == process_id)
-                .map(|(k, _)| k.clone())
-        }?;
-        let p = self.parked.lock().remove(&key)?;
-        tracing::warn!(
-            "acp rescue: parked session → background (idle; prompt_in_flight=false) sid={} process={}",
-            p.app_session_id,
-            p.process_id
-        );
-        let mut fsm = SessionFsm::new();
-        let _ = fsm.start_connect();
-        let _ = fsm.handshake_ok();
-        let now = Instant::now();
-        let live = LiveSession {
-            app_session_id: p.app_session_id.clone(),
-            process_id: p.process_id,
-            meta: p.meta,
-            fsm,
-            backend: p.backend,
-            acp: Some(p.acp),
-            mock_stream: None,
-            streaming_message_id: None,
-            active_turn_id: None,
-            stream_message_id_locked: false,
-            stream_buf: String::new(),
-            stream_thought: String::new(),
-            stream_last_was_assistant: false,
-            stream_attachments: Vec::new(),
-            model_id: p.model_id,
-            effort: p.effort,
-            product_mode: p.product_mode,
-            project_path: p.project_path,
-            allow_cache: SessionAllowCache::default(),
-            policy: p.policy,
-            provider_retry_attempt: 0,
-            provider_retry_aborted: false,
-            last_provider_retry: None,
-            needs_history_bootstrap: p.needs_history_bootstrap,
-            pending_plan_rpc_id: None,
-            pending_permission_rpc_id: None,
-            pending_permission_options: None,
-            pending_permission_tool_name: None,
-            pending_permission_ui: None,
-            pending_ask_user_rpc_id: None,
-            pending_ask_user_ui: None,
-            last_activity: now,
-            last_stream_progress: now,
-            last_stall_emit: None,
-            stall_soft_emits: 0,
-            journal_throttle: JournalWriteThrottle::with_default_interval(),
-            open_tool_ids: HashSet::new(),
-            open_tool_seen_at: HashMap::new(),
-            terminal_tool_ids: HashSet::new(),
-            tool_identities: HashMap::new(),
-            deferred_prompt_complete: None,
-            tools_this_turn: 0,
-            saw_model_output: false,
-            // Never invent a mid-turn: load/orphan must hit the replay gate.
-            prompt_in_flight: false,
-            sent_prompt_this_visit: false,
-            pending_stream_emit: None,
-            stream_emit_flush_gen: 0,
-            last_tool_heartbeat_emit: None,
-        };
-        let sid = live.app_session_id.clone();
-        self.background.lock().insert(sid.clone(), live);
-        Some(sid)
-    }
-
-    /// Short event name for diagnostics (no payload — journals stay readable).
     /// Prewarm a CLI process while the user is composing a new chat: spawn +
     /// initialize + auth only — NO session. Spawn cwd is always the App
     /// default workspace (`workspaces/general`).
@@ -1998,7 +1816,7 @@ impl SessionManager {
             }
         };
         let process_id = Uuid::new_v4().to_string();
-        self.start_event_pump(app, process_id.clone(), events);
+        self.start_event_pump(app, process_id.clone(), &client, events);
         if let Err(e) = client.initialize_and_auth().await {
             tracing::warn!(code = e.code.as_str(), error = %e.message, "prewarm init failed");
             Self::kill_acp_bounded(&client).await;
@@ -2153,11 +1971,22 @@ impl SessionManager {
         self: &Arc<Self>,
         app: AppHandle,
         process_id: String,
+        source: &Arc<AcpClient>,
         mut events: tokio::sync::mpsc::UnboundedReceiver<(Option<String>, AcpEvent)>,
     ) {
         let mgr = Arc::clone(self);
+        // The client owns the sender. Retaining it in the receiving task
+        // would keep both alive after the process was retired.
+        let source = Arc::downgrade(source);
         tokio::spawn(async move {
             while let Some((sid, ev)) = events.recv().await {
+                if matches!(ev, AcpEvent::PermissionRequest { .. }) {
+                    if let Some(client) = source.upgrade() {
+                        mgr.dispatch_permission(&app, &client, &process_id, sid.as_deref(), &ev)
+                            .await;
+                    }
+                    continue;
+                }
                 let receipt = match &ev {
                     AcpEvent::PromptComplete { turn, .. } => turn.clone(),
                     _ => None,

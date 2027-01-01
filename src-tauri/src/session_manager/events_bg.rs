@@ -6,13 +6,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::acp_client::{
     provider_retry_abort_error, provider_retry_abort_rpc_message, should_abort_provider_retry_ex,
-    AcpEvent, PermissionOutcome, StreamKind, HOST_PROVIDER_MAX_RETRIES,
+    AcpEvent, StreamKind, HOST_PROVIDER_MAX_RETRIES,
 };
 use crate::journal_throttle::is_paragraph_break;
-use crate::permission::{
-    coerce_wire_option_id_for_tool, extract_shell_command, may_auto_allow, may_auto_deny,
-    permission_path_target, permission_preview_text, resolve_reject_option_id, scope_key,
-};
 use crate::session_fsm::SessionState;
 
 use super::*;
@@ -202,156 +198,9 @@ impl SessionManager {
                 }
                 Self::emit_state(app, &self.snapshot());
             }
-            AcpEvent::PermissionRequest {
-                rpc_id,
-                tool_call_id,
-                tool_name,
-                title,
-                options,
-                raw,
-            } => {
-                let preview = permission_preview_text(&raw, &title);
-                let path_target = permission_path_target(&raw, &tool_name);
-                let shell_command = extract_shell_command(&raw);
-                let sk_source = if path_target.is_empty() {
-                    title.clone()
-                } else {
-                    path_target.clone()
-                };
-                let sk = scope_key(&tool_name, &sk_source);
-                let (auto, auto_deny, session_id, project_path, acp) = {
-                    let mut bg = self.background.lock();
-                    if let Some(s) = bg.get_mut(app_session_id) {
-                        Self::touch_activity_locked(s);
-                        let _ = s.fsm.await_permission();
-                        let root = s.project_path.as_ref().map(std::path::PathBuf::from);
-                        let auto = may_auto_allow(
-                            s.policy,
-                            &s.allow_cache,
-                            &sk,
-                            root.as_deref(),
-                            &path_target,
-                            &tool_name,
-                            &shell_command,
-                        );
-                        let auto_deny = may_auto_deny(s.policy) && !auto;
-                        (
-                            auto,
-                            auto_deny,
-                            s.app_session_id.clone(),
-                            s.project_path.clone(),
-                            s.acp.clone(),
-                        )
-                    } else {
-                        return;
-                    }
-                };
-                if auto {
-                    if let Some(acp) = acp {
-                        // Hyphenated CLI wire optionIds (#523 / #542).
-                        let option_id = coerce_wire_option_id_for_tool(
-                            "allow_once",
-                            None,
-                            &options,
-                            &tool_name,
-                        );
-                        let _ = acp
-                            .respond_permission(rpc_id, PermissionOutcome::Selected { option_id })
-                            .await;
-                        crate::audit_ledger::record_permission(
-                            Some(&session_id),
-                            project_path.as_deref(),
-                            &tool_name,
-                            "auto_allow",
-                            Some(&title),
-                        );
-                        let mut bg = self.background.lock();
-                        if let Some(s) = bg.get_mut(app_session_id) {
-                            if s.fsm.state() == SessionState::AwaitingPermission {
-                                let _ = s.fsm.permission_resolved_continue();
-                            }
-                        }
-                    }
-                } else if auto_deny {
-                    if let Some(acp) = acp {
-                        let option_id = resolve_reject_option_id(&options);
-                        let _ = acp
-                            .respond_permission(rpc_id, PermissionOutcome::Selected { option_id })
-                            .await;
-                        crate::audit_ledger::record_permission(
-                            Some(&session_id),
-                            project_path.as_deref(),
-                            &tool_name,
-                            "auto_deny",
-                            Some(&title),
-                        );
-                        let mut bg = self.background.lock();
-                        if let Some(s) = bg.get_mut(app_session_id) {
-                            if s.fsm.state() == SessionState::AwaitingPermission {
-                                let _ = s.fsm.permission_resolved_continue();
-                            }
-                        }
-                    }
-                } else {
-                    crate::audit_ledger::remember_permission(
-                        &session_id,
-                        rpc_id,
-                        &tool_name,
-                        Some(&title),
-                    );
-                    let req = UiPermissionRequest {
-                        rpc_id,
-                        session_id: session_id.clone(),
-                        tool_call_id,
-                        tool_name: tool_name.clone(),
-                        title,
-                        preview: preview.chars().take(2000).collect(),
-                        scope_key: sk,
-                        options: options.clone(),
-                    };
-                    // Keep the full UI payload so a remounted WebView can
-                    // recover the card (one-shot emit below can be missed).
-                    {
-                        let mut bg = self.background.lock();
-                        if let Some(s) = bg.get_mut(app_session_id) {
-                            s.pending_permission_rpc_id = Some(rpc_id);
-                            s.pending_permission_options = Some(options);
-                            s.pending_permission_tool_name = Some(tool_name.clone());
-                            s.pending_permission_ui = Some(req.clone());
-                            let command = crate::session_manager::extract_tool_input(&raw)
-                                .unwrap_or_default();
-                            crate::turn_lease::update_active(
-                                &s.app_session_id,
-                                "permission_prompt",
-                                true,
-                                Some(crate::turn_lease::PendingTool {
-                                    tool_call_id: req.tool_call_id.clone(),
-                                    tool_name: tool_name.clone(),
-                                    title: req.title.clone(),
-                                    command,
-                                }),
-                            );
-                        }
-                    }
-                    crate::mirror::fanout_event(app, "session://permission", &req);
-                    // Tell UI this permission belongs to a non-focused session.
-                    let _ = app.emit(
-                        "session://background_permission",
-                        serde_json::json!({ "sessionId": session_id }),
-                    );
-                }
-                // Runtime for *this* session, not the live slot: the sidebar
-                // must show which chat is waiting (or resumed), otherwise a
-                // demoted turn looks idle while it blocks on approval.
-                let bg_snap = self
-                    .background
-                    .lock()
-                    .get(app_session_id)
-                    .map(Self::snapshot_from_live);
-                if let Some(snap) = bg_snap {
-                    Self::emit_runtime(app, &snap);
-                }
-            }
+            // Reverse permission RPCs are resolved by the source pump
+            // before ordinary turn routing, including for parked parents.
+            AcpEvent::PermissionRequest { .. } | AcpEvent::Error { .. } => (),
             AcpEvent::ToolCall {
                 tool_call_id,
                 title,
@@ -630,23 +479,6 @@ impl SessionManager {
                     Self::emit_runtime(app, &snap);
                 }
                 Self::emit_gates_invalidated(app, "agent_exit", gate_invalidations);
-                Self::emit_state(app, &self.snapshot());
-            }
-            AcpEvent::Error { error } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                {
-                    let mut bg = self.background.lock();
-                    if let Some(s) = bg.get_mut(app_session_id) {
-                        pending_persists.push(PendingSessionPersist::TurnBoundary(Box::new(
-                            Self::prepare_turn_error(s, &error, &mut pending_emits),
-                        )));
-                        let _ = s.fsm.fail_with(error);
-                    }
-                }
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
-                self.promote_background_ready_to_parked(app_session_id);
                 Self::emit_state(app, &self.snapshot());
             }
             AcpEvent::UsageReported {

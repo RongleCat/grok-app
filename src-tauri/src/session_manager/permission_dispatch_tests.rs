@@ -1,0 +1,229 @@
+#[test]
+fn detached_child_permission_follows_its_parent_and_never_overwrites_a_pending_card() {
+    use super::permission_dispatch::PermissionDispatch::*;
+    use crate::acp_client::{decode_permission_request, parse_subagent_update, AcpClient};
+    use serde_json::json;
+    let mgr = SessionManager::new();
+    let source = AcpClient::test_stub(true);
+    let mut parent = bare_live_session("parent", "process");
+    parent.sent_prompt_this_visit = true;
+    parent.meta.agent_session_id = Some("wire".into());
+    parent.acp = Some(Arc::clone(&source));
+    parent.policy = PermissionPolicy::AlwaysApprove;
+    *mgr.inner.lock() = Some(parent);
+    let gate = |id| {
+        decode_permission_request(
+            id,
+            &json!({
+                "sessionId": "child", "toolCall": {"toolCallId":"read", "name":"Read"}
+            }),
+        )
+    };
+    let deliver = |id| mgr.prepare_permission(&source, "process", Some("wire"), &gate(id));
+    // No current turn, no known child: never auto-allow even under bypass.
+    assert!(matches!(deliver(1), Cancel));
+    let note = |kind| {
+        let Some(AcpEvent::Subagent(sub)) =
+            parse_subagent_update(kind, &json!({"subagent_id":"child"}))
+        else {
+            panic!("subagent frame")
+        };
+        source.note_subagent("wire", &sub);
+    };
+    note("subagent_spawned");
+    assert!(matches!(deliver(2), Automatic { allow: true, .. }));
+    mgr.inner.lock().as_mut().unwrap().policy = PermissionPolicy::Deny;
+    assert!(matches!(deliver(3), Automatic { allow: false, .. }));
+    mgr.inner.lock().as_mut().unwrap().policy = PermissionPolicy::Ask;
+    mgr.try_park_live().unwrap();
+    *mgr.inner.lock() = Some(bare_live_session("other", "other-process"));
+    assert!(matches!(
+        mgr.prepare_permission(&source, "other-process", Some("wire"), &gate(4)),
+        Cancel
+    ));
+    assert!(matches!(
+        mgr.prepare_permission(
+            &AcpClient::test_stub(true),
+            "process",
+            Some("wire"),
+            &gate(4)
+        ),
+        Cancel
+    ));
+    assert!(mgr.parked.lock().contains_key("parent"));
+    let Ask(card) = deliver(4) else {
+        panic!("expected parked child approval")
+    };
+    assert_eq!(card.session_id, "parent");
+    assert_eq!(card.rpc_id, 4);
+    assert!(mgr.is_live_session("other"));
+    assert!(matches!(deliver(4), AlreadyPending));
+    assert!(matches!(deliver(5), Cancel));
+    mgr.promote_background_ready_to_parked("parent");
+    let pending = mgr.pending_permission(Some("parent".into())).unwrap();
+    assert_eq!(pending.rpc_id, 4);
+    assert!(mgr.pending_permission(Some("other".into())).is_none());
+    note("subagent_finished");
+    let finish = |child| {
+        mgr.take_finished_child_permission(
+            "process",
+            "wire",
+            child,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    };
+    assert!(finish("sibling").is_none());
+    mgr.with_session_mut("parent", |s| {
+        assert_eq!(s.fsm.state(), SessionState::AwaitingPermission);
+        assert!(!s.prompt_in_flight);
+        assert!(s.active_turn_id.is_none());
+    })
+    .unwrap();
+    let (closed, reply_to) = finish("child").expect("matching card");
+    assert_eq!(closed.rpc_id, 4);
+    assert!(Arc::ptr_eq(&source, &reply_to.unwrap()));
+    assert!(finish("child").is_none());
+    assert!(mgr.pending_permission(Some("parent".into())).is_none());
+    mgr.with_session_mut("parent", |s| {
+        assert_eq!(s.fsm.state(), SessionState::Ready);
+    })
+    .unwrap();
+    mgr.promote_background_ready_to_parked("parent");
+    assert!(mgr.parked.lock().contains_key("parent"));
+    note("subagent_spawned");
+    let Some(AcpEvent::Subagent(sibling)) =
+        parse_subagent_update("subagent_spawned", &json!({"subagent_id":"sibling"}))
+    else {
+        panic!("sibling frame")
+    };
+    source.note_subagent("wire", &sibling);
+    assert!(matches!(deliver(6), Cancel));
+    assert!(mgr.parked.lock().contains_key("parent"));
+}
+
+#[test]
+fn unstamped_permission_never_guesses_between_live_and_background_tenants() {
+    use super::permission_dispatch::PermissionDispatch::*;
+    use crate::acp_client::{decode_permission_request, AcpClient};
+    let mgr = SessionManager::new();
+    let source = AcpClient::test_stub(true);
+    let tenant = |id: &str| {
+        let mut s = bare_live_session(id, "shared");
+        s.acp = Some(Arc::clone(&source));
+        s.meta.agent_session_id = Some(id.into());
+        s.policy = PermissionPolicy::AlwaysApprove;
+        s.fsm.begin_stream().unwrap();
+        s.prompt_in_flight = true;
+        s
+    };
+    *mgr.inner.lock() = Some(tenant("live"));
+    mgr.background.lock().insert("bg".into(), tenant("bg"));
+    let gate = decode_permission_request(0, &serde_json::json!({}));
+    assert!(matches!(
+        mgr.prepare_permission(&source, "shared", None, &gate),
+        Cancel
+    ));
+    assert!(matches!(
+        mgr.prepare_permission(&source, "shared", Some("bg"), &gate),
+        Automatic { allow: true, .. }
+    ));
+}
+
+#[test]
+fn session_grant_survives_warm_handoffs_but_never_moves_to_a_new_binding() {
+    use crate::acp_client::AcpClient;
+    let mgr = SessionManager::new();
+    let mut parent = bare_live_session("parent", "process");
+    parent.acp = Some(AcpClient::test_stub(true));
+    parent.sent_prompt_this_visit = true;
+    parent.allow_cache.allow("Read:local".into());
+    *mgr.inner.lock() = Some(parent);
+    mgr.try_park_live().unwrap();
+    assert!(mgr.requeue_parked_as_background("parent"));
+    mgr.promote_background_ready_to_parked("parent");
+    assert!(mgr.requeue_parked_as_background("parent"));
+    assert!(mgr.promote_background_to_live("parent"));
+    assert_eq!(
+        mgr.with_permission_session_mut("parent", |s| s.allow_cache.is_allowed("Read:local")),
+        Some(true)
+    );
+    let mut other = bare_live_session("other", "process");
+    other.acp = mgr.inner.lock().as_ref().unwrap().acp.clone();
+    assert!(!other.allow_cache.is_allowed("Read:local"));
+    *mgr.inner.lock() = Some(bare_live_session("parent", "new-process"));
+    assert_eq!(
+        mgr.with_permission_session_mut("parent", |s| s.allow_cache.is_allowed("Read:local")),
+        Some(false)
+    );
+}
+
+#[test]
+fn normal_permission_uses_the_current_turn_even_without_a_child() {
+    use super::permission_dispatch::PermissionDispatch::*;
+    use crate::acp_client::{decode_permission_request, AcpClient};
+    let mgr = SessionManager::new();
+    let source = AcpClient::test_stub(true);
+    let mut s = bare_live_session("chat", "process");
+    s.acp = Some(Arc::clone(&source));
+    s.meta.agent_session_id = Some("wire".into());
+    s.fsm.begin_stream().unwrap();
+    s.prompt_in_flight = true;
+    s.policy = PermissionPolicy::AlwaysApprove;
+    *mgr.inner.lock() = Some(s);
+    let event = decode_permission_request(20, &serde_json::json!({}));
+    for wire in [None, Some("wire")] {
+        assert!(matches!(
+            mgr.prepare_permission(&source, "process", wire, &event),
+            Automatic { allow: true, .. }
+        ));
+    }
+    assert!(matches!(
+        mgr.prepare_permission(&source, "process", Some("other"), &event),
+        Cancel
+    ));
+    let mut guard = mgr.inner.lock();
+    let session = guard.as_mut().unwrap();
+    session.fsm.await_permission().unwrap();
+    SessionManager::continue_after_permission(session);
+    assert_eq!(session.fsm.state(), SessionState::Streaming);
+}
+
+#[test]
+fn permission_reply_waits_for_the_moving_owner() {
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+    let mgr = Arc::new(SessionManager::new());
+    let mut session = bare_live_session("chat", "process");
+    session.fsm.begin_stream().unwrap();
+    session.fsm.await_permission().unwrap();
+    session.pending_permission_rpc_id = Some(0);
+    mgr.background.lock().insert("chat".into(), session);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let moving = mgr.focus_handoff.write();
+    let session = mgr.background.lock().remove("chat").unwrap();
+    let responder = {
+        let mgr = mgr.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            let cleared = mgr.with_permission_session_mut("chat", |s| {
+                assert_eq!(s.pending_permission_rpc_id.take(), Some(0));
+                SessionManager::continue_after_permission(s);
+                s.fsm.state()
+            });
+            tx.send(cleared).unwrap();
+        })
+    };
+    barrier.wait();
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    *mgr.inner.lock() = Some(session);
+    drop(moving);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(SessionState::Ready)
+    );
+    responder.join().unwrap();
+}

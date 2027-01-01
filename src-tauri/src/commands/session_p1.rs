@@ -568,8 +568,13 @@ pub async fn project_remove(id: String) -> Result<(), String> {
 /// Update project folder path after the directory moved or was renamed.
 /// Verifies the new path is a directory and sets `path_ok` true.
 #[tauri::command]
-pub async fn project_relocate(id: String, path: String) -> Result<Project, String> {
-    store::relocate_project(&id, path)
+pub async fn project_relocate(
+    app: tauri::AppHandle,
+    mgr: State<'_, Arc<SessionManager>>,
+    id: String,
+    path: String,
+) -> Result<Project, String> {
+    mgr.relocate_project(Some(&app), &id, path).await
 }
 
 #[tauri::command]

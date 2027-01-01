@@ -35,6 +35,13 @@ Wait for window role, settings and the session index before making the one-time 
 
 An automatic turn must respect a reader who jumped away from the tail. A repeated find action can reselect even a single hit. A manual send or the return-to-latest action restores following.
 
+## Project location and concurrent saves
+
+- Relocation holds the connect lock, checks foreground, background and pending sends, clears stale resume bindings and detaches warm processes for that project. An older UI path cannot override the registered directory on reconnect. Keep explicit independent worktrees. If the new path cannot be saved to the index, restore the old project row even if its directory no longer exists.
+- Serialize local writers in order by the open sidecar's file identity. Start the interprocess lock timeout after the local queue. Unrelated journals can proceed in parallel. Keep the read, mutation and replacement under the same lock, including when clearing a single agent ID.
+- A missing file can initialize an empty store. A failed or malformed read during an update must abort the transaction. The recovery read takes a byte-for-byte backup of invalid content only after comparing it again under the lock. Never move a concurrent repair.
+- Message snapshot merge preserves disk-only rows, neighboring order and newer row revisions. Keep the linked indices stable during insertion and materialize the ordered result once. The UI reuses a completed prefix only when all its message objects still match. Recompute from the earliest streaming turn through the latest user input.
+
 ## Markdown chat export
 
 Copying chat messages as Markdown and exporting a session as Markdown preserve blank lines inside message bodies and thinking blocks, including fenced code.
@@ -628,4 +635,6 @@ Chat find and sidebar content search match lowercased text. Match highlights and
 - After a successful rewind, invalidate pending journal reads and show the retained prefix immediately. Refresh from the local journal without CLI reconciliation. A late result must never replace a newer turn or a different chat.
 - Attribute child events to the parent session on the originating process. Skip replayed activity during load. A detached child can outlive its parent's prompt and protects that process from idle reclamation until it ends, its parent is cancelled, or activity has been silent for 30 minutes. On disconnect, settle orphaned rows without inventing a successful result.
 - A prewarmed process keeps the same event pump once adopted. Route permission, plan and question requests by wire session, mapping a known child to its single parent.
+- Keep the parked parent addressable during model and mode RPCs. Restore it under the focus handoff lock, preserving a pending child approval that arrived during the wait. Do not carry grants to a replacement process. Live children follow the parent's approval policy even after its reply. An ambiguous request or a second concurrent card is cancelled. A child completion clears only its own pending permission.
+- A late error after fallback completion belongs to the original App session and user message. Update the original turn if it still exists. Never end a later turn or restore a rewound prompt.
 - Only the owner of the pending prompt may enqueue its final usage and authoritative completion. The real RPC response and idle fallback compete for the same waiter. The session manager checks the host turn id under the session lock before ending a live or background turn. The prompt task waits up to five seconds for the event pump to finish handling that completion before recovery runs. The stdout reader remains free to process other sessions.

@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { createT } from "@/i18n";
+import { dropGateClock, gateClockKey } from "@/lib/gateClock";
 import type { ContextUsageState } from "@/lib/contextUsage";
 import { sessionTranscriptStore, type MessagesReducer } from "@/lib/sessionTranscriptStore";
 import type { CompactPendingBefore } from "@/hooks/useCompactDialog";
@@ -181,6 +182,7 @@ export type SessionHostEventsCtx = {
   navigateWorkbench: () => void;
   pendingAskUserBySessionRef: RefObject<Map<string, AskUserPayload>>;
   pendingPermBySessionRef: RefObject<Map<string, PermissionPayload>>;
+  permRaisedAtRef: RefObject<Map<string, number>>;
   pendingCompactBeforeRef: RefObject<CompactPendingBefore | null>;
   clearPendingGatesRef: RefObject<(sessionId?: string | null | undefined) => void>;
   notifyPrefsRef: RefObject<{ notifyOnTurnDone: boolean; notifyOnPermission: boolean; }>;
@@ -1593,6 +1595,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
        track(
           listenWithRetry<{
             reason?: string;
+            gates?: Array<{ sessionId?: string; rpcId?: number }>;
             sessions?: Array<{
               sessionId?: string;
               permissionRpcId?: number | null;
@@ -1601,8 +1604,30 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             }>;
           }>("session://permissions_invalidated", (p) => {
             if (cancelled || !p) return;
-            const sessions = Array.isArray(p.sessions) ? p.sessions : [];
             const viewing = c.viewingSessionIdRef.current;
+            if (p.reason === "subagent_finished") {
+              // The parent is still live. A newer request can arrive before
+              // this event, so check the parked and rendered cards separately.
+              for (const row of Array.isArray(p.sessions) ? p.sessions : []) {
+                const sid = row?.sessionId;
+                const rpcId = row?.permissionRpcId;
+                if (!sid || typeof rpcId !== "number") continue;
+                const parked = c.pendingPermBySessionRef.current;
+                if (parked.get(sid)?.rpcId === rpcId) parked.delete(sid);
+                dropGateClock(c.permRaisedAtRef.current, gateClockKey(sid, rpcId));
+                if (sid === viewing) {
+                  c.setPerm((prev) =>
+                    prev?.sessionId === sid && prev.rpcId === rpcId ? null : prev,
+                  );
+                }
+              }
+              return;
+            }
+            // Explicit stop reports its targets as "gates". Only legacy
+            // hosts without a target list need the global fallback below.
+            const sessions = p.reason === "user_stop" && Array.isArray(p.gates)
+              ? p.gates
+              : Array.isArray(p.sessions) ? p.sessions : null;
             const planMap = c.planBySessionRef?.current as
               | Map<string, import("@/lib/planSession").SessionPlanState>
               | undefined;
@@ -1627,7 +1652,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               c.markPlanPendingBadge?.(sid, next);
             };
 
-            for (const row of sessions) {
+            for (const row of sessions ?? []) {
               const sid = row?.sessionId;
               if (!sid) continue;
               c.pendingPermBySessionRef.current.delete(sid);
@@ -1643,7 +1668,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
             }
             // Also clear any focused permission that lost its process even if
             // the payload omitted session ids (older hosts).
-            if (!sessions.length) {
+            if (!sessions) {
               c.pendingPermBySessionRef.current.clear();
               c.pendingAskUserBySessionRef.current.clear();
               c.setPerm(null);

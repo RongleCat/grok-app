@@ -3115,7 +3115,7 @@ export function AppWorkbench() {
     setResourceOpenTarget,
     navigateWorkbench,
     pendingAskUserBySessionRef,
-    pendingPermBySessionRef,
+    pendingPermBySessionRef, permRaisedAtRef,
     pendingCompactBeforeRef: compact.pendingBeforeRef,
     clearPendingGatesRef,
     notifyPrefsRef,
@@ -4048,29 +4048,22 @@ export function AppWorkbench() {
       const dir = await api.pickDirectory();
       if (!dir) return;
       const updated = (await api.projectRelocate(proj.id, dir)) as Project;
-      await refreshProjects();
-      void api.trayRefresh();
-      if (activeProject?.id === proj.id) {
-        setActiveProject(updated);
-        // Force reconnect on next send — cwd changed.
-        setSession((prev) =>
-          prev.sessionId
-            ? {
-                ...IDLE_SNAPSHOT,
-                sessionId: prev.sessionId,
-                title: prev.title,
-                state: "idle",
-                backend: prev.backend || "grok_agent_stdio",
-              }
-            : prev,
-        );
-        setLiveHost((prev) =>
-          prev.sessionId ? { ...IDLE_SNAPSHOT } : prev,
-        );
+      if (proj.path !== updated.path) {
+        const focused = new Set([viewingSessionIdRef.current, liveHostRef.current.sessionId]);
+        for (const sid of focused) {
+          if (sid && sessions.some((s) => s.id === sid && s.projectId === proj.id)) {
+            resetLiveAfterMove(sid);
+          }
+        }
       }
+      await Promise.all([refreshProjects(), refreshSessions()]);
+      void api.trayRefresh();
       setLocalError(null);
     } catch (e) {
-      setLocalError(String(e));
+      const error = String(e);
+      if (error === "agent_busy") setLocalError(tr("composer.branchFail.agentBusy"));
+      else if (error === "project_connect_busy") setLocalError(tr("session.connectClaimTimedOut"));
+      else setLocalError(error);
     }
   };
 

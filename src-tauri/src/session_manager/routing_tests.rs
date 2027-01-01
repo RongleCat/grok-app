@@ -112,12 +112,6 @@ fn turn_output_events_are_never_droppable() {
     );
 }
 
-#[test]
-fn rescue_is_noop_when_no_parked_agent_owns_the_process() {
-    let mgr = SessionManager::new();
-    assert!(mgr.rescue_parked_to_background("no-such-process").is_none());
-}
-
 fn sample_live_for_empty_run(body: &str, thought: &str, tools: u32, mode: &str) -> LiveSession {
     let mut fsm = SessionFsm::new();
     let _ = fsm.start_connect();
@@ -217,6 +211,8 @@ fn pending_permission_recovers_card_until_invalidated() {
     s.pending_permission_rpc_id = Some(7);
     s.pending_permission_ui = Some(UiPermissionRequest {
         rpc_id: 7,
+        child_agent_id: None,
+        reply: Default::default(),
         session_id: "session-1".into(),
         tool_call_id: "tc-1".into(),
         tool_name: "run_terminal_command".into(),
@@ -602,13 +598,6 @@ fn route_stamped_mid_turn_background() {
 }
 
 #[test]
-fn rescue_parked_never_forces_prompt_in_flight() {
-    // Safety net if rescue is ever called again: must not invent a mid-turn.
-    let mgr = SessionManager::new();
-    assert!(mgr.rescue_parked_to_background("no-such-process").is_none());
-}
-
-#[test]
 fn empty_run_skips_when_saw_model_output_even_if_buf_cleared() {
     let mut s = sample_live_for_empty_run("", "", 0, "agent");
     s.saw_model_output = true;
@@ -616,3 +605,111 @@ fn empty_run_skips_when_saw_model_output_even_if_buf_cleared() {
 }
 
 include!("routing_tests_p2.rs");
+include!("permission_dispatch_tests.rs");
+
+#[test]
+fn late_prompt_error_only_fails_the_exact_unfinished_turn() {
+    use crate::acp_client::PromptTurn;
+    use crate::error::{AgentError, AgentErrorCode};
+
+    let mgr = SessionManager::new();
+    let error = AgentError::new(AgentErrorCode::NetworkProvider, "provider failed");
+    let mut live = bare_live_session("chat", "process");
+    live.meta.agent_session_id = Some("agent".into());
+    live.fsm.begin_stream().unwrap();
+    live.active_turn_id = Some("second".into());
+    live.prompt_in_flight = true;
+    live.stream_buf = "new answer".into();
+    *mgr.inner.lock() = Some(live);
+
+    let mut emits = Vec::new();
+    let mut persists = Vec::new();
+    for (chat, turn) in [("chat", "first"), ("other", "second")] {
+        assert!(!mgr.fail_deferred_prompt(
+            "process",
+            Some("agent"),
+            &PromptTurn::new(chat, turn),
+            &error,
+            &mut emits,
+            &mut persists,
+        ));
+    }
+    assert!(emits.is_empty() && persists.is_empty());
+    let mut live = mgr.inner.lock().take().unwrap();
+    assert!(live.prompt_in_flight);
+    assert_eq!(live.active_turn_id.as_deref(), Some("second"));
+    assert_eq!(live.fsm.state(), SessionState::Streaming);
+    assert_eq!(live.stream_buf, "new answer");
+
+    // The same RPC can still legitimately fail the deferred shell after
+    // moving to background while a tool is awaiting its final update.
+    live.prompt_in_flight = false;
+    live.deferred_prompt_complete = Some("end_turn".into());
+    live.stream_buf.clear();
+    mgr.background.lock().insert("chat".into(), live);
+    assert!(mgr.fail_deferred_prompt(
+        "process",
+        Some("agent"),
+        &PromptTurn::new("chat", "second"),
+        &error,
+        &mut emits,
+        &mut persists,
+    ));
+    assert_eq!(persists.len(), 1);
+    let bg = mgr.background.lock();
+    let failed = bg.get("chat").unwrap();
+    assert_eq!(failed.fsm.state(), SessionState::Disconnected);
+    assert!(failed.active_turn_id.is_none());
+    assert!(failed.deferred_prompt_complete.is_none());
+}
+
+#[test]
+fn warm_resume_keeps_child_permission_received_during_model_alignment() {
+    let mgr = SessionManager::new();
+    let prefs = crate::store::ComposerPrefs::default();
+    let mut owner = bare_live_session("warm", "proc");
+    owner.effort = Some(prefs.effort.clone());
+    owner.policy = PermissionPolicy::parse(&prefs.permission_policy);
+    owner.meta.agent_session_id = Some("cli".into());
+    mgr.parked
+        .lock()
+        .insert("warm".into(), parked_for(&owner, true));
+    let route = crate::providers::SESSION_PROVIDER_OFFICIAL;
+    let pending = mgr.warm_resume("warm", &prefs, route, None).unwrap();
+    assert_eq!(mgr.task_owner("proc", "cli").as_deref(), Some("warm"));
+    assert!(mgr.requeue_parked_as_background("warm"));
+    let mut sessions = mgr.background.lock();
+    let bg = sessions.get_mut("warm").unwrap();
+    bg.pending_permission_rpc_id = Some(33);
+    bg.fsm.begin_stream().unwrap();
+    bg.fsm.await_permission().unwrap();
+    drop(sessions);
+    assert!(mgr.finish_warm_resume("warm", &prefs, &pending).unwrap());
+    let guard = mgr.inner.lock();
+    let live = guard.as_ref().unwrap();
+    assert_eq!(live.pending_permission_rpc_id, Some(33));
+    assert_eq!(live.fsm.state(), SessionState::AwaitingPermission);
+}
+
+#[test]
+fn warm_resume_cannot_replace_a_new_process_or_reuse_an_old_directory() {
+    let mgr = SessionManager::new();
+    let prefs = crate::store::ComposerPrefs::default();
+    let mut owner = bare_live_session("warm", "proc");
+    owner.effort = Some(prefs.effort.clone());
+    owner.policy = PermissionPolicy::parse(&prefs.permission_policy);
+    owner.project_path = Some("old".into());
+    let route = crate::providers::SESSION_PROVIDER_OFFICIAL;
+    mgr.parked
+        .lock()
+        .insert("warm".into(), parked_for(&owner, true));
+    let stale = mgr.warm_resume("warm", &prefs, route, Some("old")).unwrap();
+    mgr.parked
+        .lock()
+        .insert("warm".into(), parked_for(&owner, true));
+    assert!(mgr.finish_warm_resume("warm", &prefs, &stale).is_err());
+    let mismatch = mgr.warm_resume("warm", &prefs, route, Some("new")).unwrap();
+    assert!(!mgr.finish_warm_resume("warm", &prefs, &mismatch).unwrap());
+    assert!(mgr.inner.lock().is_none());
+    assert!(mgr.parked.lock().is_empty());
+}

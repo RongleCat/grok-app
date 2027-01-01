@@ -167,6 +167,13 @@ pub struct RewindExecuteResult {
 #[serde(rename_all = "camelCase")]
 pub struct UiPermissionRequest {
     pub rpc_id: u64,
+    /// Internal gate ownership, never granted or overridden by a UI payload.
+    #[serde(skip)]
+    pub(super) child_agent_id: Option<String>,
+    /// One wire reply per card. Releasing the guard on a failed write lets
+    /// the user retry without holding a session lock across the write.
+    #[serde(skip)]
+    pub(super) reply: Arc<tokio::sync::Mutex<()>>,
     pub session_id: String,
     pub tool_call_id: String,
     pub tool_name: String,
@@ -375,6 +382,8 @@ pub(crate) struct ParkedAgent {
     pub(super) product_mode: Option<String>,
     pub(super) project_path: Option<String>,
     pub(super) policy: PermissionPolicy,
+    /// Belongs to this session and process only. Dropped on a cold spawn.
+    pub(super) allow_cache: SessionAllowCache,
     /// Process-level `--sandbox` profile at spawn (reuse gate).
     #[allow(dead_code)]
     pub(super) sandbox_profile: Option<String>,

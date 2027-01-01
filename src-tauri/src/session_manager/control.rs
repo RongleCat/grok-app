@@ -1127,8 +1127,8 @@ impl SessionManager {
         } else {
             None
         };
-        let (acp, project_path, pending_options, tool_name, pending_rpc) = self
-            .with_session_mut(&target, |s| {
+        let (acp, project_path, pending_options, tool_name, pending_rpc, reply) = self
+            .with_permission_session_mut(&target, |s| {
                 Self::touch_activity_locked(s);
                 let opts = s
                     .pending_permission_options
@@ -1151,6 +1151,9 @@ impl SessionManager {
                     opts,
                     tool,
                     s.pending_permission_rpc_id,
+                    s.pending_permission_ui
+                        .as_ref()
+                        .map(|card| Arc::clone(&card.reply).try_lock_owned()),
                 )
             })
             .ok_or("no session")?;
@@ -1225,28 +1228,40 @@ impl SessionManager {
                 PermissionOutcome::Selected { option_id: wire }
             }
         };
+        let reply = reply
+            .transpose()
+            .map_err(|_| "permission reply already in progress")?;
         acp.respond_permission(rpc_id, outcome).await?;
 
         // Success path only: clear pending, cache session-allow, leave AwaitingPermission.
         let mut pending_emits = Vec::new();
         let mut pending_persists = Vec::new();
         let empty_run = self
-            .with_session_mut(&target, |s| {
-                if s.pending_permission_rpc_id == Some(rpc_id) {
-                    s.pending_permission_rpc_id = None;
-                    s.pending_permission_options = None;
-                    s.pending_permission_tool_name = None;
-                    s.pending_permission_ui = None;
+            .with_permission_session_mut(&target, |s| {
+                if s.pending_permission_rpc_id != Some(rpc_id)
+                    || reply.as_ref().is_some_and(|claim| {
+                        s.pending_permission_ui.as_ref().is_none_or(|card| {
+                            !Arc::ptr_eq(&card.reply, tokio::sync::OwnedMutexGuard::mutex(claim))
+                        })
+                    })
+                    || !s
+                        .acp
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &acp))
+                {
+                    return None;
                 }
+                s.pending_permission_rpc_id = None;
+                s.pending_permission_options = None;
+                s.pending_permission_tool_name = None;
+                s.pending_permission_ui = None;
                 if let Some(sk) = scope_to_cache {
                     s.allow_cache.allow(sk);
                     if crate::permission::should_widen_session_allow(s.policy) {
                         s.allow_cache.allow_tool_family(&tool_name);
                     }
                 }
-                if s.fsm.state() == SessionState::AwaitingPermission {
-                    let _ = s.fsm.permission_resolved_continue();
-                }
+                Self::continue_after_permission(s);
                 // Permission cleared — may finish a deferred prompt_complete (#52).
                 Self::try_finish_deferred_prompt_complete(
                     s,
@@ -1267,6 +1282,7 @@ impl SessionManager {
             &decision,
         );
         self.emit_for_session(&app, &target);
+        self.promote_background_ready_to_parked(&target);
         Self::emit_empty_run_if_any(&app, empty_run);
         Ok(self.snapshot())
     }
@@ -1295,7 +1311,7 @@ impl SessionManager {
     /// frontend pulls this on session open to restore the approval bar.
     pub fn pending_permission(&self, session_id: Option<String>) -> Option<UiPermissionRequest> {
         let target = self.resolve_target_session(session_id).ok()?;
-        self.with_session_mut(&target, |s| {
+        self.with_permission_session_mut(&target, |s| {
             // Gate on rpc_id: it is the field every invalidation path clears.
             if s.pending_permission_rpc_id.is_some() {
                 s.pending_permission_ui.clone()
@@ -1589,6 +1605,8 @@ mod recycle_tests {
     use crate::permission::SessionAllowCache;
     use crate::session_fsm::SessionFsm;
     use crate::store::SessionMeta;
+
+    include!("relocation_tests.rs");
 
     #[test]
     fn session_is_busy_is_false_when_untracked() {

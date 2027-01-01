@@ -27,12 +27,16 @@ mod fast_mode;
 mod fleet_emit;
 mod fork_trim;
 mod journal;
+mod late_prompt_error;
+mod permission_dispatch;
 mod post_turn_reconcile;
 mod process;
+mod relocation;
 mod stream;
 mod tool_journal;
 mod turn;
 mod types;
+mod warm_resume;
 mod watchdog;
 mod workflow_host;
 

@@ -2,19 +2,22 @@
 //! A host turn id also distinguishes stop → resend on the same ACP session.
 use super::{AcpClient, AcpEvent, Pending};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
 pub struct PromptTurn {
-    id: String,
+    pub(crate) app_session_id: String,
+    pub(crate) id: String,
     handled: Arc<Notify>,
 }
 
 impl PromptTurn {
-    pub(super) fn new(id: &str) -> Self {
+    pub(crate) fn new(app_session_id: &str, id: &str) -> Self {
         Self {
+            app_session_id: app_session_id.into(),
             id: id.into(),
             handled: Arc::new(Notify::new()),
         }
@@ -36,6 +39,27 @@ impl PromptTurn {
         {
             tracing::warn!(turn = %self.id, "prompt event dispatch stalled");
         }
+    }
+}
+
+/// Most fallbacks never get another response. Bound their memory per
+/// transport and retain only routing data, never prompt bodies or waiters.
+#[derive(Default)]
+pub(super) struct FallbackPrompts(VecDeque<(u64, String, PromptTurn)>);
+
+impl FallbackPrompts {
+    const LIMIT: usize = 1024;
+
+    pub(super) fn remember(&mut self, id: u64, sid: &str, turn: &PromptTurn) {
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, sid.into(), turn.clone()));
+    }
+
+    pub(super) fn take(&mut self, id: u64) -> Option<(String, PromptTurn)> {
+        let index = self.0.iter().position(|entry| entry.0 == id)?;
+        self.0.remove(index).map(|(_, sid, turn)| (sid, turn))
     }
 }
 
@@ -141,7 +165,11 @@ mod tests {
         let worker = client.clone();
         let wait = tokio::spawn(async move {
             worker
-                .prompt_for("agent-a", "message", Some("turn-a"))
+                .prompt_for(
+                    "agent-a",
+                    "message",
+                    Some(PromptTurn::new("chat-a", "turn-a")),
+                )
                 .await
         });
         let line = BufReader::new(reader)
@@ -199,7 +227,7 @@ mod tests {
                 Pending {
                     method: "session/prompt".into(),
                     session_id: Some(sid.into()),
-                    turn: Some(PromptTurn::new(sid)),
+                    turn: Some(PromptTurn::new("chat", sid)),
                     tx,
                 },
             );
@@ -218,6 +246,65 @@ mod tests {
         assert!(events.try_recv().is_err());
         assert!(receivers[1].try_recv().is_err());
         assert!(client.pending.lock().contains_key(&2));
+        // The authoritative success consumed the receipt. A duplicate error
+        // or a response for any unrelated / cancelled request cannot fail B.
+        for id in [1, 99] {
+            client
+                .clone()
+                .handle_line(&json!({"id":id,"error":{"message":"stale"}}).to_string())
+                .await;
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn fallback_receipts_are_bounded_and_consumed_once() {
+        let mut receipts = FallbackPrompts::default();
+        let last = FallbackPrompts::LIMIT as u64;
+        for id in 0..=last {
+            receipts.remember(id, "agent", &PromptTurn::new("chat", &id.to_string()));
+        }
+        assert!(receipts.take(0).is_none());
+        assert!(receipts.take(1).unwrap().1.owns(Some("1")));
+        assert!(receipts.take(1).is_none());
+        assert!(receipts.take(last).is_some());
+    }
+
+    #[tokio::test]
+    async fn late_error_after_quiet_fallback_keeps_original_owner() {
+        let (client, mut events) = client_with_events();
+        for (id, agent, turn) in [(1, "a", "first"), (2, "b", "second")] {
+            let (tx, _rx) = oneshot::channel();
+            client.pending.lock().insert(
+                id,
+                Pending {
+                    method: "session/prompt".into(),
+                    session_id: Some(agent.into()),
+                    turn: Some(PromptTurn::new(&format!("chat-{agent}"), turn)),
+                    tx,
+                },
+            );
+            if id == 1 {
+                client.complete_pending_prompt_fallback(&[id], "end_turn");
+                assert!(matches!(
+                    events.try_recv().unwrap().1,
+                    AcpEvent::PromptComplete { .. }
+                ));
+            }
+        }
+        let late = r#"{"id":1,"error":{"code":-32000,"message":"provider failed"}}"#;
+        client.clone().handle_line(late).await;
+        let (sid, error) = events.try_recv().unwrap();
+        let AcpEvent::Error { turn, error } = error else {
+            panic!("late failure lost");
+        };
+        assert_eq!(turn.app_session_id, "chat-a");
+        assert!(turn.owns(Some("first")));
+        assert!(error.message.contains("provider failed"));
+        assert_eq!(sid.as_deref(), Some("a"));
+        assert!(client.pending.lock().contains_key(&2));
+        client.handle_line(late).await;
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

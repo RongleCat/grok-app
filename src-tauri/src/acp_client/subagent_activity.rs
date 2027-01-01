@@ -4,11 +4,16 @@
 use super::{
     AcpClient, Duration, HashMap, Instant, SubagentPhase, SubagentUpdate, PROMPT_IDLE_TIMEOUT_SECS,
 };
+use std::collections::VecDeque;
+
+// Keep a bounded history of completed child identities, never their output.
+const RECENT_FINISHES: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct Activity {
     // CLI parent + child, scoped to this ACP process. Never retain output.
     active: HashMap<(String, String), Instant>,
+    finished: VecDeque<(String, String)>,
 }
 
 impl Activity {
@@ -25,7 +30,9 @@ impl Activity {
         match sub.phase {
             SubagentPhase::Spawned => {
                 self.expire(now);
-                self.active.insert(key, now);
+                if !self.finished.contains(&key) {
+                    self.active.entry(key).or_insert(now);
+                }
             }
             SubagentPhase::Progress => {
                 // A delayed progress frame cannot revive a cancelled child.
@@ -35,7 +42,17 @@ impl Activity {
             }
             SubagentPhase::Finished => {
                 self.active.remove(&key);
+                self.remember_finish(key);
             }
+        }
+    }
+
+    fn remember_finish(&mut self, key: (String, String)) {
+        if !self.finished.contains(&key) {
+            if self.finished.len() == RECENT_FINISHES {
+                self.finished.pop_front();
+            }
+            self.finished.push_back(key);
         }
     }
 
@@ -55,18 +72,36 @@ impl Activity {
     }
 
     pub(super) fn cancel(&mut self, session_id: &str) {
-        self.active.retain(|(parent, _), _| parent != session_id);
+        let ended: Vec<_> = self
+            .active
+            .keys()
+            .filter(|(parent, _)| parent == session_id)
+            .cloned()
+            .collect();
+        for key in ended {
+            self.active.remove(&key);
+            self.remember_finish(key);
+        }
     }
 }
 
 impl AcpClient {
+    pub(crate) fn has_active_child_for(&self, parent: &str, child: Option<&str>) -> bool {
+        let mut activity = self.subagent_activity.lock();
+        activity.expire(Instant::now());
+        activity
+            .active
+            .keys()
+            .any(|(owner, id)| owner == parent && child.is_none_or(|c| c == id))
+    }
+
     pub(crate) fn has_active_subagents(&self) -> bool {
         let mut activity = self.subagent_activity.lock();
         activity.expire(Instant::now());
         !activity.active.is_empty()
     }
 
-    pub(super) fn note_subagent(&self, parent: &str, sub: &SubagentUpdate) {
+    pub(crate) fn note_subagent(&self, parent: &str, sub: &SubagentUpdate) {
         self.subagent_activity
             .lock()
             .note(parent, sub, Instant::now());
@@ -104,6 +139,8 @@ mod tests {
         client.note_subagent("two", &finish);
         client.note_subagent("one", &progress);
         client.note_subagent("two", &progress);
+        client.note_subagent("one", &spawn);
+        client.note_subagent("two", &spawn);
         assert!(!client.has_active_subagents());
         assert_eq!(client.subagent_activity.lock().gate_owner("child"), "child");
     }

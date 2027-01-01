@@ -23,6 +23,7 @@ fn ready(client: Arc<AcpClient>) -> SessionManager {
             product_mode: None,
             project_path: None,
             policy: Default::default(),
+            allow_cache: Default::default(),
             sandbox_profile: None,
             needs_history_bootstrap: false,
             backend: "grok_agent_stdio".into(),

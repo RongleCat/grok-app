@@ -17,14 +17,18 @@ impl SessionManager {
         emit: impl FnOnce(&'static str, Value),
     ) -> bool {
         let Some(agent) = agent else { return false };
+        let owner = || {
+            let _handoff = self.focus_handoff.read();
+            self.task_owner(process_id, agent)
+        };
         match event {
             AcpEvent::Subagent(sub) => {
-                if let Some(owner) = self.task_owner(process_id, agent) {
+                if let Some(owner) = owner() {
                     emit("session://subagent", sub.to_payload(&owner));
                 }
             }
             AcpEvent::FleetUpdate { kind, body } => {
-                if let Some(owner) = self.task_owner(process_id, agent) {
+                if let Some(owner) = owner() {
                     emit("session://fleet", fleet_payload(&owner, kind, body));
                 }
             }

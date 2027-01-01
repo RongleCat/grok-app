@@ -4,7 +4,9 @@ import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConversationThread } from "@/components/lobe-chat/ConversationThread";
-import { IDLE_SNAPSHOT, type ChatMessage, type SessionSnapshot } from "@/lib/session";
+import { IDLE_SNAPSHOT, type ChatMessage, type PermissionPayload, type SessionSnapshot } from "@/lib/session";
+import { gateClockKey } from "@/lib/gateClock";
+import { emptySessionPlan } from "@/lib/planSession";
 import { createStopLatchState } from "@/lib/stopLatch";
 import { buildBackgroundFleet } from "@/lib/backgroundFleet";
 import { backgroundFleetEvents, pushFleetEvent } from "@/lib/backgroundTasksStore";
@@ -30,6 +32,89 @@ afterEach(() => {
   cleanup();
   sessionTranscriptStore.resetForTests();
   vi.useRealTimers();
+});
+
+function setupPendingGates() {
+  const active: PermissionPayload = {
+    sessionId: "chat", rpcId: 0, toolCallId: "c1", toolName: "write",
+    title: "Write", preview: "", scopeKey: "file", options: [],
+  };
+  const background = { ...active, sessionId: "other" };
+  const permissions = new Map([["chat", active], ["other", background]]);
+  const clocks = new Map([
+    [gateClockKey("chat", 0), 10],
+    [gateClockKey("chat", 1), 20],
+    [gateClockKey("other", 0), 30],
+  ]);
+  const ask = { sessionId: "chat", rpcId: 2, questions: [] };
+  const asks = new Map([["chat", ask], ["other", { ...ask, sessionId: "other" }]]);
+  const plan = { ...emptySessionPlan(), rpcId: 3 };
+  const plans = new Map([["chat", plan], ["other", plan]]);
+  const clear = vi.fn();
+  const host: Partial<SessionHostEventsCtx> = {
+    viewingSessionIdRef: { current: "chat" },
+    pendingPermBySessionRef: { current: permissions },
+    permRaisedAtRef: { current: clocks },
+    pendingAskUserBySessionRef: { current: asks },
+    planBySessionRef: { current: plans },
+    clearPendingGatesRef: { current: clear },
+    setAskUser: vi.fn(), setPlan: vi.fn(),
+  };
+  const { result } = renderHook(() => {
+    const [perm, setPerm] = useState<PermissionPayload | null>(active);
+    useSessionHostEvents({ ...host, setPerm } as SessionHostEventsCtx);
+    return perm;
+  });
+  const emit = (payload: unknown) =>
+    act(() => listeners.get("session://permissions_invalidated")!(payload));
+  return { emit, host, result, active, permissions, clocks, asks, ask, plans, plan, clear };
+}
+
+it("retires only a finished child's permission, including id zero, without clearing a newer card or sibling gates", () => {
+  const { emit, host, result, active, permissions, clocks, asks, ask, plans, plan, clear } = setupPendingGates();
+  const finish = (sessions?: unknown) => emit({ reason: "subagent_finished", sessions });
+  finish();
+  finish([{ sessionId: "chat", permissionRpcId: null }, { permissionRpcId: 0 }]);
+  finish([{ sessionId: "chat", permissionRpcId: 1 }, { sessionId: "other", permissionRpcId: 0 }]);
+  expect(result.current).toBe(active);
+  expect([...permissions.values()]).toEqual([active]);
+  expect([...clocks.values()]).toEqual([10]);
+  finish([{ sessionId: "chat", permissionRpcId: 0 }]);
+  expect(result.current).toBeNull();
+  expect(permissions.size).toBe(0);
+  expect(clocks.size).toBe(0);
+  expect(asks.get("chat")).toBe(ask);
+  expect(asks.has("other")).toBe(true);
+  expect(plans.get("chat")).toBe(plan);
+  expect(plans.get("other")).toBe(plan);
+  expect(host.setAskUser).not.toHaveBeenCalled();
+  expect(host.setPlan).not.toHaveBeenCalled();
+  expect(clear).not.toHaveBeenCalled();
+
+  // Exiting the whole process still removes all three gates for that session.
+  emit({ reason: "agent_exit", sessions: [{ sessionId: "chat" }] });
+  expect(asks.has("chat")).toBe(false);
+  expect(host.setAskUser).toHaveBeenCalledWith(null);
+  expect(host.setPlan).toHaveBeenCalledOnce();
+  expect(clear).toHaveBeenCalledWith("chat");
+});
+
+it("targets user_stop gates at the stopped chat, keeping legacy global cleanup for hosts without targets", () => {
+  const { emit, host, result, active, permissions, asks, plans, plan, clear } = setupPendingGates();
+  emit({ reason: "user_stop", gates: [{ sessionId: "other", rpcId: 0 }] });
+  expect(result.current).toBe(active);
+  expect([...permissions.keys()]).toEqual(["chat"]);
+  expect([...asks.keys()]).toEqual(["chat"]);
+  expect(plans.get("chat")).toBe(plan);
+  expect(plans.get("other")?.gateStale).toBe(true);
+  expect(clear).toHaveBeenCalledWith("other");
+  expect(host.setAskUser).not.toHaveBeenCalled();
+  emit({ reason: "agent_exit" });
+  expect(permissions.size).toBe(0);
+  expect(asks.size).toBe(0);
+  expect(result.current).toBeNull();
+  expect(host.setAskUser).toHaveBeenCalledWith(null);
+  expect(host.setPlan).toHaveBeenCalledOnce();
 });
 
 it("retires journal-confirmed live chats and drops queued events after deletion", async () => {

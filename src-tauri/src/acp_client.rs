@@ -134,7 +134,10 @@ pub enum AcpEvent {
         /// Optional raw kind for debugging (not shown to users).
         source: String,
     },
+    /// An actual RPC failure after a notification already completed the
+    /// waiter. Always attributed to the App turn captured at dispatch.
     Error {
+        turn: PromptTurn,
         error: AgentError,
     },
     Stderr {
@@ -441,6 +444,7 @@ pub struct AcpClient {
     stdin: AsyncMutex<Option<Box<dyn AsyncWrite + Unpin + Send>>>,
     next_id: AtomicU64,
     pending: ParkingMutex<HashMap<u64, Pending>>,
+    fallback_prompts: ParkingMutex<prompt_result::FallbackPrompts>,
     event_tx: mpsc::UnboundedSender<(Option<String>, AcpEvent)>,
     agent_session_id: ParkingMutex<Option<String>>,
     #[allow(dead_code)]
@@ -1373,6 +1377,7 @@ impl AcpClient {
             stdin: AsyncMutex::new(Some(Box::new(stdin) as Box<dyn AsyncWrite + Unpin + Send>)),
             next_id: AtomicU64::new(1),
             pending: ParkingMutex::new(HashMap::new()),
+            fallback_prompts: ParkingMutex::default(),
             event_tx: event_tx.clone(),
             agent_session_id: ParkingMutex::new(None),
             cli_path,
@@ -1479,6 +1484,7 @@ impl AcpClient {
             )),
             next_id: AtomicU64::new(1),
             pending: ParkingMutex::new(HashMap::new()),
+            fallback_prompts: ParkingMutex::default(),
             event_tx,
             agent_session_id: ParkingMutex::new(None),
             cli_path: PathBuf::from(format!("tcp://{addr}")),
@@ -1642,21 +1648,23 @@ impl AcpClient {
                     } else {
                         self.resolve_result(p, msg["result"].clone());
                     }
-                } else if let Some(err) = msg.get("error") {
-                    // Race: prompt_complete fallback already resolved pending, but the
-                    // real RPC error arrived later (official subscription / provider fails).
-                    // Must still surface the error — do not drop as "unknown id".
+                } else if let (Some((sid, turn)), Some(err)) =
+                    (self.fallback_prompts.lock().take(id), msg.get("error"))
+                {
+                    // Only a known fallback can still have an outstanding
+                    // prompt result. A late success consumes this receipt too.
                     let full = format_jsonrpc_error(err);
-                    warn!("acp late error response id={id} (pending already resolved): {full}");
+                    warn!("acp late prompt error id={id} turn={}", turn.id);
                     let _ = self.event_tx.send((
-                        None,
+                        Some(sid),
                         AcpEvent::Error {
+                            turn,
                             error: classify_rpc_error(&full),
                         },
                     ));
                 } else {
                     debug!(
-                        "acp late ok response id={id} (pending already resolved); keys={:?}",
+                        "acp ignored late response id={id} (pending already resolved); keys={:?}",
                         msg.as_object()
                             .map(|o| o.keys().cloned().collect::<Vec<_>>())
                     );
@@ -1681,10 +1689,22 @@ impl AcpClient {
 
             if method == "session/request_permission" {
                 let rpc_id = req_id.unwrap_or(0);
+                let parent = gate_owner();
+                // Check at receipt: by the time the event pump runs the load
+                // may already have completed and a new prompt may be active.
+                if self.session_load_blocks(parent.as_deref()) {
+                    if let Err(error) = self
+                        .respond_permission(rpc_id, PermissionOutcome::Cancelled)
+                        .await
+                    {
+                        warn!(%error, "failed to cancel permission during session/load");
+                    }
+                    return;
+                }
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let _ = self
                     .event_tx
-                    .send((gate_owner(), decode_permission_request(rpc_id, &params)));
+                    .send((parent, decode_permission_request(rpc_id, &params)));
                 return;
             }
 
@@ -1886,8 +1906,14 @@ impl AcpClient {
 
     /// If agent never returned a session/prompt result after prompt_complete, free waiters.
     fn complete_pending_prompt_fallback(&self, prompt_ids: &[u64], stop_reason: &str) {
-        let prompts = take_pending_prompt_ids(&mut self.pending.lock(), prompt_ids);
+        // Keep removal, receipt and terminal event ordered with handle_line.
+        // resolve_result only sends to unbounded / one-shot channels.
+        let mut pending = self.pending.lock();
+        let prompts = take_pending_prompt_ids(&mut pending, prompt_ids);
         for (id, p) in prompts {
+            if let (Some(sid), Some(turn)) = (&p.session_id, &p.turn) {
+                self.fallback_prompts.lock().remember(id, sid, turn);
+            }
             info!(
                 "acp completing session/prompt id={id} via delayed prompt_complete fallback (no RPC result yet)"
             );
@@ -2493,6 +2519,7 @@ impl AcpClient {
             stdin: AsyncMutex::new(None),
             next_id: AtomicU64::new(1),
             pending: ParkingMutex::new(HashMap::new()),
+            fallback_prompts: ParkingMutex::default(),
             event_tx,
             agent_session_id: ParkingMutex::new(None),
             cli_path: PathBuf::from("test-stub"),
@@ -3213,14 +3240,13 @@ impl AcpClient {
         &self,
         session_id: &str,
         text: &str,
-        turn_id: Option<&str>,
+        turn: Option<PromptTurn>,
     ) -> Result<(), AgentError> {
         self.stopped.store(false, Ordering::SeqCst);
         // A CLI slash command can alter the current model's options.
         if text.trim_start().starts_with('/') {
             self.fast.invalidate(Some(session_id));
         }
-        let turn = turn_id.map(PromptTurn::new);
         self.request_prompt(wire_session_prompt_params(session_id, text), turn.clone())
             .await
             .map_err(|e| classify_rpc_error(&e))?;
@@ -5015,6 +5041,39 @@ mod director_session_new_tests {
 #[cfg(test)]
 mod session_update_decode_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn permission_during_load_replies_cancelled_without_waiting_for_the_ui() {
+        let client = AcpClient::test_stub(true);
+        let (pipe, other) = tokio::io::duplex(2048);
+        *client.stdin.lock().await = Some(Box::new(pipe));
+        let mut replies = BufReader::new(other).lines();
+        let (tx, _rx) = oneshot::channel();
+        client.pending.lock().insert(
+            1,
+            Pending {
+                turn: None,
+                method: "session/load".into(),
+                session_id: Some("parent".into()),
+                tx,
+            },
+        );
+        for (id, params) in [(2, json!({"sessionId":"parent"})), (3, json!({}))] {
+            Arc::clone(&client).handle_line(&json!({
+                "jsonrpc":"2.0", "id":id, "method":"session/request_permission", "params":params
+            }).to_string()).await;
+            let reply = tokio::time::timeout(Duration::from_secs(1), replies.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply).unwrap(),
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+            );
+        }
+        assert!(client.pending.lock().contains_key(&1));
+    }
 
     #[test]
     fn subagent_load_replay_does_not_protect_or_resurrect_abandoned_runs() {

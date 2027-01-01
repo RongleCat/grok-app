@@ -237,8 +237,8 @@ impl SessionManager {
     /// Whether to drop an `ask_user_question` reverse-RPC.
     ///
     /// These always carry a JSON-RPC id and block the agent; never treat as
-    /// session/load transcript replay. (Permission uses auto-allow on replay
-    /// instead; ask_user has no safe auto answer.)
+    /// session/load transcript replay. Permission requests during a real
+    /// session/load receive an explicit cancellation from the ACP reader.
     #[inline]
     pub(super) fn should_drop_ask_user_event(_prompt_in_flight: bool) -> bool {
         false
