@@ -1,6 +1,7 @@
 /** One post-turn journal repair chain per viewed transcript. */
 import type { JournalPollResult } from "./api/session";
-import type { StoredJournalMessage } from "./mapStoredMessages";
+import type { ChatMessage } from "./session";
+import { mapStoredMessagesToChat } from "./mapStoredMessages";
 import { isSessionJournalTimeoutError, withJournalLoadDeadline } from "./sessionJournalTimeout";
 import { JOURNAL_REHYDRATE_RETRY_GAPS_MS } from "./streamLateToken";
 
@@ -13,11 +14,17 @@ type Poll = {
   timer?: ReturnType<typeof setTimeout>;
 };
 
-const cancellations = new Set<(id: string) => void>();
+// One bounded, already-mapped disk projection for the viewed chat. Never
+// retain raw tool output, and never use the mutable live projection as a base.
+const MAX_JOURNAL_BYTES = 8 * 1024 * 1024;
+const MAX_JOURNAL_ROWS = 8_192;
+type Replay = { id: string; revision: string; rows: ChatMessage[] };
+
+const cancellations = new Set<(id: string, keepReplay: boolean) => void>();
 
 /** A rewind must invalidate reads of the old tail, even for the same id. */
-export function cancelSessionJournalPoll(id: string): void {
-  for (const cancel of cancellations) cancel(id);
+export function cancelSessionJournalPoll(id: string, reason?: "new-turn"): void {
+  for (const cancel of cancellations) cancel(id, reason === "new-turn");
 }
 
 export function createSessionJournalPoll(opts: {
@@ -25,13 +32,15 @@ export function createSessionJournalPoll(opts: {
   /** Never restore text already on its way through the live token buffer. */
   isStreaming?: (id: string) => boolean;
   projection: (id: string) => object | undefined;
-  read: (id: string, knownRevision: string) => Promise<JournalPollResult>;
+  read: (id: string, knownRevision: string, appendAfter?: string) => Promise<JournalPollResult>;
   /** Only a successfully settled projection may skip unchanged retries. */
-  apply: (id: string, rows: StoredJournalMessage[], clearStreaming: boolean) => boolean;
+  apply: (id: string, rows: ChatMessage[], clearStreaming: boolean) => boolean;
 }) {
   let current: Poll | null = null;
   let disposed = false;
-  function cancel(id: string) {
+  let replay: Replay | undefined;
+  function cancel(id: string, keepReplay = false) {
+    if (!keepReplay && replay?.id === id) replay = undefined;
     if (!current || current.id !== id) return;
     clearTimeout(current.timer);
     current = null;
@@ -45,19 +54,41 @@ export function createSessionJournalPoll(opts: {
     return false;
   }
 
+  async function repair(poll: Poll) {
+    const id = poll.id;
+    // A previous turn's retries can overlap the next stream. Do not ask
+    // the host for a transcript we're already certain to discard.
+    if (opts.isStreaming?.(id)) return;
+    const revision = poll.projection === opts.projection(id) ? poll.revision : "";
+    const base = replay?.id === id ? replay : undefined;
+    const result = await withJournalLoadDeadline(opts.read(id, revision, base?.revision));
+    if (!active(poll) || result.messages === null || opts.isStreaming?.(id)) return;
+    if (result.appendedTo != null && (!base || result.appendedTo !== base.revision)) {
+      // A stale or incompatible transport must never replace history with a tail.
+      replay = undefined;
+      poll.revision = "";
+      return;
+    }
+    const mapped = mapStoredMessagesToChat(result.messages);
+    const rows = result.appendedTo != null && base ? base.rows.concat(mapped) : mapped;
+    if (!opts.apply(id, rows, poll.clearStreaming)) {
+      poll.revision = "";
+      return;
+    }
+    if (!active(poll)) return;
+    poll.revision = result.revision;
+    poll.projection = opts.projection(id);
+    const bytes = Number(/^(\d+):[a-f0-9]{64}$/.exec(result.revision)?.[1]);
+    replay = bytes > 0 && bytes <= MAX_JOURNAL_BYTES && rows.length <= MAX_JOURNAL_ROWS
+      ? { id, revision: result.revision, rows }
+      : undefined;
+  }
+
   async function run(poll: Poll): Promise<void> {
     if (!active(poll)) return;
     poll.timer = undefined;
     try {
-      const revision = poll.projection === opts.projection(poll.id) ? poll.revision : "";
-      const result = await withJournalLoadDeadline(opts.read(poll.id, revision));
-      if (!active(poll)) return;
-      if (result.messages !== null && !opts.isStreaming?.(poll.id)) {
-        poll.revision = opts.apply(poll.id, result.messages, poll.clearStreaming)
-          ? result.revision
-          : "";
-        poll.projection = opts.projection(poll.id);
-      }
+      await repair(poll);
     } catch (error) {
       // A timed-out IPC may still be running. Don't keep stacking more work.
       if (current === poll && isSessionJournalTimeoutError(error)) cancel(poll.id);
@@ -85,12 +116,14 @@ export function createSessionJournalPoll(opts: {
       return;
     }
     if (current) cancel(current.id);
+    if (replay?.id !== id) replay = undefined;
     current = { id, attempt: 0, clearStreaming: !!options?.clearStreaming, revision: "" };
     void run(current);
   }
 
   function dispose() {
     disposed = true;
+    replay = undefined;
     if (current) cancel(current.id);
     cancellations.delete(cancel);
   }

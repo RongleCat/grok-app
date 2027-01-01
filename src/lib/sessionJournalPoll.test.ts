@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cancelSessionJournalPoll, createSessionJournalPoll } from "./sessionJournalPoll";
+import { mapStoredMessagesToChat } from "./mapStoredMessages";
 import type { JournalPollResult } from "./api/session";
 import { SESSION_JOURNAL_LOAD_TIMEOUT_MS } from "./sessionJournalTimeout";
 
@@ -11,7 +12,7 @@ const disposers: Array<() => void> = [];
 
 function setup() {
   const state = { viewing: "a", disk: "first", projection: {}, busy: false, streaming: false };
-  const read = vi.fn(async (_id: string, known: string) =>
+  const read = vi.fn(async (_id: string, known: string, _appendAfter?: string) =>
     state.disk === known
       ? { revision: state.disk, messages: null }
       : snapshot(state.disk),
@@ -45,10 +46,10 @@ describe("session journal repair", () => {
     expect(read).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1699);
     expect(read).toHaveBeenCalledTimes(3);
-    expect(apply).toHaveBeenCalledExactlyOnceWith("a", snapshot("first").messages, true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith("a", mapStoredMessagesToChat(snapshot("first").messages!), true);
     state.disk = "final";
     await vi.advanceTimersByTimeAsync(1);
-    expect(apply).toHaveBeenLastCalledWith("a", snapshot("final").messages, true);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(snapshot("final").messages!), true);
     expect(read.mock.calls.map(([, rev]) => rev)).toEqual(["", "first", "first", "first"]);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -62,7 +63,7 @@ describe("session journal repair", () => {
     await vi.advanceTimersByTimeAsync(400);
     schedule("a", { clearStreaming: true });
     await vi.advanceTimersByTimeAsync(500);
-    expect(apply).toHaveBeenLastCalledWith("a", snapshot("first").messages, true);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat(snapshot("first").messages!), true);
     state.projection = {};
     await vi.runAllTimersAsync();
     expect(read.mock.calls.map(([, rev]) => rev)).toEqual(["", "", "", "", "first"]);
@@ -86,7 +87,7 @@ describe("session journal repair", () => {
     schedule("a");
     release(snapshot("rewound"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(apply).toHaveBeenCalledExactlyOnceWith("a", snapshot("first").messages, false);
+    expect(apply).toHaveBeenCalledExactlyOnceWith("a", mapStoredMessagesToChat(snapshot("first").messages!), false);
     dispose();
     schedule("a");
     await vi.runAllTimersAsync();
@@ -94,14 +95,15 @@ describe("session journal repair", () => {
   });
 
   it("does not duplicate disk text while a token batch is still arriving", async () => {
-    const { state, schedule, apply } = setup();
+    const { state, schedule, apply, read } = setup();
     schedule("a");
     state.streaming = true;
     await vi.advanceTimersByTimeAsync(400);
     expect(apply).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
     state.streaming = false;
     await vi.advanceTimersByTimeAsync(500);
-    expect(apply).toHaveBeenCalledExactlyOnceWith("a", snapshot("first").messages, false);
+    expect(apply).toHaveBeenCalledExactlyOnceWith("a", mapStoredMessagesToChat(snapshot("first").messages!), false);
   });
 
   it("survives transient read failure and does not stack work behind a timeout", async () => {
@@ -116,7 +118,58 @@ describe("session journal repair", () => {
     expect(vi.getTimerCount()).toBe(0);
     schedule("a");
     await vi.advanceTimersByTimeAsync(0);
-    expect(read).toHaveBeenLastCalledWith("a", "");
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
     expect(apply).toHaveBeenCalledTimes(2);
+  });
+
+  it("appends to a saved projection across turns, then replaces it on a rewrite", async () => {
+    const { schedule, read, apply, state } = setup();
+    const first = "123:" + "a".repeat(64);
+    const next = "244:" + "b".repeat(64);
+    const a = { id: "u", role: "user", content: "hello" };
+    const b = { id: "a", role: "assistant", content: "reply" };
+    read.mockResolvedValueOnce({ revision: first, messages: [a] });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    cancelSessionJournalPoll("a", "new-turn");
+    state.projection = {};
+    read.mockResolvedValueOnce({ revision: next, appendedTo: first, messages: [b] });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenLastCalledWith("a", "", first);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat([a, b]), false);
+    state.projection = {};
+    read.mockResolvedValueOnce({ revision: next, appendedTo: next, messages: [] });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(read).toHaveBeenLastCalledWith("a", "", next);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat([a, b]), false);
+    read.mockResolvedValueOnce({ revision: first, messages: [a] });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(apply).toHaveBeenLastCalledWith("a", mapStoredMessagesToChat([a]), false);
+    cancelSessionJournalPoll("a");
+    schedule("a");
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
+  });
+
+  it("rejects a mismatched tail, oversized snapshots and cross-session appends", async () => {
+    const { schedule, read, apply, state } = setup();
+    state.disk = "180:" + "a".repeat(64);
+    schedule("a");
+    await vi.runAllTimersAsync();
+    read.mockResolvedValueOnce({ ...snapshot("bad"), appendedTo: "wrong" });
+    schedule("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenLastCalledWith("a", "", state.disk);
+    expect(apply).toHaveBeenCalledTimes(1);
+    state.disk = "8388609:" + "b".repeat(64);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(read).toHaveBeenLastCalledWith("a", "", undefined);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(read).toHaveBeenLastCalledWith("a", state.disk, undefined);
+    state.disk = "180:" + "c".repeat(64);
+    await vi.runAllTimersAsync();
+    state.viewing = "b";
+    schedule("b");
+    expect(read).toHaveBeenLastCalledWith("b", "", undefined);
   });
 });

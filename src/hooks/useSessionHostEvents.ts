@@ -59,7 +59,6 @@ import {
   applyResolvedSessionMedia,
   collectSessionRelativeMediaRefs,
 } from "@/lib/attachments";
-import { mapStoredMessagesToChat } from "@/lib/mapStoredMessages";
 import {
   projectHostIntoLiveMap,
   mayPromoteStreamingFromStreamChunk,
@@ -474,10 +473,8 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               return (state != null && isSessionLiveStreaming(state)) ||
                 (host?.sessionId === sid && isSessionLiveStreaming(host.state));
             },
-            apply: (sid, stored, clearStreaming) => {
-              const woven = weaveToolsIntoAssistantSegments(
-                mapStoredMessagesToChat(stored),
-              );
+            apply: (sid, mapped, clearStreaming) => {
+              const woven = weaveToolsIntoAssistantSegments(mapped);
               // Session-scoped cache only — never merge journal into the
               // previous chat's still-painted React prev (#529 pollution).
               const cached: ChatMessage[] =
@@ -1139,7 +1136,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               return;
             }
             flushHostCoalescers();
-            cancelSessionJournalPoll(payload.sessionId);
+            cancelSessionJournalPoll(payload.sessionId, "new-turn");
             // Only apply to the journal for that session; multi-session safe.
             // Seed post-steer streaming assistant + restart live thinking timer
             // so the UI does not freeze between ACK and the next token.
@@ -1165,7 +1162,7 @@ export function useSessionHostEvents(ctx: SessionHostEventsCtx) {
               return;
             }
             flushHostCoalescers();
-            cancelSessionJournalPoll(payload.sessionId);
+            cancelSessionJournalPoll(payload.sessionId, "new-turn");
             // Mirror / API / other-window sends: paint the Host user row when
             // this client did not run local optimistic UI (#1001). Local sends
             // reconcile optimistic `u-…` ids to the Host UUID instead of

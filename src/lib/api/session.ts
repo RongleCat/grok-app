@@ -798,6 +798,8 @@ export async function sessionMessages(
 
 export type JournalPollResult = {
   revision: string;
+  /** Present only for a suffix verified against this exact disk revision. */
+  appendedTo?: string;
   /** Null means unchanged. An empty array is a real empty journal. */
   messages: StoredJournalMessage[] | null;
 };
@@ -806,10 +808,11 @@ export type JournalPollResult = {
 export async function pollSessionJournal(
   id: string,
   knownRevision: string,
+  appendAfter?: string,
 ): Promise<JournalPollResult> {
   const result = await invoke<JournalPollResult | StoredJournalMessage[]>(
     "session_messages",
-    { id, reconcile: JOURNAL_REHYDRATE_RECONCILE, knownRevision },
+    { id, reconcile: JOURNAL_REHYDRATE_RECONCILE, knownRevision, ...(appendAfter && { appendAfter }) },
   );
   // A mirror can still be attached to an older host returning the plain array.
   return Array.isArray(result) ? { revision: "", messages: result } : result;

@@ -225,10 +225,24 @@ repair loop for the viewed chat. Overlapping done, ready and reconciled events
 share that loop. Initial open and export still receive an array. During repair,
 `session_messages` accepts `knownRevision` (empty for the first read) and
 returns `{revision, messages}`. A null `messages` means the exact file bytes
-match the last applied revision. An empty array is an empty journal. The
-renderer requests a full response again after live projection changes, and
-invalidates older reads on navigation, rewind and unmount. Preserve the late
-retry window so a final disk write can still repair the visible answer.
+match the last applied revision. A caller holding a mapped disk snapshot can
+also supply `appendAfter`. Only after checking the previous array boundary
+and digest can the host return `appendedTo` with just the added rows. In
+that case an empty array replays the same snapshot. Without `appendedTo`,
+an empty array means an empty journal. Any changed prefix, rewind or older
+host falls back to a full read. The renderer rejects mismatched tails.
+
+Keep just one replay for the viewed chat, up to 8 MiB of encoded journal
+and 8,192 rows. A new user turn stops in-flight reads but may reuse the disk
+snapshot after prefix verification. Navigation, deletion, rewind and unmount
+clear it. Skip repair reads while streaming, keep the late retry window and
+check the stream state again after IPC.
+
+Virtualized transcripts mount a bounded tail on first restore. Match tool
+rows inside the same user turn, including tools that precede an assistant.
+The path resolver reuses scans of immutable settled rows. Preserve last-touch
+order when resolving same-name files. Large standalone tool groups use
+variable-height windows and keep manual expansion while scrolling.
 
 The transcript store keeps up to 16 inactive disk snapshots within a shared
 budget of 8 million UTF-16 units of message, thought and tool output text.
@@ -237,6 +251,14 @@ live transcript can rejoin this budget after the journal confirms its
 contents. An unchanged ID list alone cannot confirm local edits. Viewing,
 loading, draft, busy and locally changed rows stay resident. Eviction clears
 the hydration flag so reopening shows the normal loading state and reads disk.
+
+Provider call IDs can repeat on the next prompt. ACP, approvals and leases
+use the raw ID. The transcript and journal use `<call>::turn:<prompt UUID>`
+for live calls. Match legacy rows only inside the same prompt. Insert a late
+result before the next prompt, or discard it if rewind removed its prompt.
+When an older CLI log has inconsistent start and result counts, avoid guessing
+the input. An explicit rejection takes precedence over a generic success.
+Shell task events can use a raw ID only when the transcript match is unique.
 
 Tool identity belongs to the active turn on `LiveSession`. A busy turn keeps
 its tool identities across foreground and background moves. Resolve sparse

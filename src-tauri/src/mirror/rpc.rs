@@ -95,7 +95,11 @@ pub async fn dispatch(
                 .get("knownRevision")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let msgs = crate::commands::session_messages(id, reconcile, known)
+            let base = params
+                .get("appendAfter")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let msgs = crate::commands::session_messages(id, reconcile, known, base)
                 .await
                 .map_err(RpcError::host)?;
             Ok(serde_json::to_value(msgs).map_err(|e| RpcError::host(e.to_string()))?)

@@ -21,6 +21,15 @@ describe("session_messages transport", () => {
     });
   });
 
+  it("opts into a delta only for an available disk snapshot", async () => {
+    const delta = { revision: "v2", appendedTo: "v1", messages: [] };
+    invoke.mockResolvedValueOnce(delta);
+    expect(await pollSessionJournal("s", "", "v1")).toEqual(delta);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("session_messages", {
+      id: "s", reconcile: false, knownRevision: "", appendAfter: "v1",
+    });
+  });
+
   it("accepts an array when a mirror is still connected to an older host", async () => {
     const rows = [{ id: "a", role: "assistant", content: "answer" }];
     invoke.mockResolvedValueOnce(rows);

@@ -1209,6 +1209,7 @@ pub async fn session_messages(
     id: String,
     reconcile: Option<bool>,
     known_revision: Option<String>,
+    append_after: Option<String>,
 ) -> Result<journal::SessionMessages, String> {
     let id = crate::cli_sessions::validate_agent_session_id(&id)?.to_owned();
     let do_reconcile = reconcile.unwrap_or(true);
@@ -1218,7 +1219,7 @@ pub async fn session_messages(
             let _ = crate::cli_sessions::try_reconcile_linked_session(&id);
         }
         if let Some(revision) = known_revision {
-            return journal::poll(&id, &revision);
+            return journal::poll(&id, &revision, append_after.as_deref());
         }
         Ok(journal::SessionMessages::Full(store::load_messages(&id)))
     })
