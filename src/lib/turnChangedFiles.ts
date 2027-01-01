@@ -3,6 +3,7 @@
  * Derive unique edit paths from an assistant timeline — no new diff engine.
  */
 
+import { matchReviewFocus } from "./reviewFocusPaths";
 import { countPatchDelta } from "./reviewDiff";
 import {
   buildUnifiedDiff,
@@ -77,42 +78,15 @@ export function turnChangedFileItems(
   return out;
 }
 
-/**
- * Match a turn path to a session change (abs, project-rel, or basename).
- */
-function findSessionChangeForPath(
-  path: string,
-  changes: readonly SessionFileChange[],
-  projectPath?: string | null,
-): SessionFileChange | undefined {
-  const want = normalizePath(path);
-  if (!want || changes.length === 0) return undefined;
-  const wantLower = want.toLowerCase();
-  const wantRel = normalizePath(
-    pathRelativeToProject(want, projectPath) || want,
-  ).toLowerCase();
-  const wantBase = pathBaseName(want).toLowerCase();
-  let basenameMatch: SessionFileChange | undefined;
-  let ambiguous = false;
-
-  for (const c of changes) {
-    if (!editCompleted(c.status)) continue;
-    const cp = normalizePath(c.path);
-    if (!cp) continue;
-    if (cp === want || cp.toLowerCase() === wantLower) return c;
-    const cr = normalizePath(
-      pathRelativeToProject(c.path, projectPath) || c.path,
-    ).toLowerCase();
-    if (cr && cr === wantRel) return c;
-    // A bare basename may be the only recorded target. Never silently show
-    // a sibling project's diff, or choose between two matching filenames.
-    if ((wantLower === wantBase || cp.toLowerCase() === wantBase) &&
-        pathBaseName(cp).toLowerCase() === wantBase) {
-      if (basenameMatch) ambiguous = true;
-      basenameMatch = c;
-    }
-  }
-  return ambiguous ? undefined : basenameMatch;
+/** A session holds just the latest patch per path. An older turn may
+ * still link to that file but must never claim a newer call's patch. */
+export function changesForTurn(
+  tools: readonly MessageToolSegment[],
+  changes?: SessionFileChange[],
+): SessionFileChange[] | undefined {
+  if (!changes?.length) return changes;
+  const ids = new Set(tools.filter(completedEditPath).map((tool) => tool.toolCallId));
+  return changes.filter((change) => !!change.toolCallId && ids.has(change.toolCallId));
 }
 
 /**
@@ -125,11 +99,12 @@ export function buildTurnChangedFileCards(
   projectPath?: string | null,
 ): TurnChangedFileCard[] {
   const out: TurnChangedFileCard[] = [];
+  const completed = sessionChanges.filter((c) => editCompleted(c.status));
   for (const raw of paths) {
     const path = normalizePath(raw) || raw.trim();
     if (!path) continue;
     const name = pathBaseName(path) || path;
-    const change = findSessionChangeForPath(path, sessionChanges, projectPath);
+    const change = matchReviewFocus(completed, path, projectPath).entry;
     if (!change) {
       out.push({
         path,

@@ -3,7 +3,9 @@
  * Phase interior uses GrokActivitySteps inside TimelinePhaseBlock.
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent,
+} from "react";
 import type { Locale, MessageKey } from "@/i18n";
 import { createT } from "@/i18n";
 import type { ChatMessage, MessageSegment, MessageToolSegment } from "@/lib/session";
@@ -37,6 +39,14 @@ import {
 import { ToolBucketIcon } from "./TimelinePhaseBlock";
 import { ToolExpandBody } from "./ToolExpandBody";
 import { fleetTranscriptChip } from "@/components/FleetTranscriptChip";
+import { useChatMessageVirtualizer } from "@/hooks/useChatMessageVirtualizer";
+import { findStartIndex, splitVirtSpacerHeights } from "@/lib/chatVirtualList";
+import {
+  GROK_ACTIVITY_STEP_ROW_PX,
+  grokActivityVirtualMaxHeightPx,
+  scrollChildIntoContainer,
+  shouldVirtualizeGrokActivitySteps,
+} from "@/lib/grokActivityVirtualize";
 
 export function toolSegmentIsRunning(seg: MessageToolSegment): boolean {
   if (seg.streaming) return true;
@@ -74,6 +84,7 @@ export const TimelineToolRow = memo(function TimelineToolRow({
   defaultExpanded,
   locale,
   sessionId,
+  manualOpen,
 }: {
   tool: MessageToolSegment;
   autoCollapse?: boolean;
@@ -81,6 +92,8 @@ export const TimelineToolRow = memo(function TimelineToolRow({
   locale?: Locale;
   /** Viewing chat. Present → fleet rows collapse to a drawer chip. */
   sessionId?: string | null;
+  /** User choices survive scrolling this row out of the group's window. */
+  manualOpen?: Map<string, boolean>;
 }) {
   const tr = useMemo(() => createT(locale ?? "en"), [locale]);
   const failed = toolSegmentFailed(tool);
@@ -103,7 +116,7 @@ export const TimelineToolRow = memo(function TimelineToolRow({
   const [autoCollapse, setAutoCollapse] = useState(
     () => (autoCollapseProp !== undefined ? autoCollapseProp : loadToolStepsAutoCollapsePref()),
   );
-  const userToggled = useRef(false);
+  const userToggled = useRef(manualOpen?.has(tool.toolCallId) ?? false);
 
   useEffect(() => {
     if (autoCollapseProp != null) setAutoCollapse(autoCollapseProp);
@@ -135,7 +148,7 @@ export const TimelineToolRow = memo(function TimelineToolRow({
       ? defaultExpanded
       : toolStepDefaultOpen(false, autoCollapse);
 
-  const [open, setOpen] = useState(() => prefOpen);
+  const [open, setOpen] = useState(() => manualOpen?.get(tool.toolCallId) ?? prefOpen);
   const expanded = resolveFoldExpanded({
     userToggled: userToggled.current,
     storedOpen: open,
@@ -200,6 +213,7 @@ export const TimelineToolRow = memo(function TimelineToolRow({
           aria-expanded={expanded}
           onClick={() => {
             userToggled.current = true;
+            manualOpen?.set(tool.toolCallId, !expanded);
             setOpen(!expanded);
           }}
         >
@@ -220,6 +234,128 @@ export const TimelineToolRow = memo(function TimelineToolRow({
     </div>
   );
 });
+
+/** Keep variable-height output windowed even while a tool is expanded. */
+function ToolGroupRows({ tools, autoCollapse, locale, sessionId }: {
+  tools: MessageToolSegment[];
+  autoCollapse: boolean;
+  locale: Locale;
+  sessionId?: string | null;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const isPinnedRef = useRef(false);
+  const manualOpen = useRef(new Map<string, boolean>());
+  const [focusIndex, setFocusIndex] = useState<number | null>(null);
+  const win = useChatMessageVirtualizer({
+    itemCount: tools.length,
+    getKey: (i) => tools[i]?.toolCallId ?? String(i),
+    getEstimateHeight: () => GROK_ACTIVITY_STEP_ROW_PX,
+    enabled: shouldVirtualizeGrokActivitySteps(tools.length),
+    threshold: 1,
+    viewportRef,
+    isPinnedRef,
+  });
+
+  // Focus after a keyboard jump mounts the target. Only the nested viewport
+  // may move – scrollIntoView would also take the transcript off its pin.
+  useLayoutEffect(() => {
+    if (focusIndex == null) return;
+    const row = viewportRef.current?.querySelector<HTMLElement>(
+      `[data-tool-index="${focusIndex}"]`,
+    );
+    if (!row && win.virtualized && focusIndex < tools.length) return;
+    if (row && viewportRef.current) {
+      (row.querySelector("button") ?? row).focus({ preventScroll: true });
+      scrollChildIntoContainer(viewportRef.current, row);
+    }
+    setFocusIndex(null);
+  }, [focusIndex, win.start, win.end, win.virtualized, tools.length]);
+
+  function navigate(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const el = e.currentTarget;
+    const target = e.target as HTMLElement;
+    if (target.closest(".lobe-timeline-tool__body")) return;
+    const offsets = win.getRowOffsets?.();
+    if (!offsets) return;
+    const index = target.closest<HTMLElement>("[data-tool-index]")?.dataset.toolIndex;
+    const current = index == null ? findStartIndex(offsets, el.scrollTop) : Number(index);
+    let next: number;
+    switch (e.key) {
+      case "Home": next = 0; break;
+      case "End": next = tools.length - 1; break;
+      case "ArrowUp": next = Math.max(0, current - 1); break;
+      case "ArrowDown": next = index == null ? current : Math.min(tools.length - 1, current + 1); break;
+      default: return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const top = offsets[next]!;
+    const bottom = offsets[next + 1]!;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (bottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = Math.min(top, bottom - el.clientHeight);
+    }
+    setFocusIndex(next);
+    win.onViewportScroll();
+  }
+
+  const spacer = (height: number) => splitVirtSpacerHeights(height).map((h, i) => (
+    <div key={i} aria-hidden style={{ height: h, flexShrink: 0 }} />
+  ));
+  return (
+    <div
+      ref={viewportRef}
+      className={"lobe-timeline-tool-group__list" + (win.virtualized ? " grok-act__steps--virtual" : "")}
+      style={win.virtualized ? {
+        maxHeight: `min(70vh, ${grokActivityVirtualMaxHeightPx(tools.length)}px)`,
+        overflowAnchor: "none",
+      } : undefined}
+      role={win.virtualized ? "list" : undefined}
+      tabIndex={win.virtualized ? 0 : undefined}
+      onKeyDown={win.virtualized ? navigate : undefined}
+      onClick={win.virtualized ? (e) => {
+        const button = (e.target as Element).closest('button[aria-expanded="false"]');
+        const row = button?.closest<HTMLElement>("[data-tool-index]");
+        const list = e.currentTarget;
+        if (row) requestAnimationFrame(() => {
+          if (list.contains(row)) scrollChildIntoContainer(list, row);
+        });
+      } : undefined}
+    >
+      {spacer(win.paddingTop)}
+      {tools.slice(win.start, win.end).map((tool, i) => {
+        const index = win.start + i;
+        const row = (
+          <TimelineToolRow
+            key={tool.toolCallId}
+            tool={tool}
+            autoCollapse={autoCollapse}
+            locale={locale}
+            sessionId={sessionId}
+            manualOpen={manualOpen.current}
+          />
+        );
+        if (!win.virtualized) return row;
+        return (
+          <div
+            key={tool.toolCallId}
+            ref={win.measureRef(index)}
+            role="listitem"
+            aria-posinset={index + 1}
+            aria-setsize={tools.length}
+            data-tool-index={index}
+            tabIndex={-1}
+            style={{ flexShrink: 0 }}
+          >
+            {row}
+          </div>
+        );
+      })}
+      {spacer(win.paddingBottom)}
+    </div>
+  );
+}
 
 /** ≥2 consecutive tools → collapsible group (any kind). */
 export function TimelineToolGroup({
@@ -361,17 +497,7 @@ export function TimelineToolGroup({
         </span>
       </button>
       {expanded ? (
-        <div className="lobe-timeline-tool-group__list">
-          {tools.map((t) => (
-            <TimelineToolRow
-              key={t.toolCallId}
-              tool={t}
-              autoCollapse={autoCollapse}
-              locale={locale}
-              sessionId={sessionId}
-            />
-          ))}
-        </div>
+        <ToolGroupRows tools={tools} autoCollapse={autoCollapse} locale={locale} sessionId={sessionId} />
       ) : null}
     </div>
   );

@@ -401,6 +401,43 @@ export function buildSessionFilePathMap(
   return buildUniquePathMap(abs, projectPath, { onAmbiguous: "last" });
 }
 
+/**
+ * One resolver per mounted transcript. Reducers replace changed rows, so a
+ * WeakMap can reuse settled path scans without owning old chats or outputs.
+ * Keep the ordered path sequence: even revisiting an old filename can change
+ * which of two identically named files should open.
+ */
+export function createSessionPathResolver(projectPath?: string | null) {
+  const scans = new WeakMap<ChatMessage, string[]>();
+  let previous: string[] = [];
+  let map: Record<string, string> = {};
+  return (messages: readonly ChatMessage[]) => {
+    // Only allocate a replacement corpus after the first changed path.
+    let next: string[] | undefined;
+    let count = 0;
+    for (const message of messages) {
+      let paths = scans.get(message);
+      if (!paths || message.streaming) {
+        paths = collectAbsolutePathsFromMessage(message);
+        if (!message.streaming) scans.set(message, paths);
+      }
+      for (const path of paths) {
+        if (!next && previous[count] !== path) next = previous.slice(0, count);
+        next?.push(path);
+        count++;
+      }
+    }
+    if (!next && count === previous.length) return map;
+    previous = next ?? previous.slice(0, count);
+    const updated = buildUniquePathMap(previous, projectPath, { onAmbiguous: "last" });
+    const keys = Object.keys(updated);
+    if (Object.keys(map).length !== keys.length || keys.some((key) => map[key] !== updated[key])) {
+      map = updated;
+    }
+    return map;
+  };
+}
+
 /** Merge media attachment map + session file map (session wins on conflict only if unique). */
 export function mergePathMaps(
   ...maps: Array<Record<string, string> | undefined | null>

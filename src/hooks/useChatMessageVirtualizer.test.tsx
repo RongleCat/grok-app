@@ -4,10 +4,51 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, renderHook, act } from "@testing-library/react";
 import { useChatMessageVirtualizer } from "./useChatMessageVirtualizer";
+import { CHAT_OPEN_PIN_TAIL_ROWS, CHAT_PIN_RICH_TAIL_ROWS } from "@/lib/chatVirtualList";
 
 afterEach(cleanup);
 
 describe("useChatMessageVirtualizer", () => {
+  it("bounds the very first render of a populated chat before measuring the viewport", () => {
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", { value: 600 });
+    const viewportRef = { current: viewport };
+    const isPinnedRef = { current: true };
+    const renders: number[][] = [];
+    const { result } = renderHook(() => {
+      const win = useChatMessageVirtualizer({
+        itemCount: 1_000,
+        getKey: String,
+        getEstimateHeight: () => 100,
+        viewportRef,
+        isPinnedRef,
+      });
+      renders.push([win.start, win.end, win.richStart, win.richEnd]);
+      return win;
+    });
+    expect(renders[0]).toEqual([
+      1_000 - CHAT_OPEN_PIN_TAIL_ROWS, 1_000, 1_000 - CHAT_PIN_RICH_TAIL_ROWS, 1_000,
+    ]);
+    expect(result.current.paddingTop).toBeGreaterThan(0);
+    expect(result.current.end).toBe(1_000);
+    expect(result.current.paddingBottom).toBe(0);
+  });
+
+  it("keeps a bounded window until a detached viewport can be measured", () => {
+    const viewportRef = { current: null as HTMLElement | null };
+    const isPinnedRef = { current: true };
+    const { result } = renderHook(() => useChatMessageVirtualizer({
+      itemCount: 1_000, getKey: String, getEstimateHeight: () => 100,
+      viewportRef, isPinnedRef,
+    }));
+    expect(result.current.start).toBe(1_000 - CHAT_OPEN_PIN_TAIL_ROWS);
+    viewportRef.current = document.createElement("div");
+    Object.defineProperty(viewportRef.current, "clientHeight", { value: 600 });
+    act(() => result.current.onViewportScroll());
+    expect(result.current.paddingTop).toBeGreaterThan(0);
+    expect(result.current.end).toBe(1_000);
+  });
+
   it("renders full non-virtualized window when itemCount is below threshold and height is small", () => {
     const viewport = document.createElement("div");
     const isPinnedRef = { current: true };

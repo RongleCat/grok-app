@@ -1,4 +1,5 @@
 import { mergeFleetHint, withChildDuration } from "./fleetHint";
+import { toolTurnId } from "./toolIdentity";
 import { currentTurnHasEndMarker } from "../endOfTurn";
 import { bashArgFromToolTitle, inferKindFromToolCallId } from "../toolDisplay";
 import {
@@ -240,76 +241,64 @@ export function upsertToolInSegments(
   return next;
 }
 
-/** True when any assistant in the list already inlines this toolCallId. */
-export function isToolInlinedInAssistants(
-  messages: ChatMessage[],
-  toolCallId: string,
-  opts?: { toolKind?: string | null; title?: string | null },
-): boolean {
-  const id = toolCallId.trim();
-  if (!id) return false;
-  const fam = hostToolFamilyKey(id, opts?.toolKind, opts?.title);
-  for (const m of messages) {
-    if (m.role !== "assistant" || !m.segments?.length) continue;
-    for (const s of m.segments) {
-      if (s.kind !== "tool") continue;
-      if (s.toolCallId === id) return true;
-      // Host vision/X: live uuid and journal uuid are the same chip.
-      if (
-        fam &&
-        hostToolFamilyKey(s.toolCallId, s.toolKind, s.title) === fam
-      ) {
-        return true;
+/**
+ * Match journal rows to assistant tools in the same user turn. Rows may
+ * precede the assistant, and old providers reuse raw ids in later turns.
+ * Index each turn once rather than rescanning the journal for every tool.
+ *
+ * Host vision / X may have different ids live and on disk. Matching the
+ * same family suffices to hide duplicate chrome, but releasing output
+ * requires an exact call id.
+ */
+function inlinedToolRowIndices(
+  messages: readonly ChatMessage[],
+  purpose: "paint" | "release",
+): Set<number> {
+  const matches = new Set<number>();
+  const ids = new Set<string>();
+  const families = new Set<string>();
+  const pending: number[] = [];
+  for (let i = 0; i <= messages.length; i++) {
+    const m = messages[i];
+    if (!m || m.role === "user") {
+      for (const index of pending) {
+        const row = messages[index]!;
+        const id = toolCallIdOf(row);
+        if (id && ids.has(id)) {
+          matches.add(index);
+        } else if (families.size) {
+          const title = toolStepDisplayTitle(row) || row.content;
+          const family = hostToolFamilyKey(id, row.toolKind, title);
+          if (family && families.has(family)) matches.add(index);
+        }
       }
+      pending.length = 0;
+      ids.clear();
+      families.clear();
+      continue;
+    }
+    if (m.role === "assistant" && m.segments) {
+      for (const seg of m.segments) {
+        if (seg.kind !== "tool") continue;
+        if (seg.toolCallId) ids.add(seg.toolCallId);
+        if (purpose === "paint") {
+          const family = hostToolFamilyKey(seg.toolCallId, seg.toolKind, seg.title);
+          if (family) families.add(family);
+        }
+      }
+    } else if ((purpose === "paint" || m.toolOutput) && isToolStepMessage(m)) {
+      pending.push(i);
     }
   }
-  return false;
+  return matches;
 }
 
-/**
- * Journal rows for the visible transcript (virtual list / paint).
- *
- * Drops tool_step rows already woven into an assistant timeline — keeping them
- * as 0-height spacers still inflated itemCount past the virtualize threshold
- * (e.g. 1 user + 1 assistant + 64 inlined tools → 66 ≥ 48), which thrashed
- * spacers near the bottom and fought stick-to-bottom (flash-snap on scroll).
- */
+/** Exclude woven tool rows from the virtualizer's item count and layout. */
 export function filterTranscriptMessages(
   messages: ChatMessage[],
 ): ChatMessage[] {
-  if (!messages.length) return messages;
-  let anyInlined = false;
-  let anyHostInlined = false;
-  for (const m of messages) {
-    if (m.role !== "assistant" || !m.segments?.length) continue;
-    for (const s of m.segments) {
-      if (s.kind !== "tool") continue;
-      anyInlined = true;
-      if (hostToolFamilyKey(s.toolCallId, s.toolKind, s.title)) {
-        anyHostInlined = true;
-      }
-    }
-  }
-  return messages.filter((m) => {
-    if (!isToolStepMessage(m)) return true;
-    const tcid = toolCallIdOf(m);
-    const title = toolStepDisplayTitle(m) || m.content;
-    const fam = hostToolFamilyKey(tcid, m.toolKind, title);
-    // Host vision/X: never paint a standalone row when already on an assistant.
-    if (fam && anyHostInlined) return false;
-    if (fam && isToolInlinedInAssistants(messages, tcid, {
-      toolKind: m.toolKind,
-      title,
-    })) {
-      return false;
-    }
-    if (!anyInlined) return true;
-    if (!tcid) return true;
-    return !isToolInlinedInAssistants(messages, tcid, {
-      toolKind: m.toolKind,
-      title,
-    });
-  });
+  const hidden = inlinedToolRowIndices(messages, "paint");
+  return hidden.size ? messages.filter((_, i) => !hidden.has(i)) : messages;
 }
 
 /** Resolve stable toolCallId from a tool_step row. */
@@ -612,23 +601,11 @@ export function compactCompletedToolSegmentOutputs(
 export function releaseInlinedToolStepOutputs(
   messages: ChatMessage[],
 ): ChatMessage[] {
-  const inlined = new Set<string>();
-  for (const m of messages) {
-    if (m.role !== "assistant" || !m.segments?.length) continue;
-    for (const s of m.segments) {
-      if (s.kind === "tool" && s.toolCallId) inlined.add(s.toolCallId);
-    }
-  }
+  const inlined = inlinedToolRowIndices(messages, "release");
   if (!inlined.size) return messages;
-  let changed = false;
-  const next = messages.map((m) => {
-    if (!isToolStepMessage(m) || !m.toolOutput) return m;
-    const id = toolCallIdOf(m);
-    if (!id || !inlined.has(id)) return m;
-    changed = true;
-    return { ...m, toolOutput: undefined };
-  });
-  return changed ? next : messages;
+  const next = messages.slice();
+  for (const i of inlined) next[i] = { ...messages[i]!, toolOutput: undefined };
+  return next;
 }
 
 /**
@@ -909,11 +886,42 @@ export function applyToolEvent(
     status === "pending" ||
     status === "running" ||
     status === "";
-  const id = `tool-${tcid}`;
+  const turn = toolTurnId(tcid);
   const now = new Date().toISOString();
-  const idx = messages.findIndex(
-    (m) => m.id === id || m.toolCallId === tcid,
-  );
+  let id = `tool-${tcid}`;
+  let idx = -1;
+  let boundary = -1;
+  let steer = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i]!;
+    const match = row.role === "tool" && (row.id === id || row.toolCallId === tcid);
+    const prompt = row.role === "user" && row.marker !== "interjection";
+    if (row.role === "user" && row.marker === "interjection") steer = i;
+    if ((match && (turn || boundary < 0)) || (turn && prompt && row.id === turn)) {
+      // An update belongs to the fragment that started the tool, including
+      // when a mid-turn steer has already opened another assistant bubble.
+      const end = match && steer >= 0 ? steer : boundary;
+      if (end >= 0) {
+        const updated = applyToolEvent(messages.slice(0, end), payload);
+        return [...updated, ...messages.slice(end)];
+      }
+      if (!match) break;
+    }
+    if (match) {
+      if (boundary < 0) {
+        idx = i;
+        id = row.id;
+      } else {
+        // An older mirror may reuse the same unscoped provider id.
+        id = `tool-${tcid}::turn:${messages[boundary]!.id}`;
+      }
+      break;
+    }
+    if (prompt && (turn || boundary < 0)) {
+      boundary = i;
+      steer = -1;
+    }
+  }
   const prev = idx >= 0 ? messages[idx]! : null;
   const title = resolveToolDisplayTitle(payload, prev?.content);
   const parentId = (payload.parentId || "").trim() || undefined;
@@ -960,7 +968,7 @@ export function applyToolEvent(
   // Terminal only: shrink to expand-UI size so WebContent does not keep 20k×N
   // duplicates while rows stay collapsed (#1029). Running ticks keep raw growth.
   const toolOutput = maybeCompactToolOutputForMemory(mergedRawOutput, running);
-  const isError = status === "failed" || status === "error";
+  const isError = /^(failed|error|denied|rejected)$/.test(status);
   // Explicit Host presentation meta wins; otherwise keep the previous row's
   // meta so a later sparse tick never wipes the typed card.
   const toolMeta = payload.meta || prev?.toolMeta || undefined;
@@ -974,7 +982,10 @@ export function applyToolEvent(
   if (hostFam) {
     let copy = messages.slice();
     // Drop any standalone host-family tool rows (this id or same family).
-    copy = copy.filter((m) => {
+    let first = copy.length;
+    while (first > 0 && copy[first - 1]!.role !== "user") first--;
+    copy = copy.filter((m, i) => {
+      if (i < first) return true;
       if (!isToolStepMessage(m)) return true;
       const mid = toolCallIdOf(m);
       if (mid === tcid || m.id === id) return false;

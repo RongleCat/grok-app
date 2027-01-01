@@ -3,6 +3,7 @@ import type { ChatMessage } from "@/lib/session";
 import { resolveFileToken } from "./pathRefs";
 import {
   buildSessionFilePathMap,
+  createSessionPathResolver,
   buildUniquePathMap,
   collectAbsolutePathsFromMessage,
   extractAbsoluteFilePathsFromText,
@@ -330,5 +331,25 @@ describe("sessionPathMap", () => {
       "/Users/ronglecat/Documents/workspace/grok",
     );
     expect(map["puppy-soda-pixel.png"]).toBe(dest);
+  });
+});
+
+describe("streaming session path resolution", () => {
+  it("reuses settled scans while preserving chronological overrides, rewinds and edits", () => {
+    const resolve = createSessionPathResolver(PROJECT);
+    const left = toolMsg(ARTICLE);
+    const right = toolMsg(OTHER);
+    const live: ChatMessage = { id: "s", role: "assistant", content: "Looking", streaming: true };
+    const original = resolve([left, right, live]);
+    expect(original["正文.md"]).toBe(OTHER);
+    expect(resolve([left, right, { ...live, content: "Looking again" }])).toBe(original);
+    const touched = resolve([left, right, { ...live, toolPath: ARTICLE }]);
+    expect(touched["正文.md"]).toBe(ARTICLE);
+    expect(original["正文.md"]).toBe(OTHER);
+    expect(resolve([left, right])).toEqual(original);
+    const replacement = { ...toolMsgInputOnly(MAC_ARTICLE), id: left.id };
+    for (const rows of [[replacement, right], [right, left], [replacement], [], [right]]) {
+      expect(resolve(rows)).toEqual(buildSessionFilePathMap(rows, PROJECT));
+    }
   });
 });

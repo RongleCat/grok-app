@@ -141,7 +141,11 @@ export function useChatMessageVirtualizer(
     offsets: number[];
   } | null>(null);
 
-  const [win, setWin] = useState<ChatVirtualWindow>(() => fullChatVirtualWindow(itemCount));
+  // Restoring an already populated thread must not mount every markdown and
+  // media card once before the first layout effect measures the viewport.
+  const [win, setWin] = useState<ChatVirtualWindow>(() =>
+    virtualized ? chatOpenPinWindow(itemCount) : fullChatVirtualWindow(itemCount),
+  );
   const winRef = useRef(win);
   winRef.current = win;
   /**
@@ -281,12 +285,8 @@ export function useChatMessageVirtualizer(
       return;
     }
     const el = viewportRef.current;
-    if (!el) {
-      const next = fullChatVirtualWindow(count);
-      winRef.current = next;
-      setWin(next);
-      return;
-    }
+    // Keep the bounded window while the scroll container is detached.
+    if (!el) return;
     // Hidden / 0-height WebView: a pin window built with clientHeight 0
     // writes scrollTop against the full transcript and lands mid-chat
     // when the app is focused again.

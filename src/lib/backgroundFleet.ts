@@ -9,6 +9,7 @@
  *
  * Counts, phases, models, and tokens are copied only when a field is present.
  */
+import { providerToolId } from "./session/toolIdentity";
 import { durationFromMeta, hintText, mergeFleetHint, subagentMeta } from "./session/fleetHint";
 import type { ChatMessage, FleetToolHint, MessageToolSegment } from "./session/types";
 
@@ -481,9 +482,17 @@ export function buildBackgroundFleet(input: {
     }
   }
 
+  // The host stamps transcript calls with their turn, while the CLI
+  // sends raw ids for task handoffs. Never guess between reused ids.
+  const shellAliases = new Map<string, string | null>();
+  for (const row of rows.values()) {
+    if (row.kind !== "shell") continue;
+    const raw = providerToolId(row.id);
+    shellAliases.set(raw, shellAliases.has(raw) ? null : row.id);
+  }
   const taskByCall = new Map<string, string>();
   for (const event of input.events ?? []) {
-    applyWireEvent(rows, taskByCall, event, () => seq++);
+    applyWireEvent(rows, taskByCall, shellAliases, event, () => seq++);
   }
 
   applyMirrors(rows, tools);
@@ -563,13 +572,22 @@ function shellLink(obj: Record<string, unknown> | null, extra?: Record<string, u
 function applyWireEvent(
   rows: Map<string, MutableRow>,
   taskByCall: Map<string, string>,
+  shellAliases: ReadonlyMap<string, string | null>,
   event: FleetWireEvent,
   nextSeq: () => number,
 ) {
   const body = asRecord(event.body);
   if (!body) return;
   const apply = (task: Record<string, unknown>, status?: string, outer?: Record<string, unknown>) => {
-    const { id, taskId, toolCallId } = shellLink(task, outer);
+    const link = shellLink(task, outer);
+    if (!link.id) return;
+    const raw = link.toolCallId;
+    const alias = raw && shellAliases.get(raw);
+    // A task id can stand on its own even when its call id is ambiguous.
+    if (alias === null && (!link.taskId || link.taskId === raw)) return;
+    const toolCallId = alias === null ? undefined : alias || raw;
+    const taskId = link.taskId === raw ? toolCallId : link.taskId;
+    const id = taskId || toolCallId;
     if (!id) return;
     // Legacy handoffs duplicate a lone id into both fields. All event
     // kinds must resolve these aliases, including late progress polls.

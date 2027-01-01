@@ -92,9 +92,9 @@ export function filterMessagesForTranscript(
   messages: ChatMessage[],
   mode: TranscriptFilterMode = DEFAULT_TRANSCRIPT_FILTER,
 ): ChatMessage[] {
-  const base = filterTranscriptMessages(messages);
-  if (mode !== "conversation") return base;
-  return base.filter((m) => !isToolStepMessage(m));
+  // Conversation mode drops every tool row, so no need to index the timeline.
+  if (mode === "conversation") return messages.filter((m) => !isToolStepMessage(m));
+  return filterTranscriptMessages(messages);
 }
 
 /**

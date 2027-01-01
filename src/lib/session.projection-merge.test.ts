@@ -13,6 +13,7 @@ import {
   mergeAssistantFragments,
   pickAssistantFragmentCarrierIdx,
   filterTranscriptMessages,
+  releaseInlinedToolStepOutputs,
   toolSegmentFromFields,
   type ChatMessage,
 } from "./session";
@@ -87,6 +88,63 @@ describe("session projection", () => {
       "u1",
       "tool-only",
     ]);
+  });
+
+  it.each(["same-id", "same-id::turn:1773f91e-89e0-47c7-9444-8cfa48e679aa"])(
+    "matches only the owning turn for hidden rows and released output (%s)",
+    (id) => {
+      const row: ChatMessage = {
+        id: `tool-${id}`, role: "tool", marker: "tool_step", content: "Read",
+        toolOutput: "earlier output",
+      };
+      const reply: ChatMessage = {
+        id: "a", role: "assistant", content: "done",
+        segments: [toolSegmentFromFields({
+          toolCallId: id, title: "Read", status: "completed", output: row.toolOutput,
+        })],
+      };
+      const user: ChatMessage = { id: "u", role: "user", content: "next" };
+      const newer = { ...row, toolOutput: "current output" };
+      const history = [row, reply, user, newer];
+      expect(filterTranscriptMessages(history)).toEqual([reply, user, newer]);
+      const released = releaseInlinedToolStepOutputs(history);
+      expect(released[0]?.toolOutput).toBeUndefined();
+      expect(released[3]).toBe(newer);
+      expect(row.toolOutput).toBe("earlier output");
+      expect(releaseInlinedToolStepOutputs(released)).toBe(released);
+      expect(filterTranscriptMessages([row, user, reply, newer])).toEqual([row, user, reply]);
+    },
+  );
+
+  it("matches host families within each turn without conflating vision and X", () => {
+    const reply: ChatMessage = {
+      id: "a", role: "assistant", content: "done",
+      segments: [toolSegmentFromFields({
+        toolCallId: "host-x-live", title: "Search X", status: "completed",
+      })],
+    };
+    const search: ChatMessage = {
+      id: "tool-journal", role: "tool", content: "Search X", toolOutput: "detail",
+    };
+    const vision: ChatMessage = { id: "tool-host-vision-1", role: "tool", content: "Image" };
+    const user: ChatMessage = { id: "u", role: "user", content: "next" };
+    const rows = [search, reply, vision, user, search];
+    expect(filterTranscriptMessages(rows)).toEqual([reply, vision, user, search]);
+    expect(releaseInlinedToolStepOutputs(rows)).toBe(rows);
+  });
+
+  it("visits assistant tool segments linearly for a large turn", () => {
+    let lookups = 0;
+    const tools = Array.from({ length: 500 }, (_, i) => ({
+      kind: "tool" as const, status: "completed", title: "Read",
+      get toolCallId() { lookups++; return String(i); },
+    }));
+    const reply: ChatMessage = { id: "a", role: "assistant", content: "done", segments: tools };
+    const rows: ChatMessage[] = tools.map((_, i) => ({
+      id: `tool-${i}`, role: "tool", content: "Read",
+    }));
+    expect(filterTranscriptMessages([...rows, reply])).toEqual([reply]);
+    expect(lookups).toBeLessThanOrEqual(tools.length * 4);
   });
 
   it("mergeAssistantFragments folds per-fragment history into one message", () => {

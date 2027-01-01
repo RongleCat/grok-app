@@ -4,6 +4,7 @@ import type { TimelineUnit } from "./timelinePhases";
 import {
   buildTurnChangedFileCards,
   collectTurnModifiedPaths,
+  changesForTurn,
   splitTurnChangedFiles,
   turnChangedFileItems,
   TURN_CHANGED_FILES_VISIBLE_MAX,
@@ -137,6 +138,25 @@ function change(
 }
 
 describe("buildTurnChangedFileCards", () => {
+  it("links to the file without borrowing a newer turn’s replacement patch", () => {
+    const path = "/proj/main.ts";
+    const tools = [{ kind: "tool" as const, toolKind: "write", title: "write", path,
+      toolCallId: "call::turn:1", status: "completed" }];
+    const edits = [change({ path, before: "old", after: "new", toolCallId: "call::turn:2" })];
+    expect(buildTurnChangedFileCards([path], changesForTurn(tools, edits))[0]).toMatchObject({
+      path, patch: null, hasSnippet: false,
+    });
+    tools[0]!.toolCallId = "call::turn:2";
+    expect(buildTurnChangedFileCards([path], changesForTurn(tools, edits))[0]?.patch).toContain("+new");
+  });
+
+  it("prefers exact case over a folded match and rejects ambiguous aliases", () => {
+    const edits = [change({ path: "/proj/A.ts", after: "upper" }), change({ path: "/proj/a.ts", after: "lower" })];
+    const cards = buildTurnChangedFileCards(["./a.ts", "./A.TS"], edits, "/proj");
+    expect(cards[0]?.patch).toContain("+lower");
+    expect(cards[1]?.patch).toBeNull();
+  });
+
   it("does not borrow failed proposals or unrelated same-name patches", () => {
     const cards = buildTurnChangedFileCards(["a.ts", "src/a.ts", "src/b.ts"], [
       change({ path: "lib/a.ts", after: "one" }),
