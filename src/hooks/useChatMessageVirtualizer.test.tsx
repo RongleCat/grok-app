@@ -9,6 +9,106 @@ import { CHAT_OPEN_PIN_TAIL_ROWS, CHAT_PIN_RICH_TAIL_ROWS } from "@/lib/chatVirt
 afterEach(cleanup);
 
 describe("useChatMessageVirtualizer", () => {
+  it.each(["hidden", "collapsed"])("follows new rows across the threshold while %s and remeasures on return", (mode) => {
+    const viewport = document.createElement("div");
+    let available = false;
+    const hidden = vi.spyOn(document, "hidden", "get").mockImplementation(
+      () => mode === "hidden" && !available,
+    );
+    Object.defineProperty(viewport, "clientHeight", {
+      get: () => mode === "collapsed" && !available ? 0 : 600,
+    });
+    const viewportRef = { current: viewport };
+    const isPinnedRef = { current: true };
+    try {
+      const { result, rerender } = renderHook(
+        (count) => useChatMessageVirtualizer({
+          itemCount: count, getKey: String, getEstimateHeight: () => 100,
+          viewportRef, isPinnedRef, threshold: 16, conversationKey: "chat:ready",
+        }),
+        { initialProps: 0 },
+      );
+      rerender(2);
+      for (const count of [16, 350, 700, 100]) {
+        rerender(count);
+        const win = result.current;
+        expect(win.virtualized).toBe(true);
+        expect(win.end).toBe(count);
+        expect(win.richEnd).toBe(count);
+        expect(win.richStart).toBeLessThan(count);
+        expect(win.end - win.start).toBeLessThanOrEqual(CHAT_OPEN_PIN_TAIL_ROWS);
+        expect(win.paddingTop).toBe(0);
+      }
+      available = true;
+      act(() => {
+        if (mode === "hidden") document.dispatchEvent(new Event("visibilitychange"));
+        else window.dispatchEvent(new Event("focus"));
+      });
+      expect(result.current.end).toBe(100);
+      expect(result.current.paddingTop).toBeGreaterThan(0);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
+  it.each(["pointerdown", "touchstart"])("releases %s when the WebView hides before lift", (event) => {
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", { value: 600 });
+    const viewportRef = { current: viewport };
+    const isPinnedRef = { current: true };
+    const { result, rerender } = renderHook(
+      (count) => useChatMessageVirtualizer({
+        itemCount: count, getKey: String, getEstimateHeight: () => 100,
+        viewportRef, isPinnedRef,
+      }),
+      { initialProps: 100 },
+    );
+    const hidden = vi.spyOn(document, "hidden", "get");
+    try {
+      viewport.dispatchEvent(Object.assign(new Event(event), { isPrimary: true, pointerType: "pen" }));
+      hidden.mockReturnValue(true);
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      rerender(200);
+      hidden.mockReturnValue(false);
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      rerender(220);
+      expect(result.current.richEnd).toBe(220);
+      expect(result.current.paddingTop).toBeGreaterThan(0);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
+  it("preserves a reader's history window during background appends", () => {
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", { value: 600 });
+    viewport.scrollTop = 20_000;
+    const viewportRef = { current: viewport };
+    const isPinnedRef = { current: false };
+    const { result, rerender } = renderHook(
+      (count) => useChatMessageVirtualizer({
+        itemCount: count, getKey: String, getEstimateHeight: () => 100,
+        viewportRef, isPinnedRef,
+      }),
+      { initialProps: 500 },
+    );
+    const { start, end } = result.current;
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeLessThan(500);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      rerender(700);
+      expect([result.current.start, result.current.end]).toEqual([start, end]);
+      hidden.mockReturnValue(false);
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(result.current.richStart).toBeLessThanOrEqual(200);
+      expect(result.current.richEnd).toBeGreaterThan(200);
+      expect(viewport.scrollTop).toBe(20_000);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
   it("bounds the very first render of a populated chat before measuring the viewport", () => {
     const viewport = document.createElement("div");
     Object.defineProperty(viewport, "clientHeight", { value: 600 });

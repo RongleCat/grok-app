@@ -285,21 +285,26 @@ export function useChatMessageVirtualizer(
       return;
     }
     const el = viewportRef.current;
-    // Keep the bounded window while the scroll container is detached.
-    if (!el) return;
-    // Hidden / 0-height WebView: a pin window built with clientHeight 0
-    // writes scrollTop against the full transcript and lands mid-chat
-    // when the app is focused again.
+    const pin = !!isPinnedRef.current || forceOpenSnapRef.current;
     if (
-      isStickViewportUnreliable({
+      !el || isStickViewportUnreliable({
         clientHeight: el.clientHeight,
         hidden: typeof document !== "undefined" && document.hidden,
       })
     ) {
+      // A chat can cross the threshold while hidden with win still [0, 0).
+      // Keep a bounded tail without guessing spacer heights. Leave readers
+      // browsing an existing history window where they were.
+      const prev = winRef.current;
+      const stale = prev.end <= prev.start || prev.start >= count;
+      if (count > 0 && (stale || (pin && prev.end !== count))) {
+        const next = chatOpenPinWindow(count);
+        winRef.current = next;
+        setWin(next);
+      }
       return;
     }
     const t0 = performance.now();
-    const pin = !!isPinnedRef.current || forceOpenSnapRef.current;
 
     // Pinned window ignores scrollTop, so a compositor pan must not run
     // pin-snap / rich-target commits while the finger is still down.
@@ -639,6 +644,14 @@ export function useChatMessageVirtualizer(
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     window.addEventListener("pointerup", onPointerUp, { passive: true });
     window.addEventListener("pointercancel", onPointerCancel, { passive: true });
+    // A WebView can become visible again without resizing or scrolling.
+    const onVisibility = () => {
+      // A hidden page may never receive pointerup or touchend.
+      if (document.hidden) endContact();
+      else recomputeNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onVisibility);
     // Viewport chrome resize only — not content (content RO was thrashy).
     const ro =
       typeof ResizeObserver !== "undefined"
@@ -671,6 +684,8 @@ export function useChatMessageVirtualizer(
       el.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onVisibility);
       if (hoverRestoreTimerRef.current != null) {
         clearTimeout(hoverRestoreTimerRef.current);
         hoverRestoreTimerRef.current = null;
@@ -962,31 +977,17 @@ export function useChatMessageVirtualizer(
     [ensureSharedObserver],
   );
 
-  if (!virtualized) {
-    return {
-      virtualized: false,
-      start: 0,
-      end: itemCount,
-      paddingTop: 0,
-      paddingBottom: 0,
-      richStart: 0,
-      richEnd: itemCount,
-      rowHeight: getHeight,
-      measureRef,
-      onViewportScroll: recomputeNow,
-    };
-  }
-
+  const range = virtualized ? win : fullChatVirtualWindow(itemCount);
   return {
-    virtualized: true,
-    start: win.start,
-    end: win.end,
-    paddingTop: win.paddingTop,
-    paddingBottom: win.paddingBottom,
-    richStart: win.richStart,
-    richEnd: win.richEnd,
+    virtualized,
+    start: range.start,
+    end: range.end,
+    paddingTop: range.paddingTop,
+    paddingBottom: range.paddingBottom,
+    richStart: range.richStart,
+    richEnd: range.richEnd,
     rowHeight: getHeight,
-    getRowOffsets: getOffsets,
+    getRowOffsets: virtualized ? getOffsets : undefined,
     measureRef,
     onViewportScroll: recomputeNow,
   };
