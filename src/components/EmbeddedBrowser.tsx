@@ -137,25 +137,33 @@ const PAGE_LOAD_TIMEOUT_MS = 45_000;
 // before mounting the same label again. Closing the native WebView in that
 // gap can overlap the next WebView2 add_child call on Windows. Delay the close
 // briefly and cancel it when the same label is mounted again.
-const pendingCloseTimers = new Map<string, number>();
+// null = mounted, timer = closing, missing = unowned (a late create may
+// still arrive after the timeout and the original close request).
+const webviewCloseTimers = new Map<string, number | null>();
 
-function cancelPendingClose(label: string) {
-  const timer = pendingCloseTimers.get(label);
-  if (timer === undefined) return;
-  window.clearTimeout(timer);
-  pendingCloseTimers.delete(label);
+function claimWebview(label: string) {
+  const timer = webviewCloseTimers.get(label);
+  if (timer != null) window.clearTimeout(timer);
+  webviewCloseTimers.set(label, null);
 }
 
 function scheduleClose(label: string) {
-  cancelPendingClose(label);
+  if (webviewCloseTimers.get(label) != null) return;
   const timer = window.setTimeout(() => {
-    if (pendingCloseTimers.get(label) !== timer) return;
-    pendingCloseTimers.delete(label);
+    if (webviewCloseTimers.get(label) !== timer) return;
+    webviewCloseTimers.delete(label);
     void sideBrowserClose(label).catch((e) => {
       console.warn("[EmbeddedBrowser] delayed close failed", e);
     });
   }, CLOSE_GRACE_MS);
-  pendingCloseTimers.set(label, timer);
+  webviewCloseTimers.set(label, timer);
+}
+
+// Keep watching the host operation even if the UI times out first. A newer
+// mount can already be using the same native view when this request settles.
+async function createChild(options: Parameters<typeof sideBrowserCreate>[0]) {
+  await sideBrowserCreate(options);
+  if (!webviewCloseTimers.has(options.label)) scheduleClose(options.label);
 }
 
 async function withTimeout<T>(
@@ -379,7 +387,7 @@ export function EmbeddedBrowser({
     try {
       if (wantShow) await wv.show();
       else await wv.hide();
-      lastVisibleRef.current = wantShow;
+      if (webviewRef.current === wv) lastVisibleRef.current = wantShow;
     } catch {
       /* ignore — leave lastVisible so next tick can retry */
     }
@@ -459,15 +467,18 @@ export function EmbeddedBrowser({
 
     try {
       const { LogicalPosition, LogicalSize } = await loadDpi();
+      if (webviewRef.current !== wv) return;
       // Position then size — one pair per apply; single-flight prevents interleave.
       // When hidden (pane closed), still update bounds so the next show is correct
       // without a second full apply — but skip show/hide thrash via lastVisibleRef.
       await wv.setPosition(new LogicalPosition(next.x, next.y));
+      if (webviewRef.current !== wv) return;
       await wv.setSize(new LogicalSize(next.width, next.height));
+      if (webviewRef.current !== wv) return;
       lastBoundsRef.current = next;
       await setWebviewVisible(wv, wantShow);
     } catch (e) {
-      console.error("[EmbeddedBrowser] syncBounds", e);
+      if (webviewRef.current === wv) console.error("[EmbeddedBrowser] syncBounds", e);
     }
   };
 
@@ -516,11 +527,12 @@ export function EmbeddedBrowser({
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
+        if (cancelled) return;
         const off = await listen<SideBrowserDownloadEvent>(
           DOWNLOAD_EVENT,
           (ev) => {
             const p = ev.payload;
-            if (!p || p.label !== webviewLabel) return;
+            if (cancelled || !p || p.label !== webviewLabel) return;
             if (p.phase === "requested") {
               const name = p.fileName || "file";
               flashDownloadStatus(
@@ -566,11 +578,12 @@ export function EmbeddedBrowser({
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
+        if (cancelled) return;
         const off = await listen<SideBrowserPageLoadEvent>(
           PAGE_LOAD_EVENT,
           (ev) => {
             const p = ev.payload;
-            if (!p || p.label !== webviewLabel) return;
+            if (cancelled || !p || p.label !== webviewLabel) return;
             if (p.phase === "started") {
               markPageLoading(true);
             } else if (p.phase === "finished") {
@@ -602,11 +615,12 @@ export function EmbeddedBrowser({
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
+        if (cancelled) return;
         const off = await listen<SideBrowserExternalOpenEvent>(
           EXTERNAL_OPEN_EVENT,
           (ev) => {
             const p = ev.payload;
-            if (!p || p.label !== webviewLabel) return;
+            if (cancelled || !p || p.label !== webviewLabel) return;
             if (p.reason === "google_auth") {
               flashDownloadStatus(tr("resources.browserGoogleAuthExternal"));
               markPageLoading(false);
@@ -640,7 +654,7 @@ export function EmbeddedBrowser({
     lastVisibleRef.current = null;
 
     const boot = async () => {
-      cancelPendingClose(webviewLabel);
+      claimWebview(webviewLabel);
       setError(null);
       setReady(false);
       markPageLoading(true);
@@ -650,6 +664,7 @@ export function EmbeddedBrowser({
         const { Webview } = await import("@tauri-apps/api/webview");
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         const { LogicalPosition, LogicalSize } = await loadDpi();
+        if (cancelled) return;
         const win = getCurrentWindow();
 
         // Do not close before create. The host reuses a live label, which avoids
@@ -657,7 +672,6 @@ export function EmbeddedBrowser({
         webviewRef.current = null;
         currentUrlRef.current = "";
         lastVisibleRef.current = null;
-        if (cancelled) return;
 
         const el = hostRef.current;
         const rect = el ? hostRectForWebview(el) : null;
@@ -670,7 +684,7 @@ export function EmbeddedBrowser({
         const target = bootUrlRef.current || initialUrl;
 
         await withTimeout(
-          sideBrowserCreate({
+          createChild({
             label: webviewLabel,
             url: target,
             windowLabel: win.label,
@@ -683,16 +697,10 @@ export function EmbeddedBrowser({
           `side browser create timed out after ${CREATE_TIMEOUT_MS / 1000}s (${webviewLabel})`,
         );
 
-        if (cancelled) {
-          try {
-            await sideBrowserClose(webviewLabel);
-          } catch {
-            /* ignore */
-          }
-          return;
-        }
+        if (cancelled) return;
 
         const webview = await Webview.getByLabel(webviewLabel);
+        if (cancelled) return;
         if (!webview) {
           throw new Error("side browser webview missing after create");
         }
@@ -701,12 +709,15 @@ export function EmbeddedBrowser({
         currentUrlRef.current = target;
         lastBoundsRef.current = { x, y, width: w, height: h };
         await webview.setPosition(new LogicalPosition(x, y));
+        if (cancelled) return;
         await webview.setSize(new LogicalSize(w, h));
+        if (cancelled) return;
         // Show as soon as the child exists — do not wait on pageLoading
         // (that path caused navigate-time hide/show flicker).
         const wantShow = activeRef.current && !coveredRef.current;
         if (wantShow) await webview.show();
         else await webview.hide();
+        if (cancelled) return;
         lastVisibleRef.current = wantShow;
         setReady(true);
 
@@ -722,10 +733,11 @@ export function EmbeddedBrowser({
           try {
             markPageLoading(true);
             await sideBrowserNavigate(webviewLabel, latest);
+            if (cancelled) return;
             currentUrlRef.current = latest;
             scheduleDownloadHookInject();
           } catch (e) {
-            console.error("[EmbeddedBrowser] post-boot navigate", e);
+            if (!cancelled) console.error("[EmbeddedBrowser] post-boot navigate", e);
           }
         }
 
@@ -754,9 +766,12 @@ export function EmbeddedBrowser({
           }
         }
 
-        if (hostRef.current && typeof ResizeObserver !== "undefined") {
+        // The readyState probe or navigation may have outlived cleanup.
+        // Never subscribe to window or attach observers to a replacement tab.
+        if (cancelled || !hostRef.current) return;
+        if (typeof ResizeObserver !== "undefined") {
           resizeObs = new ResizeObserver(() => {
-            scheduleSyncRaf();
+            if (!cancelled) scheduleSyncRaf();
           });
           // Host + ancestors: sidebar/aside width is often applied on a parent;
           // host size may lag a frame, and position-only moves need parent RO.
@@ -766,11 +781,14 @@ export function EmbeddedBrowser({
             node = node.parentElement;
           }
         }
-        if (hostRef.current && typeof IntersectionObserver !== "undefined") {
+        if (typeof IntersectionObserver !== "undefined") {
           io = new IntersectionObserver(
             (entries) => {
+              if (cancelled) return;
               if (isPaneSplitMotionActive()) {
-                runAfterPaneSplitMotion(() => scheduleSyncRaf());
+                runAfterPaneSplitMotion(() => {
+                  if (!cancelled) scheduleSyncRaf();
+                });
                 return;
               }
               const vis = entries.some(
@@ -822,9 +840,7 @@ export function EmbeddedBrowser({
       lastVisibleRef.current = null;
       // Single delayed host close path (do not also call frontend Webview.close).
       // A same-label remount cancels this timer and reuses the existing WebView.
-      if (isTauri()) {
-        scheduleClose(webviewLabel);
-      }
+      scheduleClose(webviewLabel);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [webviewLabel]);
@@ -919,14 +935,17 @@ export function EmbeddedBrowser({
 
   const reload = () => {
     if (!isTauri()) return;
-    if (!webviewRef.current) return;
+    const wv = webviewRef.current;
+    if (!wv) return;
     void (async () => {
       try {
         setError(null);
         markPageLoading(true);
         await sideBrowserReload(webviewLabel);
+        if (webviewRef.current !== wv) return;
         scheduleDownloadHookInject();
       } catch (e) {
+        if (webviewRef.current !== wv) return;
         setError(String(e));
         markPageLoading(false);
       }

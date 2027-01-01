@@ -42,7 +42,9 @@ import {
 } from "@/lib/paneSplitMotion";
 import {
   killTerminalPtySession,
+  peekTerminalPtySession,
   registerTerminalPtySession,
+  takeTerminalPtySession,
 } from "@/lib/terminalPtySession";
 
 export type TerminalTabProps = {
@@ -94,16 +96,6 @@ export function TerminalTab({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionIdRef = useRef<string | null>(null);
-  /** Bumps on every boot/cleanup so stale exit events are ignored. */
-  const bootGenRef = useRef(0);
-  const listenersRef = useRef<{
-    unlistenData: (() => void) | null;
-    unlistenExit: (() => void) | null;
-    dataDisp: { dispose: () => void } | null;
-  }>({ unlistenData: null, unlistenExit: null, dataDisp: null });
-  /** Project path at last successful/failed boot (for honesty, not auto-respawn). */
-  const bootProjectRef = useRef<string | null>(null);
-  const bootSshAliasRef = useRef<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
@@ -114,16 +106,6 @@ export function TerminalTab({
   const [spawnClassified, setSpawnClassified] = useState<ReturnType<
     typeof classifyTerminalSpawnCwd
   > | null>(null);
-
-  const clearListeners = useCallback(() => {
-    const L = listenersRef.current;
-    L.dataDisp?.dispose();
-    L.unlistenData?.();
-    L.unlistenExit?.();
-    L.dataDisp = null;
-    L.unlistenData = null;
-    L.unlistenExit = null;
-  }, []);
 
   const applyFontPrefs = useCallback(() => {
     const term = termRef.current;
@@ -193,7 +175,7 @@ export function TerminalTab({
       webgl = null;
     }
     // Sample computed surface after paint (color-mix resolved).
-    requestAnimationFrame(() => {
+    const themeFrame = requestAnimationFrame(() => {
       applyTheme();
       try {
         fit.fit();
@@ -209,6 +191,7 @@ export function TerminalTab({
     const fontsReady =
       typeof document !== "undefined" && document.fonts?.ready
         ? document.fonts.ready.then(() => {
+            if (termRef.current !== term) return;
             try {
               term.refresh(0, term.rows - 1);
               fit.fit();
@@ -234,6 +217,7 @@ export function TerminalTab({
     });
 
     return () => {
+      cancelAnimationFrame(themeFrame);
       mo?.disconnect();
       try {
         webgl?.dispose();
@@ -279,30 +263,40 @@ export function TerminalTab({
       return;
     }
 
-    let cancelled = false;
+    // An earlier boot can finish listen() after a restart or unmount.
+    // Each boot owns its own disposers, including late registrations.
+    let disposed = false;
     let sessionId: string | null = null;
-    const gen = ++bootGenRef.current;
-    bootProjectRef.current = (projectPath || "").trim() || null;
-    bootSshAliasRef.current = (sshAlias || "").trim() || null;
+    const subscriptions: Array<() => void> = [];
+    const keep = (stop: () => void) => {
+      if (disposed) stop();
+      else subscriptions.push(stop);
+      return !disposed;
+    };
+    const release = (exited = false) => {
+      if (disposed) return;
+      disposed = true;
+      for (const stop of subscriptions.splice(0)) stop();
+      if (!sessionId) return;
+      if (sessionIdRef.current === sessionId) sessionIdRef.current = null;
+      // The bottom panel can already have killed this PTY before unmount.
+      if (peekTerminalPtySession(tabId) !== sessionId) return;
+      if (exited) takeTerminalPtySession(tabId);
+      else void killTerminalPtySession(tabId);
+    };
 
+    const bootProject = projectPath?.trim() || null;
+    const bootSshAlias = sshAlias?.trim() || null;
+    setError(null);
+    setReady(false);
+    setSessionEnded(false);
+    setExitCode(null);
+    setBoundCwd(null);
+    setSpawnClassified(null);
     const boot = async () => {
-      setError(null);
-      setReady(false);
-      setSessionEnded(false);
-      setExitCode(null);
-      setBoundCwd(null);
-      setSpawnClassified(null);
       const term = termRef.current;
       const fit = fitRef.current;
-      if (!term) return;
-
-      clearListeners();
-
-      // Wait a frame so xterm has real dimensions after tab show / Strict remount.
-      await new Promise<void>((r) => {
-        requestAnimationFrame(() => r());
-      });
-      if (cancelled || bootGenRef.current !== gen) return;
+      if (!term || disposed) return;
 
       try {
         fit?.fit();
@@ -317,13 +311,13 @@ export function TerminalTab({
         // (old reader EOF would remove the new session from the map).
         const spawned = await api.terminalPtySpawn({
           sessionId: null,
-          projectPath: bootProjectRef.current,
-          sshAlias: bootSshAliasRef.current,
+          projectPath: bootProject,
+          sshAlias: bootSshAlias,
           cols,
           rows,
         });
-        if (cancelled || bootGenRef.current !== gen) {
-          void api.terminalPtyKill(spawned.sessionId);
+        if (disposed) {
+          void api.terminalPtyKill(spawned.sessionId).catch(() => undefined);
           return;
         }
         sessionId = spawned.sessionId;
@@ -333,45 +327,43 @@ export function TerminalTab({
         setBoundCwd(bound);
         setSpawnClassified(
           classifyTerminalSpawnCwd({
-            projectPath: bootProjectRef.current,
+            projectPath: bootProject,
             boundCwd: bound,
           }),
         );
         setReady(true);
 
-        listenersRef.current.dataDisp = term.onData((data) => {
-          const sid = sessionIdRef.current;
-          if (!sid || bootGenRef.current !== gen) return;
-          void api.terminalPtyWrite(sid, data).catch(() => undefined);
+        const input = term.onData((data) => {
+          if (disposed || !sessionId) return;
+          void api.terminalPtyWrite(sessionId, data).catch(() => undefined);
         });
+        keep(() => input.dispose());
 
-        listenersRef.current.unlistenData = await listen<TerminalPtyDataEvent>(
+        const offData = await listen<TerminalPtyDataEvent>(
           "terminal://data",
           (p) => {
-            if (bootGenRef.current !== gen) return;
-            if (p.sessionId !== sessionIdRef.current) return;
+            if (disposed || p.sessionId !== sessionId) return;
             term.write(p.data);
           },
         );
-        listenersRef.current.unlistenExit = await listen<TerminalPtyExitEvent>(
+        if (!keep(offData)) return;
+        const offExit = await listen<TerminalPtyExitEvent>(
           "terminal://exit",
           (p) => {
-            if (bootGenRef.current !== gen) return;
-            if (p.sessionId !== sessionIdRef.current) return;
-            // Intentional teardown (tab close / restart) — stay silent.
-            if (cancelled) return;
+            if (disposed || p.sessionId !== sessionId) return;
+            release(true);
             term.writeln("");
             term.writeln(
               tr("side.terminal.sessionEnded", {
                 code: p.code != null ? String(p.code) : "?",
               }),
             );
-            sessionIdRef.current = null;
             setReady(false);
             setSessionEnded(true);
             setExitCode(p.code ?? null);
           },
         );
+        if (!keep(offExit)) return;
 
         // Apply size once session is live (hidden hosts start at 0×0 sometimes).
         try {
@@ -387,7 +379,8 @@ export function TerminalTab({
 
         if (active) term.focus();
       } catch (e) {
-        if (!cancelled && bootGenRef.current === gen) {
+        if (!disposed) {
+          release();
           const soft = classifyTerminalSpawnError(e);
           setError(
             soft.detail
@@ -399,20 +392,16 @@ export function TerminalTab({
       }
     };
 
-    void boot();
+    // Wait a frame so xterm has real dimensions after tab show / Strict remount.
+    const bootFrame = requestAnimationFrame(() => void boot());
 
     return () => {
-      cancelled = true;
-      bootGenRef.current += 1; // invalidate any in-flight boot / exit handlers
-      clearListeners();
-      const sid = sessionIdRef.current || sessionId;
-      sessionIdRef.current = null;
-      void killTerminalPtySession(tabId);
-      if (sid) void api.terminalPtyKill(sid).catch(() => undefined);
+      cancelAnimationFrame(bootFrame);
+      release();
     };
-    // projectPath is read at boot via bootProjectRef; restart picks up latest.
+    // Project and SSH target are captured at boot. Restart picks up the latest.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabId, restartKey, clearListeners]);
+  }, [tabId, restartKey]);
 
   // Focus + fit when becoming active / container resizes.
   useEffect(() => {
