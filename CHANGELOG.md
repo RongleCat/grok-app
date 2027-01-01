@@ -13,6 +13,30 @@ See `docs/llm-wiki/release.md`.
 
 ## [Unreleased]
 
+### Added
+
+- Turn on Fast in the model picker’s Advanced menu for supported Grok Build models.
+- Hide unused models in Settings and restore them at any time.
+
+**中文 · 新增**
+
+- 选择支持快速模式的模型后，可在「高级」里开启快速模式。
+- 设置里可以隐藏不常用的模型，随时恢复显示。
+
+### Fixed
+
+- PDF previews now display Chinese and Japanese text and scanned pages.
+- Background tasks keep their completion status when you switch chats.
+- Rejected edits no longer appear in the list of completed changes.
+- Switching chats while model settings are saving keeps your message in the original chat.
+
+**中文 · 修复**
+
+- 修复 PDF 预览中中文、日文和扫描页显示空白的问题。
+- 切换会话后，已经完成的后台任务不会重新计时。
+- 已拒绝的文件修改不再列入已完成的变更。
+- 在保存模型设置时切换会话，待发消息会留在原会话里。
+
 ## [0.2.54] - 2026-12-24
 
 > **Highlight:** New chats show connection progress as soon as you send your first message.
