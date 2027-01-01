@@ -8,6 +8,7 @@
  */
 
 import type { MessageToolSegment } from "./session";
+import { editIssue, type EditIssue } from "./session/editTool";
 import { classifyToolKind } from "./toolDisplay";
 import type { TimelineUnit } from "./timelinePhases";
 
@@ -16,6 +17,7 @@ export interface TurnProcessSummary {
   searchCount: number;
   readCount: number;
   editCount: number;
+  editIssues: Set<EditIssue>;
   bashCount: number;
   browseCount: number;
   subagentCount: number;
@@ -47,6 +49,7 @@ export function buildTurnProcessSummary(units: TimelineUnit[]): TurnProcessSumma
     searchCount: 0,
     readCount: 0,
     editCount: 0,
+    editIssues: new Set(),
     bashCount: 0,
     browseCount: 0,
     subagentCount: 0,
@@ -64,7 +67,11 @@ export function buildTurnProcessSummary(units: TimelineUnit[]): TurnProcessSumma
     const bucket = classifyToolKind(t.toolKind, t.title, t.toolCallId);
     if (bucket === "search") summary.searchCount += 1;
     else if (bucket === "read") summary.readCount += 1;
-    else if (bucket === "edit") summary.editCount += 1;
+    else if (bucket === "edit") {
+      summary.editCount += 1;
+      const issue = editIssue(t, true);
+      if (issue) summary.editIssues.add(issue);
+    }
     else if (bucket === "bash") summary.bashCount += 1;
     else if (bucket === "browse") summary.browseCount += 1;
     else if (bucket === "subagent") summary.subagentCount += 1;

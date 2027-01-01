@@ -1,10 +1,8 @@
 /**
  * Turn tail — DSH-inspired `turn-tail` footer for finished assistant turns.
  *
- * Shows `Worked for Xs · Ran N tools` (existing `chat.*` keys only, no new
- * catalog entries). Pure summary line; the full Worked-for rail stays as the
- * expandable activity source. Renders nothing while streaming or for turns
- * without real work.
+ * Report unsuccessful edits even when a single tool is folded. Model
+ * prose never counts as a tool result.
  */
 
 import { memo, useMemo } from "react";
@@ -32,30 +30,34 @@ export const TurnTail = memo(function TurnTail({
   const tr = useMemo(() => createT(locale), [locale]);
   const summary = useMemo(() => buildTurnProcessSummary(units), [units]);
   if (streaming) return null;
-  if (!shouldCompactTurnProcess(summary)) return null;
+  const compact = shouldCompactTurnProcess(summary);
+  if (!compact && !summary.editIssues.size) return null;
   const parts: string[] = [];
-  if (durationSec != null && Number.isFinite(durationSec) && durationSec > 0) {
+  if (compact && durationSec != null && Number.isFinite(durationSec) && durationSec > 0) {
     parts.push(
       tr("chat.workedFor", {
         duration: formatWorkDuration(durationSec, locale),
       }),
     );
   }
-  if (summary.toolCount > 0) {
+  if (compact && summary.toolCount > 0) {
     parts.push(
       tr("chat.ranTools", {
         n: summary.toolCount,
       }),
     );
   }
-  if (!parts.length) return null;
+  const issues = Array.from(summary.editIssues, issue => tr(issue)).join(" · ");
   return (
     <div
       className="lobe-chat-reply-length"
       data-testid="turn-tail"
-      aria-label={parts.join(" · ")}
+      aria-label={[...parts, issues].filter(Boolean).join(" · ")}
     >
       {parts.join(" · ")}
+      {issues && (
+        <span className="lobe-chat-reply-length__edit">{parts.length ? " · " : ""}{issues}</span>
+      )}
     </div>
   );
 });

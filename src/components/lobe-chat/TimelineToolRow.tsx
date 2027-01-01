@@ -8,12 +8,8 @@ import {
 } from "react";
 import type { Locale, MessageKey } from "@/i18n";
 import { createT } from "@/i18n";
-import type { ChatMessage, MessageSegment, MessageToolSegment } from "@/lib/session";
-import {
-  isToolStepMessage,
-  parseToolStepContent,
-  toolStepDisplayTitle,
-} from "@/lib/session";
+import type { MessageSegment, MessageToolSegment } from "@/lib/session";
+import { editIssue, type EditIssue } from "@/lib/session/editTool";
 import {
   isBrowseToolKind,
   isContextToolKind,
@@ -23,7 +19,6 @@ import {
   toolExpandBody,
   toolExpandHasBody,
 } from "@/lib/toolDisplay";
-import { normalizeTaskStatus } from "@/lib/sessionTasks";
 import { claimEntrance } from "@/lib/entranceLedger";
 import {
   loadToolStepsAutoCollapsePref,
@@ -52,7 +47,7 @@ export function toolSegmentIsRunning(seg: MessageToolSegment): boolean {
   if (seg.streaming) return true;
   const s = (seg.status || "").toLowerCase().trim();
   if (!s) return false;
-  return s === "in_progress" || s === "pending" || s === "running";
+  return s === "in_progress" || s === "pending" || s === "running" || s === "awaiting_permission";
 }
 
 export function toolSegmentFailed(seg: MessageToolSegment): boolean {
@@ -432,11 +427,16 @@ export function TimelineToolGroup({
     return isSearchToolKind(t.toolKind, t.title, t.toolCallId);
   });
   // Dominant bucket drives the group icon (bash/read/edit/…), not a bare dot.
-  const dominantBucket = useMemo(() => {
+  const { dominantBucket, editIssues } = useMemo(() => {
     const counts = new Map<string, number>();
+    const editIssues = new Set<EditIssue>();
     for (const t of tools) {
       const b = classifyToolKind(t.toolKind, t.title, t.toolCallId);
       counts.set(b, (counts.get(b) || 0) + 1);
+      if (b === "edit") {
+        const issue = editIssue(t);
+        if (issue) editIssues.add(issue);
+      }
     }
     let best: string = "fallback";
     let n = -1;
@@ -446,7 +446,7 @@ export function TimelineToolGroup({
         n = c;
       }
     }
-    return best as Parameters<typeof ToolBucketIcon>[0]["bucket"];
+    return { dominantBucket: best as Parameters<typeof ToolBucketIcon>[0]["bucket"], editIssues };
   }, [tools]);
   const groupKind = useMemo(
     () => (tools[0] ? tools[0].toolKind : null),
@@ -488,7 +488,10 @@ export function TimelineToolGroup({
             )}
           </span>
         </div>
-        <span className="grok-act__label">{groupLabel}</span>
+        <span className="grok-act__label">
+          {groupLabel}
+          {Array.from(editIssues, key => ` · ${tr(key)}`)}
+        </span>
         <span
           className={"grok-act__mini-caret" + (expanded ? " is-open" : "")}
           aria-hidden
@@ -544,40 +547,6 @@ export function buildTimelineDisplayItems(
   return items;
 }
 
-export function toolSegmentFromMessage(
-  m: ChatMessage,
-): MessageToolSegment | null {
-  if (!isToolStepMessage(m)) return null;
-  const tcid =
-    (m.toolCallId || "").trim() ||
-    (m.id.startsWith("tool-") ? m.id.slice(5) : m.id);
-  if (!tcid) return null;
-  const status = normalizeTaskStatus(
-    m.toolStatus ||
-      (m.content?.startsWith("tool_step|")
-        ? parseToolStepContent(m.content)?.status
-        : "") ||
-      "",
-    m.streaming,
-  );
-  return {
-    kind: "tool",
-    toolCallId: tcid,
-    title: toolStepDisplayTitle(m) || tcid,
-    toolKind: m.toolKind,
-    status,
-    detail: m.toolDetail,
-    path: m.toolPath,
-    input: m.toolInput,
-    // Recover real output captured behind the journal sentinel — standalone
-    // (unwoven) tool rows must expand the same way woven/live rows do.
-    output:
-      m.toolOutput ||
-      (m.content?.startsWith("tool_step|")
-        ? parseToolStepContent(m.content)?.output
-        : undefined),
-    streaming: !!m.streaming || status === "running",
-    isError: !!m.isError || status === "failed",
-    createdAt: m.createdAt,
-  };
-}
+// Use the same raw outcome as inline tools. Normalizing to a task status
+// loses the distinction between a rejected request and an execution error.
+export { toolSegmentFromMessageRow as toolSegmentFromMessage } from "@/lib/session";

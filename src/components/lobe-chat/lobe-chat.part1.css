@@ -551,6 +551,12 @@ html[data-msg-actions="hover"]
   opacity: 0.85;
 }
 
+.lobe-chat-reply-length__edit {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
 /* Turn changed-files strip (#998) — solid surface, opens Changes aside */
 .lobe-turn-changed {
   margin-top: 8px;
@@ -668,6 +674,23 @@ html[data-msg-actions="hover"]
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.lobe-turn-changed__outside {
+  max-width: 48%;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.lobe-turn-changed__path {
+  display: block;
+  padding: 2px 10px 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .lobe-turn-changed__delta {

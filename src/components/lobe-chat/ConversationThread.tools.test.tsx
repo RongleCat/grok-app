@@ -2,7 +2,8 @@
 import "@/test/jsdomStubs";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { ChatMessage } from "@/lib/session";
+import { weaveToolsIntoAssistantSegments, type ChatMessage } from "@/lib/session";
+import { mapStoredMessagesToChat } from "@/lib/mapStoredMessages";
 import {
   saveTranscriptFilterPref,
   TRANSCRIPT_FILTER_STORAGE_KEY,
@@ -22,17 +23,71 @@ const tool: ChatMessage = {
   toolStatus: "completed", toolInput: "/tmp/first.txt", marker: "tool_step",
 };
 
-function thread(messages: ChatMessage[]) {
+function thread(messages: ChatMessage[], projectPath?: string) {
   return (
     <ConversationThread
       locale="en"
       sessionKey="tools"
       sessionState="ready"
       messages={messages}
+      projectPath={projectPath}
       attachLabels={{ open: "", reveal: "", copyPath: "", copyImage: "", addToComposer: "", remove: "" }}
     />
   );
 }
+
+function replay(status: string, input = "target.txt", kind = "write") {
+  return weaveToolsIntoAssistantSegments(mapStoredMessagesToChat([
+    user,
+    { id: "tool-read", role: "tool", content: "tool_step|completed|read|Read src/editor.ts\ninput:src/editor.ts" },
+    { id: "tool-2", role: "tool", content: "tool_step|" + status + "|" + kind + "|Tool\ninput:" + input },
+    { id: "a", role: "assistant", content: "I wrote the file." },
+  ]));
+}
+
+it.each([
+  ["denied", "Write denied"], ["rejected", "Write denied"], ["failed", "Write failed"],
+  ["cancelled", "Write cancelled"], ["unknown", "Write unconfirmed"], ["in_progress", "Write unconfirmed"],
+])("reports a %s write in the finished turn even when the model claims success", (status, label) => {
+  const ui = render(thread(replay(status)));
+  expect(ui.getByTestId("turn-tail").textContent).toContain(label);
+  expect(ui.queryByTestId("turn-changed-files")).toBeNull();
+  expect(ui.container.textContent).toContain("I wrote the file.");
+});
+
+it("does not infer writes from model prose, file names or commands", () => {
+  const ui = render(thread(replay("completed", "echo write > editor.ts", "execute")));
+  expect(ui.getByTestId("turn-tail").textContent).toBe("Ran 2 tools");
+  expect(ui.queryByTestId("turn-changed-files")).toBeNull();
+  fireEvent.click(ui.container.querySelector(".grok-act__header")!);
+  expect(ui.container.textContent).not.toContain("Edit file");
+});
+
+it("distinguishes a refusal in a collapsed standalone group from an execution failure", () => {
+  saveTranscriptFilterPref("all");
+  const ui = render(thread([user, { id: "tool-x", role: "tool", marker: "tool_step",
+    content: "tool_step|denied|write|Write\ninput:target.txt", isError: true }]));
+  const group = ui.getByTestId("timeline-tool-group");
+  expect(group.textContent).toContain("Write denied");
+  fireEvent.click(group.querySelector("button")!);
+  expect(ui.getByTestId("timeline-tool").textContent).toContain("Write denied · target.txt");
+});
+
+it("reveals the full external location only when the user opens the file card", () => {
+  const path = "C:/Other/" + "nested/".repeat(15) + "新建 文件.md";
+  const ui = render(thread(replay("completed", path), "C:/Project"));
+  const card = ui.getByTestId("turn-changed-file");
+  const head = card.querySelector("button")!;
+  expect(head.textContent).toContain("Outside project");
+  expect(head.getAttribute("aria-label")).toContain("Outside project");
+  expect(card.textContent).not.toContain("C:/Other");
+  fireEvent.click(head);
+  expect(card.textContent).toContain(path);
+  fireEvent.click(head);
+  expect(card.textContent).not.toContain(path);
+  ui.rerender(thread(replay("completed", "C:/PROJECT/新建 文件.md"), "C:/Project"));
+  expect(ui.getByTestId("turn-changed-file").textContent).not.toContain("Outside project");
+});
 
 it("keeps standalone groups separate when a later turn reuses the tool id", () => {
   saveTranscriptFilterPref("all");

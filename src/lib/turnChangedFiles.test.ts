@@ -5,10 +5,28 @@ import {
   buildTurnChangedFileCards,
   collectTurnModifiedPaths,
   changesForTurn,
+  editOutsideProject,
   splitTurnChangedFiles,
   turnChangedFileItems,
   TURN_CHANGED_FILES_VISIBLE_MAX,
 } from "./turnChangedFiles";
+
+it.each([
+  ["C:/Project", "C:\\Other\\test.txt", true],
+  ["C:/Project", "c:\\project\\test.txt", false],
+  ["C:/Project", "C:/Project-B/test.txt", true],
+  ["C:/Project", "C:/Project/../Other/test.txt", true],
+  ["C:/Project", "\\\\?\\C:\\Project\\test.txt", false],
+  ["\\\\SERVER\\share", "//server/SHARE/文件.txt", false],
+  ["\\\\SERVER\\share", "//server/other/文件.txt", true],
+  ["/repo", "/Repo/other.ts", true],
+  ["/repo", "../other.ts", true],
+  ["/repo", "src/../README", false],
+  ["/repo", "~/foo.ts", false],
+  ["", "/project/file", false],
+] as const)("marks external edit targets relative to %s (%s)", (root, path, external) => {
+  expect(editOutsideProject(path, root)).toBe(external);
+});
 
 function toolUnit(
   id: string,

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyToolKind,
   humanizeToolKind,
+  isBrowseToolKind,
   isContextToolKind,
   resolveToolPrimaryLabel,
   summarizeToolDisplay,
@@ -30,6 +31,21 @@ const enTr = (key: string, params?: Record<string, string | number>) => {
 };
 
 describe("toolDisplay", () => {
+  it.each([
+    ["read", "Read src/editor.ts", "write", "read"],
+    ["read_file", "Read web_fetch.ts", "ws_search", "read"],
+    ["mcp__fs__read_file", "Read shell.ts", "tool_write", "read"],
+    ["write", "Edit terminal.ts", "ws_search", "edit"],
+    ["apply_patch", "Patch web_fetch.ts", "run_terminal", "edit"],
+    ["grep", "edit API", "command", "search"],
+    ["execute", "Fetch: https://example.com", "write", "bash"],
+    ["open_editor", "Open", "call_1", "fallback"],
+    ["clipboard_write_image", "Copy", "call_2", "fallback"],
+  ])("prefers %s over misleading %s and %s", (kind, title, id, expected) => {
+    expect(classifyToolKind(kind, title, id)).toBe(expected);
+    expect(isBrowseToolKind(kind, title, id)).toBe(false);
+  });
+
   it("classifies bash / read / edit / search / browse", () => {
     expect(classifyToolKind("run_terminal_command")).toBe("bash");
     expect(classifyToolKind("read_file")).toBe("read");

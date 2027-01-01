@@ -6,6 +6,8 @@
 import type { ChatMessage, MessageToolSegment, ToolEventPayload } from "@/lib/session";
 import { isToolStepMessage, parseToolStepContent, toolStepStatus } from "@/lib/session";
 import { isTerminalToolStatus, toolTurnId } from "./session/toolIdentity";
+import { editCompleted, isEditToolKind } from "./session/editTool";
+export { canPreviewCreatedFile, editCompleted, isEditToolKind } from "./session/editTool";
 export { isTerminalToolStatus };
 
 /** One file touched by write/edit tools in a session. */
@@ -95,36 +97,6 @@ export function pathRelativeToProject(
   return abs;
 }
 
-// Match machine names, including namespaced MCP tools and camelCase aliases.
-// Substring matching misclassified dispatch_agent, preview_patch, open_editor
-// and clipboard_write_image as successful project edits.
-function editToolName(kind: string | null | undefined): string {
-  const name = kind?.trim().toLowerCase().split(/__|[.:/]/).pop();
-  return name?.replace(/[_-]/g, "") ?? "";
-}
-
-const EDIT_TOOL_NAMES = new Set([
-  "write", "writefile", "writetofile", "writetextfile", "filewrite", "overwrite",
-  "fswritefile", "fswriteabsolute", "sshwritefile", "createfile", "deletefile",
-  "edit", "editfile", "fileedit", "editconfigfile", "multiedit", "notebookedit", "editnotebook",
-  "replace", "strreplace", "searchreplace", "searchandreplace", "replaceinfile",
-  "replacestringinfile", "multireplacestringinfile", "replacefilecontent", "multireplacefilecontent",
-  "patch", "patchfile", "applypatch", "applyfilepatch", "applydiff",
-]);
-
-export function isEditToolKind(kind: string | null | undefined): boolean {
-  return EDIT_TOOL_NAMES.has(editToolName(kind));
-}
-
-/** Missing "before" alone cannot distinguish a new file from an overwrite. */
-export function canPreviewCreatedFile(kind: string): boolean {
-  return editToolName(kind) === "createfile";
-}
-
-export function editCompleted(status: string | undefined | null): boolean {
-  return /^completed?$/i.test(status?.trim() ?? "");
-}
-
 /** Only confirmed tool results may drive “Edited files” or a Review diff (#1401). */
 export function completedEditPath(tool: MessageToolSegment): string {
   if (tool.isError || tool.streaming || !editCompleted(tool.status)) return "";
@@ -151,36 +123,27 @@ export function completedSessionChanges(list: SessionFileChange[]): SessionFileC
 export function resolveSessionChangePath(event: {
   path?: string | null;
   input?: string | null;
+  detail?: string | null;
 }): string {
   const direct = normalizePath(event.path || "");
   if (direct) return direct;
   const candidate = String(event.input || "").trim();
   if (
     !candidate ||
-    candidate.includes("\n") ||
+    /[\r\n<>|]/.test(candidate) ||
     candidate.includes("://") ||
-    /\s(-{1,2}[A-Za-z]|&&|\||;)/.test(candidate)
+    /&&|;\s|\s-{1,2}[A-Za-z]/.test(candidate) ||
+    /^(?:\{\s*["}]|\[\s*["{\]]|\*\*\* |diff --git )/i.test(candidate)
   ) {
     return "";
   }
   const base = candidate.split(/[/\\]/).pop() || "";
-  const looksAbs =
-    candidate.startsWith("/") ||
-    candidate.startsWith("~/") ||
-    /^[A-Za-z]:[\\/]/.test(candidate);
-  const looksRelFile =
-    !candidate.startsWith("-") &&
-    (candidate.includes("/") ||
-      candidate.includes("\\") ||
-      candidate.startsWith(".") ||
-      /^[\p{L}\p{N}_.-]+$/u.test(candidate)) &&
-    /\.[\w]{1,12}$/.test(base);
-  if (!looksAbs && !looksRelFile) return "";
-  if (!/\.[\w]{1,12}$/.test(base) && looksAbs) {
-    // Absolute path without extension still counts (dirs / extensionless files).
-    return normalizePath(candidate);
-  }
-  if (!/\.[\w]{1,12}$/.test(base)) return "";
+  if (!base || base === "." || base === "..") return "";
+  // ACP can supply only the target argument in the journal. Recognize
+  // extensionless files, dotfiles, Unicode names and root-level files
+  // containing spaces, without promoting free-form descriptions to paths.
+  if (base === candidate && /\s/.test(base) && !/\.[^\s.]+$/.test(base) &&
+      candidate !== event.detail?.trim()) return "";
   return normalizePath(candidate);
 }
 
@@ -295,6 +258,7 @@ export function sessionChangesFromMessages(
       const path = resolveSessionChangePath({
         path: m.toolPath || parsed?.path,
         input: m.toolInput || parsed?.input,
+        detail: m.toolDetail || parsed?.detail,
       });
       if (!path) continue;
       list = mergeSessionChange(list, {

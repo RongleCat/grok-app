@@ -10,6 +10,7 @@ import { IconFileDiff } from "@/components/icons";
 import type { SessionFileChange } from "@/lib/sessionChanges";
 import {
   buildTurnChangedFileCards,
+  editOutsideProject,
   splitTurnChangedFiles,
 } from "@/lib/turnChangedFiles";
 import { TurnFileDiffPreview } from "./TurnFileDiffPreview";
@@ -44,7 +45,7 @@ export const TurnChangedFiles = memo(function TurnChangedFiles({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const toggle = useCallback((path: string) => {
-    setExpanded((prev) => ({ ...prev, [path]: !prev[path] }));
+    setExpanded((prev) => ({ ...prev, [path]: prev[path] !== true }));
   }, []);
 
   if (streaming) return null;
@@ -80,7 +81,9 @@ export const TurnChangedFiles = memo(function TurnChangedFiles({
       </div>
       <div className="lobe-turn-changed__cards">
         {visible.map((card) => {
-          const isOpen = !!expanded[card.path];
+          const isOpen = expanded[card.path] === true;
+          const outside = editOutsideProject(card.path, projectPath)
+            ? tr("chat.edit.outsideProject") : "";
           const hasDelta = card.added > 0 || card.removed > 0;
           const expandLabel = isOpen
             ? tr("chat.changedFiles.collapse", { name: card.name })
@@ -99,12 +102,13 @@ export const TurnChangedFiles = memo(function TurnChangedFiles({
               <button
                 type="button"
                 className="lobe-turn-changed__card-head"
-                title={card.path}
+                title={outside || card.path}
                 aria-expanded={isOpen}
-                aria-label={expandLabel}
+                aria-label={outside ? `${expandLabel} · ${outside}` : expandLabel}
                 onClick={() => toggle(card.path)}
               >
                 <span className="lobe-turn-changed__card-name">{card.name}</span>
+                {outside && <span className="lobe-turn-changed__outside">{outside}</span>}
                 {hasDelta ? (
                   <span
                     className="lobe-turn-changed__delta"
@@ -121,13 +125,18 @@ export const TurnChangedFiles = memo(function TurnChangedFiles({
                 </span>
               </button>
               {isOpen ? (
-                <TurnFileDiffPreview
-                  patch={card.patch}
-                  locale={locale}
-                  onOpenInReview={
-                    canOpen ? () => onOpenPath(card.path) : undefined
-                  }
-                />
+                <>
+                  {card.path !== card.name && (
+                    <bdi className="lobe-turn-changed__path" dir="ltr">{card.path}</bdi>
+                  )}
+                  <TurnFileDiffPreview
+                    patch={card.patch}
+                    locale={locale}
+                    onOpenInReview={
+                      canOpen ? () => onOpenPath(card.path) : undefined
+                    }
+                  />
+                </>
               ) : null}
             </div>
           );

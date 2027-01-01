@@ -4,6 +4,7 @@
  */
 
 import { stripAnsi } from "./ansi";
+import { editIssue, isEditToolKind } from "./session/editTool";
 
 export type ToolDisplayKind =
   | "bash"
@@ -66,12 +67,26 @@ export function inferKindFromToolCallId(
   return null;
 }
 
+// A path such as src/editor.ts, web_fetch.ts or shell.ts in a title
+// must not override the machine operation. Keep inference for legacy rows.
+function explicitBucket(kind: string | null | undefined): ToolDisplayKind | undefined {
+  if (!kind) return;
+  if (isEditToolKind(kind)) return "edit";
+  const name = lower(kind).split(/__|[.:/]/).pop()?.replace(/_/g, "") ?? "";
+  if (/^(?:read|readfile|readtextfile|fileread|fsreadfile|sshreadfile|listdir|listdirectory|ls|vision)$/.test(name)) return "read";
+  if (/^(?:search|grep|glob|findfiles|websearch|xsearch|webkeyword|websemantic|xkeyword)$/.test(name)) return "search";
+  if (/^(?:fetch|webfetch|openpage|browsepage|browse|webopen|openurl|fetchurl|webbrowse)$/.test(name)) return "browse";
+  if (/^(?:run|execute|bash|shell|terminal|runterminalcommand|runterminalcmd)$/.test(name)) return "bash";
+}
+
 /** Web page open / fetch — Grok shows "Browsed host/path" with a globe. */
 export function isBrowseToolKind(
   kind: string | null | undefined,
   title?: string | null,
   toolCallId?: string | null,
 ): boolean {
+  const explicit = explicitBucket(kind);
+  if (explicit) return explicit === "browse";
   const inferred = inferKindFromToolCallId(toolCallId);
   const k = lower(kind || inferred);
   const t = lower(title);
@@ -103,6 +118,8 @@ export function classifyToolKind(
   title?: string | null,
   toolCallId?: string | null,
 ): ToolDisplayKind {
+  const explicit = explicitBucket(kind);
+  if (explicit) return explicit;
   const inferred = inferKindFromToolCallId(toolCallId);
   const k = lower(kind || inferred);
   const t = lower(title);
@@ -117,12 +134,8 @@ export function classifyToolKind(
   if (/subagent|spawn_agent|spawn_subagent|\bagent\b/.test(blob)) {
     return "subagent";
   }
-  if (
-    /search_replace|str_replace|write|edit|apply_patch|create_file|multi_edit|notebook_edit/.test(
-      blob,
-    ) ||
-    (k.includes("edit") && !k.includes("read"))
-  ) {
+  if ((!kind?.trim() || /^(other|tool|use_tool|unknown)$/.test(k)) &&
+      /search_replace|str_replace|write|edit|apply_patch|create_file|multi_edit|notebook_edit/.test(blob)) {
     return "edit";
   }
   // Browse before generic search (web_fetch must not become "search").
@@ -387,6 +400,9 @@ export function toolDetailTail(
 
 /** Minimal tool fields needed for primary label / expand body. */
 export type ToolLabelSource = {
+  status?: string;
+  streaming?: boolean;
+  isError?: boolean;
   toolCallId?: string | null;
   toolKind?: string | null;
   title?: string | null;
@@ -447,7 +463,7 @@ export function resolveToolPrimaryLabel(
   let summary =
     bucket === "fallback"
       ? humanizeToolKind(tool.toolKind) || tr(toolLabelKeyFor(tool.toolKind, bucket))
-      : tr(toolLabelKeyFor(tool.toolKind, bucket));
+      : tr(editIssue(tool) ?? toolLabelKeyFor(tool.toolKind, bucket));
   const specific =
     toolInputDisplay(tool.input, bucket) ||
     (bucket === "bash"

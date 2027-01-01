@@ -40,6 +40,29 @@ export type TurnChangedFileCard = {
 /** Max file chips before collapsing the rest behind “+N more”. */
 export const TURN_CHANGED_FILES_VISIBLE_MAX = 6;
 
+/** Label only. Do not resolve symlinks or infer a home directory from "~". */
+export function editOutsideProject(path: string, projectPath?: string | null): boolean {
+  if (!projectPath || !path || /^(?:~|[a-z]+:\/\/)/i.test(path)) return false;
+  const canonical = (value: string) => normalizePath(value)
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\/([a-z]:\/)/i, "$1");
+  const root = canonical(projectPath);
+  const target = canonical(path);
+  const absolute = /^(?:[a-z]:\/|\/)/i;
+  if (!absolute.test(root)) return false;
+  const win = /^(?:[a-z]:\/|\/\/)/i.test(root);
+  const segments = (value: string) => {
+    const parts: string[] = [];
+    for (const part of value.split("/")) {
+      if (part === "..") parts.pop();
+      else if (part && part !== ".") parts.push(win ? part.toLowerCase() : part);
+    }
+    return parts;
+  };
+  const actual = segments(absolute.test(target) ? target : root + "/" + target);
+  return segments(root).some((part, i) => part !== actual[i]);
+}
+
 function visitEditPath(
   tool: MessageToolSegment,
   pathSet: Set<string>,

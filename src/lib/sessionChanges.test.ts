@@ -105,6 +105,26 @@ describe("isEditToolKind", () => {
 });
 
 describe("resolveSessionChangePath", () => {
+  it.each(["新建 文件.md", "Copy of example.ts", "Dockerfile", "src/无后缀", ".env.local", "dir/a+b [1].ts", "原稿.备份"])(
+    "preserves a journal-only edit target %s", input => {
+      expect(resolveSessionChangePath({ input })).toBe(input);
+      expect(sessionChangesFromMessages([{
+        id: "tool-chat", role: "tool", marker: "tool_step",
+        content: "tool_step|completed|write|Write\ninput:" + input,
+      }]).map(row => row.path)).toEqual([input]);
+    },
+  );
+  it("retains an explicit path even when it looks like a command or a description", () => {
+    expect(resolveSessionChangePath({ path: "说明 旧稿", input: "file1" })).toBe("说明 旧稿");
+    expect(resolveSessionChangePath({ path: "ls -a", input: "file2" })).toBe("ls -a");
+  });
+  it.each(["*** Begin Patch", "echo x > file.txt", '{"path":"x.ts"}', "text\nfile.md", "{}", "[ ]",
+    "ls -la && echo hi", "https://example.com/x.ts", "make a correction"])(
+    "does not promote prose or commands to a write target (%s)", input => {
+      expect(resolveSessionChangePath({ input })).toBe("");
+    },
+  );
+
   it("prefers explicit path", () => {
     expect(
       resolveSessionChangePath({ path: "/a/b.ts", input: "/other.ts" }),
