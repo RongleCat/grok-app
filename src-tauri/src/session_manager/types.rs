@@ -294,6 +294,9 @@ pub(crate) struct LiveSession {
     /// Prevents background-shell stdout `in_progress` after completed(`[bg]`) from
     /// leaking `open_tool_ids` and stranding deferred `prompt_complete`.
     pub(super) terminal_tool_ids: HashSet<String>,
+    /// Only this turn needs to join sparse updates to their starting calls.
+    /// Moves with the session across focus changes. Never parked or persisted.
+    pub(super) tool_identities: HashMap<String, ToolIdentity>,
     /// `prompt_complete` arrived while tools/gates still open; finish when clear.
     pub(super) deferred_prompt_complete: Option<String>,
     /// Tool events observed during the current turn (empty-run soft signal).
@@ -646,6 +649,34 @@ pub(super) fn tool_meta_str(raw: &serde_json::Value, field: &str) -> Option<Stri
         .map(|s| s.to_string())
 }
 
+impl LiveSession {
+    pub(super) fn reset_turn_tools(&mut self) {
+        self.open_tool_ids.clear();
+        self.open_tool_seen_at.clear();
+        self.terminal_tool_ids.clear();
+        self.tool_identities = HashMap::new();
+    }
+
+    pub(super) fn accepts_tool_event(&self, process_id: &str, agent: Option<&str>) -> bool {
+        self.process_id == process_id
+            && agent.is_none_or(|id| self.meta.agent_session_id.as_deref() == Some(id))
+            && !super::SessionManager::is_session_load_replay(self)
+    }
+
+    /// Resolve before handling the terminal status. It may close this turn and
+    /// free every cached identity while the final event still needs its label.
+    pub(super) fn observe_tool(
+        &mut self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        raw: &serde_json::Value,
+    ) -> (String, String, String, Option<String>) {
+        remember_tool_identity(&mut self.tool_identities, id, title, kind, raw);
+        resolve_tool_identity(&self.tool_identities, id, title, kind)
+    }
+}
+
 /// Tool identity learned from the in_progress `tool_call` notification.
 ///
 /// The grok CLI sends the full identity (`title`, `kind`, `toolName`, `rawInput`)
@@ -669,13 +700,17 @@ pub(crate) struct ToolIdentity {
 /// Recover the tool call argument worth surfacing in the UI
 /// (`rawInput` from the start notification).
 pub(crate) fn extract_tool_input(raw: &serde_json::Value) -> Option<String> {
+    tool_input_str(raw).map(str::to_owned)
+}
+
+fn tool_input_str(raw: &serde_json::Value) -> Option<&str> {
     let ri = raw.get("rawInput").or_else(|| raw.get("raw_input"))?;
     // Bare string first — some shell wrappers send `rawInput: "ls -la"`.
     // Must run before `as_object()?` or the string branch is dead code.
     if let Some(s) = ri.as_str() {
         let t = s.trim();
         if !t.is_empty() && t != "null" {
-            return Some(t.to_string());
+            return Some(t);
         }
     }
     let obj = ri.as_object()?;
@@ -697,7 +732,7 @@ pub(crate) fn extract_tool_input(raw: &serde_json::Value) -> Option<String> {
             if let Some(s) = v.as_str() {
                 let t = s.trim();
                 if !t.is_empty() && t != "null" {
-                    return Some(t.to_string());
+                    return Some(t);
                 }
             }
         }
@@ -705,20 +740,32 @@ pub(crate) fn extract_tool_input(raw: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// Bound cached display text only. Permission prompts and tool execution use
+/// the original arguments, including complete multi-line shell commands.
+fn tool_display_text(text: &str) -> String {
+    if text.len() <= TOOL_OUTPUT_MAX {
+        return text.to_owned();
+    }
+    let mut iter = text.chars();
+    let mut display: String = iter.by_ref().take(TOOL_OUTPUT_MAX).collect();
+    if iter.next().is_some() {
+        display.pop();
+        display.push('…');
+    }
+    display
+}
+
 /// Remember tool identity when a notification carries any of it. Never
 /// downgrades an existing richer record with a sparse payload (terminal
 /// updates arrive after the start notification and are status-only).
-///
-/// `map`: app session id → tool call id → identity.
 pub(super) fn remember_tool_identity(
-    map: &std::sync::Mutex<HashMap<String, HashMap<String, ToolIdentity>>>,
-    app_sid: &str,
+    per: &mut HashMap<String, ToolIdentity>,
     tool_call_id: &str,
     title: &str,
     kind: &str,
     raw: &serde_json::Value,
 ) {
-    if app_sid.is_empty() || tool_call_id.is_empty() {
+    if tool_call_id.is_empty() {
         return;
     }
     let name = raw
@@ -734,7 +781,7 @@ pub(super) fn remember_tool_identity(
         .unwrap_or_default();
     let t = title.trim();
     let k = kind.trim();
-    let input = extract_tool_input(raw);
+    let input = tool_input_str(raw);
     let sparse = t.is_empty() && k.is_empty() && name.is_empty() && input.is_none();
     let finished = raw
         .get("status")
@@ -743,8 +790,6 @@ pub(super) fn remember_tool_identity(
     if sparse && !finished {
         return;
     }
-    let mut map = map.lock().expect("tool identity map poisoned");
-    let per = map.entry(app_sid.to_string()).or_default();
     if sparse {
         if let Some(identity) = per.get_mut(tool_call_id) {
             identity.finished = true;
@@ -768,13 +813,13 @@ pub(super) fn remember_tool_identity(
         identity.name = name;
     }
     if !t.is_empty() && !t.eq_ignore_ascii_case("tool") {
-        identity.title = t.to_owned();
+        identity.title = tool_display_text(t);
     }
     if !k.is_empty() && !matches!(k, "other" | "tool") {
         identity.kind = k.to_owned();
     }
-    if input.is_some() {
-        identity.input = input;
+    if let Some(input) = input {
+        identity.input = Some(tool_display_text(input));
     }
     identity.finished |= finished;
 }
@@ -783,17 +828,15 @@ pub(super) fn remember_tool_identity(
 /// Returns `(title, kind, name, input)` — falls back to the event's own
 /// values; `name` is the machine tool name, `input` the call argument.
 pub(super) fn resolve_tool_identity(
-    map: &std::sync::Mutex<HashMap<String, HashMap<String, ToolIdentity>>>,
-    app_sid: &str,
+    per: &HashMap<String, ToolIdentity>,
     tool_call_id: &str,
     title: &str,
     kind: &str,
 ) -> (String, String, String, Option<String>) {
-    if app_sid.is_empty() || tool_call_id.is_empty() {
+    if tool_call_id.is_empty() {
         return (title.to_string(), kind.to_string(), String::new(), None);
     }
-    let map = map.lock().expect("tool identity map poisoned");
-    let Some(id) = map.get(app_sid).and_then(|m| m.get(tool_call_id)) else {
+    let Some(id) = per.get(tool_call_id) else {
         return (title.to_string(), kind.to_string(), String::new(), None);
     };
     let t = title.trim();
@@ -1302,10 +1345,13 @@ pub(super) fn append_tool_journal_output(content: &mut String, output: Option<&s
 pub(super) fn extract_tool_output(raw: &serde_json::Value) -> Option<String> {
     let items = raw.get("content")?.as_array()?;
     let mut out = String::new();
+    let mut remaining = TOOL_OUTPUT_MAX;
     for item in items {
         // Bare string entries (lenient wrappers).
         if let Some(s) = item.as_str() {
-            push_output_chunk(&mut out, s);
+            if push_output_chunk(&mut out, &mut remaining, "", s) {
+                return Some(out);
+            }
             continue;
         }
         let obj = match item.as_object() {
@@ -1320,8 +1366,8 @@ pub(super) fn extract_tool_output(raw: &serde_json::Value) -> Option<String> {
                 continue;
             }
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if !path.is_empty() {
-                push_output_chunk(&mut out, &format!("--- {path}"));
+            if !path.is_empty() && push_output_chunk(&mut out, &mut remaining, "--- ", path) {
+                return Some(out);
             }
             continue;
         }
@@ -1332,29 +1378,40 @@ pub(super) fn extract_tool_output(raw: &serde_json::Value) -> Option<String> {
             .and_then(|v| v.as_str())
             // Some wrappers inline the text one level up.
             .or_else(|| obj.get("text").and_then(|v| v.as_str()));
-        if let Some(t) = text {
-            push_output_chunk(&mut out, t);
+        if text.is_some_and(|t| push_output_chunk(&mut out, &mut remaining, "", t)) {
+            return Some(out);
         }
-        if out.chars().count() >= TOOL_OUTPUT_MAX {
+        if remaining == 0 {
             break;
         }
     }
-    let trimmed = out.trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.chars().take(TOOL_OUTPUT_MAX).collect())
+    out.truncate(out.trim_end().len());
+    (!out.is_empty()).then_some(out)
 }
 
-fn push_output_chunk(out: &mut String, chunk: &str) {
-    if chunk.trim().is_empty() {
-        return;
+/// Return true when the visible prefix is final. Count Unicode scalars once,
+/// including separators and diff headers, without copying a large suffix.
+fn push_output_chunk(out: &mut String, remaining: &mut usize, prefix: &str, chunk: &str) -> bool {
+    if prefix.is_empty() && chunk.trim_start().is_empty() {
+        return false;
     }
-    if !out.is_empty() {
-        out.push('\n');
+    let mut chars = (!out.is_empty())
+        .then_some('\n')
+        .into_iter()
+        .chain(prefix.chars())
+        .chain(chunk.chars());
+    for ch in chars.by_ref().take(*remaining) {
+        out.push(ch);
+        *remaining -= 1;
     }
-    out.push_str(chunk);
+    // Preserve trim_end() before truncation. A space at the cutoff is
+    // visible if any non-whitespace follows, including in the next chunk.
+    *remaining == 0 && (!out.ends_with(char::is_whitespace) || chars.any(|c| !c.is_whitespace()))
 }
+
+#[cfg(test)]
+#[path = "tool_output_tests.rs"]
+mod tool_output_tests;
 
 /// When user asks to open a Grok App / foreign agent session by UUID, steer tools.
 pub(super) fn session_lookup_host_hint(user_text: &str) -> Option<String> {
@@ -2225,7 +2282,7 @@ mod completed_edit_tests {
         normalize_tool_kind_for_journal, remember_tool_identity, resolve_tool_identity,
     };
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::collections::HashMap;
 
     #[test]
     fn file_names_cannot_reclassify_a_confirmed_edit_as_mcp_or_web() {
@@ -2234,16 +2291,16 @@ mod completed_edit_tests {
             "src/web_fetch.rs",
             "web_search/test.ts",
         ] {
-            let cache = Mutex::default();
+            let mut cache = HashMap::new();
             let start =
                 json!({"sessionUpdate":"tool_call", "_meta":{"x.ai/tool":{"name":"write"}}});
-            remember_tool_identity(&cache, "s", "w", "write", "", &start);
+            remember_tool_identity(&mut cache, "w", "write", "", &start);
             let title = format!("Write `{path}`");
-            remember_tool_identity(&cache, "s", "w", &title, "edit", &json!({}));
+            remember_tool_identity(&mut cache, "w", &title, "edit", &json!({}));
             // Build 2.0.25 omits both title and kind on the final diff.
             let done = json!({"status":"completed","content":[{"type":"diff","path":path}]});
-            remember_tool_identity(&cache, "s", "w", "", "", &done);
-            let (title, kind, _, _) = resolve_tool_identity(&cache, "s", "w", "", "");
+            remember_tool_identity(&mut cache, "w", "", "", &done);
+            let (title, kind, _, _) = resolve_tool_identity(&cache, "w", "", "");
             let (kind, title) = enrich_tool_identity_from_raw(&done, &title, &kind);
             assert_eq!(normalize_tool_kind_for_journal(&kind, &title), "edit");
             assert_eq!(normalize_tool_kind_for_journal("write", &title), "write");
@@ -2256,23 +2313,23 @@ mod completed_edit_tests {
 
     #[test]
     fn sparse_write_updates_keep_the_target_until_the_id_is_reused() {
-        let cache = Mutex::default();
+        let mut cache = HashMap::new();
         let start = json!({
             "sessionUpdate":"tool_call", "rawInput":{"file_path":"a.txt"},
             "_meta":{"x.ai/tool":{"name":"write"}}
         });
-        remember_tool_identity(&cache, "s", "w", "write", "", &start);
-        remember_tool_identity(&cache, "s", "w", "Write a.txt", "edit", &json!({}));
+        remember_tool_identity(&mut cache, "w", "write", "", &start);
+        remember_tool_identity(&mut cache, "w", "Write a.txt", "edit", &json!({}));
         let done = json!({"status":"completed"});
-        remember_tool_identity(&cache, "s", "w", "", "", &done);
-        let (_, kind, name, path) = resolve_tool_identity(&cache, "s", "w", "", "");
+        remember_tool_identity(&mut cache, "w", "", "", &done);
+        let (_, kind, name, path) = resolve_tool_identity(&cache, "w", "", "");
         assert_eq!(kind, "edit");
         assert_eq!(name, "write");
         assert_eq!(path.as_deref(), Some("a.txt"));
 
         let next = json!({"sessionUpdate":"tool_call", "rawInput":{"path":"b.txt"}});
-        remember_tool_identity(&cache, "s", "w", "Read", "read", &next);
-        let (_, kind, name, path) = resolve_tool_identity(&cache, "s", "w", "", "");
+        remember_tool_identity(&mut cache, "w", "Read", "read", &next);
+        let (_, kind, name, path) = resolve_tool_identity(&cache, "w", "", "");
         assert_eq!(kind, "read");
         assert!(name.is_empty());
         assert_eq!(path.as_deref(), Some("b.txt"));
@@ -2280,19 +2337,19 @@ mod completed_edit_tests {
 
     #[test]
     fn long_session_reclaims_finished_identities_without_dropping_live_calls() {
-        let cache = Mutex::default();
+        let mut cache = HashMap::new();
         let start = json!({"rawInput":{"file_path":"test.txt"}});
         let done = json!({"status":"completed"});
-        remember_tool_identity(&cache, "s", "active", "Write", "edit", &start);
+        remember_tool_identity(&mut cache, "active", "Write", "edit", &start);
         for i in 0..1999 {
             let id = i.to_string();
-            remember_tool_identity(&cache, "s", &id, "Read", "read", &start);
-            remember_tool_identity(&cache, "s", &id, "", "", &done);
+            remember_tool_identity(&mut cache, &id, "Read", "read", &start);
+            remember_tool_identity(&mut cache, &id, "", "", &done);
         }
-        remember_tool_identity(&cache, "s", "new", "Write", "edit", &start);
-        assert_eq!(cache.lock().unwrap()["s"].len(), 2);
+        remember_tool_identity(&mut cache, "new", "Write", "edit", &start);
+        assert_eq!(cache.len(), 2);
         for id in ["active", "new"] {
-            let (_, kind, _, path) = resolve_tool_identity(&cache, "s", id, "", "");
+            let (_, kind, _, path) = resolve_tool_identity(&cache, id, "", "");
             assert_eq!(kind, "edit");
             assert_eq!(path.as_deref(), Some("test.txt"));
         }

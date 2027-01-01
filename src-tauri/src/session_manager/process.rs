@@ -506,9 +506,7 @@ impl SessionManager {
         s.stream_thought.clear();
         s.stream_last_was_assistant = false;
         s.stream_attachments.clear();
-        s.open_tool_ids.clear();
-        s.open_tool_seen_at.clear();
-        s.terminal_tool_ids.clear();
+        s.reset_turn_tools();
         s.deferred_prompt_complete = None;
         s.pending_plan_rpc_id = None;
         s.pending_ask_user_rpc_id = None;
@@ -547,6 +545,7 @@ impl SessionManager {
     /// - Busy (FSM or open tools / deferred complete) → `background` (event pump kept).
     /// - Demoting a busy turn always succeeds (never cancel for focus).
     pub(super) fn try_park_live(&self) -> Result<(), AgentError> {
+        let _handoff = self.focus_handoff.write();
         let mut guard = self.inner.lock();
         let Some(s) = guard.as_mut() else {
             return Ok(());
@@ -793,6 +792,7 @@ impl SessionManager {
             open_tool_ids: HashSet::new(),
             open_tool_seen_at: HashMap::new(),
             terminal_tool_ids: HashSet::new(),
+            tool_identities: HashMap::new(),
             deferred_prompt_complete: None,
             tools_this_turn: 0,
             saw_model_output: false,
@@ -842,6 +842,7 @@ impl SessionManager {
     /// inner→background — an ABBA deadlock that froze streaming ("thinking"
     /// stuck) and every session command (export, stop, state) until force-quit.
     pub(super) fn promote_background_to_live(&self, target_sid: &str) -> bool {
+        let _handoff = self.focus_handoff.write();
         let removed = self.background.lock().remove(target_sid);
         let Some(live) = removed else {
             return false;
@@ -875,6 +876,24 @@ impl SessionManager {
         }
         let mut bg = self.background.lock();
         bg.get_mut(app_session_id).map(f)
+    }
+
+    /// A focus change can move a tool's owner while its output is being
+    /// interpreted. Follow the same turn across slots, never into a new turn.
+    pub(super) fn with_tool_turn_mut<R>(
+        &self,
+        app_sid: &str,
+        process_id: &str,
+        agent_id: Option<&str>,
+        turn_id: Option<&str>,
+        apply: impl FnOnce(&mut LiveSession) -> R,
+    ) -> Option<R> {
+        let _handoff = self.focus_handoff.read();
+        self.with_session_mut(app_sid, |s| {
+            (s.active_turn_id.as_deref() == turn_id && s.accepts_tool_event(process_id, agent_id))
+                .then(|| apply(s))
+        })
+        .flatten()
     }
 
     /// True when `app_session_id` currently owns the live focus slot.

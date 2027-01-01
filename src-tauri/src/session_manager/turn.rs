@@ -212,9 +212,7 @@ impl SessionManager {
             s.stream_attachments.clear();
             s.journal_throttle.reset();
             s.last_stall_emit = None;
-            s.open_tool_ids.clear();
-            s.open_tool_seen_at.clear();
-            s.terminal_tool_ids.clear();
+            s.reset_turn_tools();
             s.deferred_prompt_complete = None;
             s.stall_soft_emits = 0;
             s.saw_model_output = false;
@@ -265,9 +263,7 @@ impl SessionManager {
                 s.stream_last_was_assistant = false;
                 s.stream_attachments.clear();
                 s.journal_throttle.reset();
-                s.open_tool_ids.clear();
-                s.open_tool_seen_at.clear();
-                s.terminal_tool_ids.clear();
+                s.reset_turn_tools();
                 s.deferred_prompt_complete = None;
                 s.saw_model_output = false;
                 return Err(format!("JOURNAL_WRITE_FAILED: {e}"));
@@ -999,9 +995,7 @@ impl SessionManager {
                 s.stream_thought.clear();
                 s.stream_last_was_assistant = false;
                 s.stream_attachments.clear();
-                s.open_tool_ids.clear();
-                s.terminal_tool_ids.clear();
-                s.open_tool_seen_at.clear();
+                s.reset_turn_tools();
                 s.deferred_prompt_complete = None;
                 // Cancelled: the prompt RPC resolves as cancelled, so release the
                 // turn here too — otherwise the chat can never be parked again.

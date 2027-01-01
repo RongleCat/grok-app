@@ -25,20 +25,22 @@ impl SessionManager {
         process_id: &str,
         agent_session_id: Option<&str>,
         ev: AcpEvent,
+        tool_target: Option<super::events::ToolTurn>,
     ) {
         // Routing is decided from a snapshot, but focus/park transitions can
         // move the map before this async handler is polled. Re-check the
         // process and (when stamped) ACP session identity at the application
         // boundary so a late event cannot write into a newly reused slot.
-        let route_matches = self.background.lock().get(app_session_id).is_some_and(|s| {
-            s.process_id == process_id
-                && agent_session_id.is_none_or(|sid| {
-                    // Stamped events must name this background session
-                    // exactly; an unset owner is not a safe wildcard while a
-                    // focus/park transition is moving the same process.
-                    s.meta.agent_session_id.as_deref() == Some(sid)
-                })
-        });
+        let route_matches = tool_target.is_some()
+            || self.background.lock().get(app_session_id).is_some_and(|s| {
+                s.process_id == process_id
+                    && agent_session_id.is_none_or(|sid| {
+                        // Stamped events must name this background session
+                        // exactly; an unset owner is not a safe wildcard while a
+                        // focus/park transition is moving the same process.
+                        s.meta.agent_session_id.as_deref() == Some(sid)
+                    })
+            });
         if !route_matches {
             tracing::debug!(
                 session = %app_session_id,
@@ -359,23 +361,19 @@ impl SessionManager {
             } => {
                 let (detail, path_hint) = extract_tool_ui_fields(&raw);
                 let path_out = path_hint.filter(|p| !p.is_empty());
-                if !app_session_id.is_empty() {
-                    remember_tool_identity(
-                        &self.tool_identities,
-                        app_session_id,
-                        &tool_call_id,
-                        &title,
-                        &kind,
-                        &raw,
-                    );
-                }
-                let (title2, kind2, name2, input2) = resolve_tool_identity(
-                    &self.tool_identities,
+                let Some(target) = tool_target else {
+                    return;
+                };
+                let turn_id = target.turn_id;
+                let Some((title2, kind2, name2, input2)) = self.with_tool_turn_mut(
                     app_session_id,
-                    &tool_call_id,
-                    &title,
-                    &kind,
-                );
+                    process_id,
+                    agent_session_id,
+                    turn_id.as_deref(),
+                    |s| s.observe_tool(&tool_call_id, &title, &kind, &raw),
+                ) else {
+                    return;
+                };
                 let (kind_enriched, title_enriched) =
                     enrich_tool_identity_from_raw(&raw, &title2, &kind2);
                 let kind_j = normalize_tool_kind_for_journal(&kind_enriched, &title_enriched);
@@ -405,7 +403,7 @@ impl SessionManager {
                 };
                 let mut pending_emits = Vec::new();
                 let mut pending_persists = Vec::new();
-                let (
+                let Some((
                     app_sid,
                     project_path,
                     live_title,
@@ -414,18 +412,12 @@ impl SessionManager {
                     open_changed,
                     already_terminal,
                     journal_job,
-                ) = {
-                    let mut bg = self.background.lock();
-                    if let Some(s) = bg.get_mut(app_session_id) {
-                        // Defensive: background turns never load-replay, but if
-                        // prompt_in_flight is already false, do not mutate journal.
-                        if Self::is_session_load_replay(s) {
-                            tracing::debug!(
-                                "background tool_call dropped after turn close sid={} id={tool_call_id}",
-                                app_session_id
-                            );
-                            return;
-                        }
+                )) = self.with_tool_turn_mut(
+                    app_session_id,
+                    process_id,
+                    agent_session_id,
+                    turn_id.as_deref(),
+                    |s| {
                         Self::touch_stream_progress_locked(s);
                         let (open_changed, already_terminal) =
                             Self::note_tool_status_on_session(s, &tool_call_id, &status, &raw);
@@ -488,9 +480,10 @@ impl SessionManager {
                             already_terminal,
                             journal_job,
                         )
-                    } else {
-                        return;
-                    }
+                    },
+                )
+                else {
+                    return;
                 };
                 Self::emit_stream_payloads(app, pending_emits);
                 Self::commit_session_persists(Some(app), pending_persists);
@@ -538,21 +531,8 @@ impl SessionManager {
                 }
                 let _ = app.emit("session://tool", tool_payload);
                 if finished {
+                    self.emit_for_session(app, app_session_id);
                     self.promote_background_ready_to_parked(app_session_id);
-                    Self::emit_runtime(
-                        app,
-                        &SessionSnapshot {
-                            session_id: Some(app_session_id.to_string()),
-                            agent_session_id: None,
-                            state: SessionState::Ready,
-                            last_error: None,
-                            streaming_message_id: None,
-                            backend: Self::backend_name(),
-                            model_id: None,
-                            project_path: None,
-                            title: String::new(),
-                        },
-                    );
                 }
             }
             AcpEvent::Subagent(sub) => {
@@ -574,43 +554,13 @@ impl SessionManager {
                 }
             }
             AcpEvent::ToolOpenReleased { tool_call_id } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                let finished = {
-                    let mut bg = self.background.lock();
-                    if let Some(s) = bg.get_mut(app_session_id) {
-                        if Self::is_session_load_replay(s) {
-                            return;
-                        }
-                        Self::release_tool_open_on_session(s, &tool_call_id);
-                        Self::touch_stream_progress_locked(s);
-                        Self::try_finish_deferred_prompt_complete(
-                            s,
-                            Some(&mut pending_emits),
-                            Some(&mut pending_persists),
-                        )
-                        .is_some()
-                    } else {
-                        false
-                    }
-                };
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
-                if finished {
-                    self.promote_background_ready_to_parked(app_session_id);
-                    Self::emit_runtime(
+                if let Some(target) = tool_target {
+                    self.release_routed_tool(
                         app,
-                        &SessionSnapshot {
-                            session_id: Some(app_session_id.to_string()),
-                            agent_session_id: None,
-                            state: SessionState::Ready,
-                            last_error: None,
-                            streaming_message_id: None,
-                            backend: Self::backend_name(),
-                            model_id: None,
-                            project_path: None,
-                            title: String::new(),
-                        },
+                        target,
+                        process_id,
+                        agent_session_id,
+                        &tool_call_id,
                     );
                 }
             }
@@ -662,9 +612,7 @@ impl SessionManager {
                         };
                         let _ = s.fsm.crash(detail);
                         s.acp = None;
-                        s.open_tool_ids.clear();
-                        s.terminal_tool_ids.clear();
-                        s.open_tool_seen_at.clear();
+                        s.reset_turn_tools();
                         s.streaming_message_id = None;
                         s.active_turn_id = None;
                         s.stream_message_id_locked = false;
@@ -971,6 +919,7 @@ impl SessionManager {
                     process_id,
                     agent_session_id,
                     *event,
+                    tool_target,
                 ))
                 .await;
             }

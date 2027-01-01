@@ -499,8 +499,7 @@ impl SessionManager {
         s.stream_last_was_assistant = false;
         s.stream_attachments.clear();
         s.journal_throttle.reset();
-        s.open_tool_ids.clear();
-        s.terminal_tool_ids.clear();
+        s.reset_turn_tools();
         s.tools_this_turn = 0;
         if s.fsm.state() == SessionState::Streaming
             || s.fsm.state() == SessionState::AwaitingPermission
@@ -514,7 +513,6 @@ impl SessionManager {
         tracing::info!("acp turn finished after deferred prompt_complete stop={stop_reason}");
         s.stall_soft_emits = 0;
         s.saw_model_output = false;
-        s.open_tool_seen_at.clear();
         Some(empty)
     }
 
@@ -725,9 +723,7 @@ impl SessionManager {
         s.stream_last_was_assistant = false;
         s.stream_attachments.clear();
         s.journal_throttle.reset();
-        s.open_tool_ids.clear();
-        s.open_tool_seen_at.clear();
-        s.terminal_tool_ids.clear();
+        s.reset_turn_tools();
         s.deferred_prompt_complete = None;
         s.tools_this_turn = 0;
         s.prompt_in_flight = false;
@@ -1738,6 +1734,7 @@ mod stream_emit_lock_tests {
             open_tool_ids: HashSet::new(),
             open_tool_seen_at: HashMap::new(),
             terminal_tool_ids: HashSet::new(),
+            tool_identities: HashMap::new(),
             deferred_prompt_complete: None,
             tools_this_turn: 0,
             saw_model_output: false,

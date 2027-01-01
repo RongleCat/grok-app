@@ -74,6 +74,9 @@ pub(crate) use types::{
 };
 
 pub struct SessionManager {
+    /// Never nest the live and background slot locks. This short gate keeps
+    /// routing and tool lookups out of the gap while a busy owner moves.
+    focus_handoff: parking_lot::RwLock<()>,
     /// Currently focused live session (UI-bound for send).
     pub(super) inner: Mutex<Option<LiveSession>>,
     /// Busy sessions still receiving ACP events (streaming / permission).
@@ -87,12 +90,6 @@ pub struct SessionManager {
     /// before recycle/route change must not publish a stale Ready child after
     /// a newer prewarm has taken ownership of the slot.
     pub(super) prewarm_epoch: AtomicU64,
-    /// Tool identity learned from in_progress `tool_call` notifications
-    /// (terminal `tool_call_update` payloads are status-only). Keyed by
-    /// app session id → tool call id. See `remember_tool_identity`.
-    pub(super) tool_identities: std::sync::Mutex<
-        std::collections::HashMap<String, std::collections::HashMap<String, ToolIdentity>>,
-    >,
     /// Serialize connect / park / unpark so openSession prefetch cannot race first send.
     pub(super) connect_lock: tokio::sync::Mutex<()>,
     /// Latest-wins generation for `session_connect`. A timed-out or superseded
@@ -130,12 +127,12 @@ impl Default for SessionManager {
 impl SessionManager {
     pub fn new() -> Self {
         Self {
+            focus_handoff: parking_lot::RwLock::new(()),
             inner: Mutex::new(None),
             background: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashMap::new()),
             prewarm: Mutex::new(PrewarmState::None),
             prewarm_epoch: AtomicU64::new(0),
-            tool_identities: std::sync::Mutex::new(std::collections::HashMap::new()),
             connect_lock: tokio::sync::Mutex::new(()),
             connect_epoch: AtomicU64::new(0),
             pending_children: Mutex::new(Vec::new()),

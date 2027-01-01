@@ -530,9 +530,7 @@ impl SessionManager {
                 s.streaming_message_id = None;
                 s.active_turn_id = None;
                 s.stream_message_id_locked = false;
-                s.open_tool_ids.clear();
-                s.terminal_tool_ids.clear();
-                s.open_tool_seen_at.clear();
+                s.reset_turn_tools();
                 s.deferred_prompt_complete = None;
                 s.tools_this_turn = 0;
                 s.pending_plan_rpc_id = None;
@@ -1740,6 +1738,7 @@ mod recycle_tests {
             open_tool_ids: HashSet::new(),
             open_tool_seen_at: HashMap::new(),
             terminal_tool_ids: HashSet::new(),
+            tool_identities: HashMap::new(),
             deferred_prompt_complete: None,
             tools_this_turn: 0,
             saw_model_output: false,
@@ -1854,6 +1853,7 @@ mod recycle_tests {
             open_tool_ids: HashSet::new(),
             open_tool_seen_at: HashMap::new(),
             terminal_tool_ids: HashSet::new(),
+            tool_identities: HashMap::new(),
             deferred_prompt_complete: None,
             tools_this_turn: 0,
             saw_model_output: false,

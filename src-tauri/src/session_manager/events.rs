@@ -19,6 +19,11 @@ use crate::store::{self, ChatMessageStored};
 
 use super::*;
 
+pub(super) struct ToolTurn {
+    pub(super) app_sid: String,
+    pub(super) turn_id: Option<String>,
+}
+
 impl SessionManager {
     /// Both live and background chats preserve the final buffered text and
     /// wait for open tools and human decisions before becoming ready (#52).
@@ -126,6 +131,116 @@ impl SessionManager {
             .map(|p| p.app_session_id.clone())
     }
 
+    /// Capture the turn before dispatch. Tool events can outlive the slot
+    /// they were routed to, including release notifications with reused IDs.
+    pub(super) fn event_target(
+        &self,
+        process_id: &str,
+        session_id: Option<&str>,
+        ev: &AcpEvent,
+    ) -> (TurnEventRoute, Option<ToolTurn>) {
+        let inner_event = match ev {
+            AcpEvent::WorkflowScoped { event, .. } => event.as_ref(),
+            _ => ev,
+        };
+        let tool = matches!(
+            inner_event,
+            AcpEvent::ToolCall { .. } | AcpEvent::ToolOpenReleased { .. }
+        );
+        let _handoff = tool.then(|| self.focus_handoff.read());
+        // Multi-session safety (P0): route by agent sessionId when present;
+        // never rescue a parked co-tenant into a fake mid-turn (that wrote
+        // foreign session/load replay into the wrong App journal).
+        let live_hint = self.inner.lock().as_ref().map(|s| SessionRouteHint {
+            app_session_id: s.app_session_id.clone(),
+            process_id: s.process_id.clone(),
+            agent_session_id: s.meta.agent_session_id.clone(),
+            prompt_in_flight: s.prompt_in_flight,
+        });
+        let bg_hints: Vec<SessionRouteHint> = self
+            .background
+            .lock()
+            .values()
+            .map(|s| SessionRouteHint {
+                app_session_id: s.app_session_id.clone(),
+                process_id: s.process_id.clone(),
+                agent_session_id: s.meta.agent_session_id.clone(),
+                prompt_in_flight: s.prompt_in_flight,
+            })
+            .collect();
+        let parked_hints: Vec<SessionRouteHint> = self
+            .parked
+            .lock()
+            .values()
+            .map(|p| SessionRouteHint {
+                app_session_id: p.app_session_id.clone(),
+                process_id: p.process_id.clone(),
+                agent_session_id: p.meta.agent_session_id.clone(),
+                prompt_in_flight: false,
+            })
+            .collect();
+        let route = resolve_turn_event_route(
+            process_id,
+            session_id,
+            live_hint.as_ref(),
+            &bg_hints,
+            &parked_hints,
+        );
+        if !tool {
+            return (route, None);
+        }
+        let sid = match &route {
+            TurnEventRoute::Live => live_hint.as_ref().map(|l| l.app_session_id.as_str()),
+            TurnEventRoute::Background(id) => Some(id.as_str()),
+            TurnEventRoute::Drop => None,
+        };
+        let target = sid
+            .and_then(|id| {
+                self.with_session_mut(id, |s| {
+                    s.accepts_tool_event(process_id, session_id)
+                        .then(|| ToolTurn {
+                            app_sid: id.to_owned(),
+                            turn_id: s.active_turn_id.clone(),
+                        })
+                })
+            })
+            .flatten();
+        if target.is_none() {
+            return (TurnEventRoute::Drop, None);
+        }
+        (route, target)
+    }
+
+    pub(super) fn release_routed_tool(
+        &self,
+        app: &AppHandle,
+        target: ToolTurn,
+        process_id: &str,
+        agent_id: Option<&str>,
+        tool_call_id: &str,
+    ) {
+        let mut emits = Vec::new();
+        let mut persists = Vec::new();
+        let Some(finished) = self.with_tool_turn_mut(
+            &target.app_sid,
+            process_id,
+            agent_id,
+            target.turn_id.as_deref(),
+            |s| {
+                Self::release_tool_open_on_session(s, tool_call_id);
+                Self::touch_stream_progress_locked(s);
+                Self::try_finish_deferred_prompt_complete(s, Some(&mut emits), Some(&mut persists))
+            },
+        ) else {
+            return;
+        };
+        Self::emit_stream_payloads(app, emits);
+        Self::commit_session_persists(Some(app), persists);
+        Self::emit_empty_run_if_any(app, finished.flatten());
+        self.emit_for_session(app, &target.app_sid);
+        self.promote_background_ready_to_parked(&target.app_sid);
+    }
+
     pub(super) async fn handle_acp_event(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -139,6 +254,8 @@ impl SessionManager {
             return;
         }
 
+        let tool_target;
+        let mut ev = ev;
         // Process death is process-scoped: always scrub co-tenants first, then
         // deliver to live if this process is the focused shell.
         if let AcpEvent::ProcessExited { code } = &ev {
@@ -181,6 +298,7 @@ impl SessionManager {
                     process_id,
                     None,
                     AcpEvent::ProcessExited { code: exit_code },
+                    None,
                 )
                 .await;
             }
@@ -196,53 +314,40 @@ impl SessionManager {
             if let Some(sid) = live_sid {
                 self.pending_soft_respawn.lock().remove(&sid);
             }
+            tool_target = None;
             // Fall through to live ProcessExited handling below.
         } else {
-            // Multi-session safety (P0): route by agent sessionId when present;
-            // never rescue a parked co-tenant into a fake mid-turn (that wrote
-            // foreign session/load replay into the wrong App journal).
-            let live_hint = self.inner.lock().as_ref().map(|s| SessionRouteHint {
-                app_session_id: s.app_session_id.clone(),
-                process_id: s.process_id.clone(),
-                agent_session_id: s.meta.agent_session_id.clone(),
-                prompt_in_flight: s.prompt_in_flight,
-            });
-            let bg_hints: Vec<SessionRouteHint> = self
-                .background
-                .lock()
-                .values()
-                .map(|s| SessionRouteHint {
-                    app_session_id: s.app_session_id.clone(),
-                    process_id: s.process_id.clone(),
-                    agent_session_id: s.meta.agent_session_id.clone(),
-                    prompt_in_flight: s.prompt_in_flight,
-                })
-                .collect();
-            let parked_hints: Vec<SessionRouteHint> = self
-                .parked
-                .lock()
-                .values()
-                .map(|p| SessionRouteHint {
-                    app_session_id: p.app_session_id.clone(),
-                    process_id: p.process_id.clone(),
-                    agent_session_id: p.meta.agent_session_id.clone(),
-                    prompt_in_flight: false,
-                })
-                .collect();
+            let (route, target) = self.event_target(process_id, session_id, &ev);
+            tool_target = target;
+            // Keep the captured owner for scoped tool frames too. Re-routing
+            // the nested frame after a switch could target a different turn.
+            ev = match (ev, &tool_target) {
+                (AcpEvent::WorkflowScoped { prompt_id, event }, Some(target)) => {
+                    if crate::workflow_followup::workflow_output_dropped(
+                        &target.app_sid,
+                        &prompt_id,
+                    ) {
+                        return;
+                    }
+                    *event
+                }
+                (other, _) => other,
+            };
             // A parked chat still owns the ACP process. Only a workflow start
             // (or an end for a turn already armed) may move that chat to
             // background. A synthetic cue must not. The live-slot check below
             // uses the same rule when focus changed before this event landed.
-            match resolve_turn_event_route(
-                process_id,
-                session_id,
-                live_hint.as_ref(),
-                &bg_hints,
-                &parked_hints,
-            ) {
+            match route {
                 TurnEventRoute::Background(bg_sid) => {
-                    self.handle_acp_event_on_background(app, &bg_sid, process_id, session_id, ev)
-                        .await;
+                    self.handle_acp_event_on_background(
+                        app,
+                        &bg_sid,
+                        process_id,
+                        session_id,
+                        ev,
+                        tool_target,
+                    )
+                    .await;
                     return;
                 }
                 TurnEventRoute::Drop => {
@@ -265,16 +370,17 @@ impl SessionManager {
         // The route snapshot above is advisory. Re-check the live slot before
         // applying the event so a concurrent focus/park transition cannot
         // deliver a late process event to the next chat occupying the slot.
-        let live_route_matches = self.inner.lock().as_ref().is_some_and(|s| {
-            s.process_id == process_id
-                && session_id.is_none_or(|sid| {
-                    // Once the wire event carries a session id, require an
-                    // exact owner match. Treating an unbound live hint as a
-                    // wildcard lets late events from a co-tenant land in the
-                    // newly focused session during connect/park races.
-                    s.meta.agent_session_id.as_deref() == Some(sid)
-                })
-        });
+        let live_route_matches = tool_target.is_some()
+            || self.inner.lock().as_ref().is_some_and(|s| {
+                s.process_id == process_id
+                    && session_id.is_none_or(|sid| {
+                        // Once the wire event carries a session id, require an
+                        // exact owner match. Treating an unbound live hint as a
+                        // wildcard lets late events from a co-tenant land in the
+                        // newly focused session during connect/park races.
+                        s.meta.agent_session_id.as_deref() == Some(sid)
+                    })
+            });
         if !live_route_matches {
             // The snapshot said Live, then focus moved. A parked follow-up
             // still has to be requeued; dropping it here lost the result.
@@ -650,47 +756,30 @@ impl SessionManager {
                 status,
                 raw,
             } => {
-                // Replay guard (P0): session/load floods tool_call history.
-                // UI journal is source of truth — do not re-emit, re-write journal,
-                // or mutate open_tool_ids during resume.
-                {
-                    let guard = self.inner.lock();
-                    if let Some(s) = guard.as_ref() {
-                        if Self::is_session_load_replay(s) {
-                            tracing::debug!(
-                                "acp tool_call dropped: no prompt in flight (replay) id={tool_call_id} status={status}"
-                            );
-                            return;
-                        }
-                    } else {
-                        return;
-                    }
-                }
-
-                // Project path for soft-attach gating (workspace media only).
-                let (app_sid, project_path) = {
-                    let guard = self.inner.lock();
-                    (
-                        guard.as_ref().map(|s| s.app_session_id.clone()),
-                        guard.as_ref().and_then(|s| s.project_path.clone()),
-                    )
+                // Resolve sparse tool notifications while the owner is locked.
+                // A later deferred finish may free the entire turn's cache.
+                let Some(ToolTurn { app_sid, turn_id }) = tool_target else {
+                    return;
                 };
-
-                // Tool identity for freeform-media gating: terminal / file /
-                // search tool output is arbitrary text — a curl scrape printing
-                // image URLs must not become an unrelated chat image card.
-                // Structured `rawOutput` media stays trusted unconditionally.
-                let (title_id, kind_id, name_id, _input_id) = resolve_tool_identity(
-                    &self.tool_identities,
-                    app_sid.as_deref().unwrap_or(""),
-                    &tool_call_id,
-                    &title,
-                    &kind,
-                );
-                let (kind_enr_id, title_enr_id) =
-                    enrich_tool_identity_from_raw(&raw, &title_id, &kind_id);
+                let Some((project_path, (title2, kind2, name2, input2))) = self.with_tool_turn_mut(
+                    &app_sid,
+                    process_id,
+                    session_id,
+                    turn_id.as_deref(),
+                    |s| {
+                        (
+                            s.project_path.clone(),
+                            s.observe_tool(&tool_call_id, &title, &kind, &raw),
+                        )
+                    },
+                ) else {
+                    return;
+                };
+                let (kind_enriched, title_enriched) =
+                    enrich_tool_identity_from_raw(&raw, &title2, &kind2);
+                // Terminal, file and search results can contain incidental media URLs.
                 let freeform_media_capable =
-                    tool_is_media_capable(&name_id, &kind_enr_id, &title_enr_id, &raw);
+                    tool_is_media_capable(&name2, &kind_enriched, &title_enriched, &raw);
 
                 // Structured (force-grant) vs freeform (soft: allowlist/project only).
                 // Soft avoids incidental tool reads of plugin logos under ~/.codex
@@ -721,31 +810,47 @@ impl SessionManager {
 
                 let prepared = completed_tool_media_attachment(
                     &raw,
-                    &name_id,
-                    &kind_enr_id,
-                    &title_enr_id,
+                    &name2,
+                    &kind_enriched,
+                    &title_enriched,
                     project_path.as_deref(),
                     &status,
                 );
 
-                if let Some(path) = prepared {
-                    // Local file (granted) or remote https media (ChatCut S3).
-                    let att = attachment_from_path(&path);
-                    let (app_sid, mid) = {
-                        let mut guard = self.inner.lock();
-                        if let Some(s) = guard.as_mut() {
-                            Self::touch_stream_progress_locked(s);
-                            if !s.stream_attachments.iter().any(|a| a.path == att.path) {
-                                s.stream_attachments.push(att.clone());
+                let attachment = prepared.as_deref().map(attachment_from_path);
+                let mut pending_emits = Vec::new();
+                let mut pending_persists = Vec::new();
+                // Media preparation can outlast a focus switch. Re-find this
+                // exact turn, even if it has moved into the background.
+                let Some((mid, empty_run, open_changed, already_terminal)) = self
+                    .with_tool_turn_mut(
+                        &app_sid,
+                        process_id,
+                        session_id,
+                        turn_id.as_deref(),
+                        |s| {
+                            if let Some(att) = &attachment {
+                                if !s.stream_attachments.iter().any(|a| a.path == att.path) {
+                                    s.stream_attachments.push(att.clone());
+                                }
                             }
-                            (
-                                s.app_session_id.clone(),
-                                s.streaming_message_id.clone().unwrap_or_default(),
-                            )
-                        } else {
-                            (String::new(), String::new())
-                        }
-                    };
+                            let mid = s.streaming_message_id.clone().unwrap_or_default();
+                            Self::touch_stream_progress_locked(s);
+                            let (open_changed, already_terminal) =
+                                Self::note_tool_status_on_session(s, &tool_call_id, &status, &raw);
+                            s.tools_this_turn = s.tools_this_turn.saturating_add(1);
+                            let finished = Self::try_finish_deferred_prompt_complete(
+                                s,
+                                Some(&mut pending_emits),
+                                Some(&mut pending_persists),
+                            );
+                            (mid, finished, open_changed, already_terminal)
+                        },
+                    )
+                else {
+                    return;
+                };
+                if let Some(att) = attachment {
                     // Keep event name for backward compat; used for image + video.
                     let _ = app.emit(
                         "session://generated_image",
@@ -760,63 +865,14 @@ impl SessionManager {
                     );
                 }
 
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                let (app_sid, project_path, empty_run, open_changed, already_terminal) = {
-                    let mut guard = self.inner.lock();
-                    if let Some(s) = guard.as_mut() {
-                        // Tool events count as progress so long tools never false-stall (I06).
-                        Self::touch_stream_progress_locked(s);
-                        let (open_changed, already_terminal) =
-                            Self::note_tool_status_on_session(s, &tool_call_id, &status, &raw);
-                        s.tools_this_turn = s.tools_this_turn.saturating_add(1);
-                        // Tools settled → apply deferred prompt_complete if any (#52).
-                        let finished = Self::try_finish_deferred_prompt_complete(
-                            s,
-                            Some(&mut pending_emits),
-                            Some(&mut pending_persists),
-                        );
-                        (
-                            s.app_session_id.clone(),
-                            s.project_path.clone(),
-                            finished,
-                            open_changed,
-                            already_terminal,
-                        )
-                    } else {
-                        (String::new(), None, None, false, false)
-                    }
-                };
                 Self::emit_stream_payloads(app, pending_emits);
                 Self::commit_session_persists(Some(app), pending_persists);
                 Self::emit_empty_run_if_any(app, empty_run.clone().flatten());
-                // Live ToolCall used to flatten away Some(None)=finished, so
-                // Ready never reached the UI and the composer stayed on Stop.
                 if empty_run.is_some() {
-                    Self::emit_state(app, &self.snapshot());
+                    self.emit_for_session(app, &app_sid);
+                    self.promote_background_ready_to_parked(&app_sid);
                 }
 
-                // Live tool activity for UI — recover identity when completed
-                // updates omit title/kind (sparse status-only payloads).
-                if !app_sid.is_empty() {
-                    remember_tool_identity(
-                        &self.tool_identities,
-                        &app_sid,
-                        &tool_call_id,
-                        &title,
-                        &kind,
-                        &raw,
-                    );
-                }
-                let (title2, kind2, name2, input2) = resolve_tool_identity(
-                    &self.tool_identities,
-                    &app_sid,
-                    &tool_call_id,
-                    &title,
-                    &kind,
-                );
-                let (kind_enriched, title_enriched) =
-                    enrich_tool_identity_from_raw(&raw, &title2, &kind2);
                 let kind_j = normalize_tool_kind_for_journal(&kind_enriched, &title_enriched);
                 let kind_j = if kind_j.is_empty() {
                     kind_enriched.clone()
@@ -946,31 +1002,9 @@ impl SessionManager {
                 }
             }
             AcpEvent::ToolOpenReleased { tool_call_id } => {
-                let mut pending_emits = Vec::new();
-                let mut pending_persists = Vec::new();
-                let empty_run = {
-                    let mut guard = self.inner.lock();
-                    if let Some(s) = guard.as_mut() {
-                        if Self::is_session_load_replay(s) {
-                            return;
-                        }
-                        Self::release_tool_open_on_session(s, &tool_call_id);
-                        // Progress without re-arming a false open tool.
-                        Self::touch_stream_progress_locked(s);
-                        Self::try_finish_deferred_prompt_complete(
-                            s,
-                            Some(&mut pending_emits),
-                            Some(&mut pending_persists),
-                        )
-                        .flatten()
-                    } else {
-                        None
-                    }
-                };
-                Self::emit_stream_payloads(app, pending_emits);
-                Self::commit_session_persists(Some(app), pending_persists);
-                Self::emit_empty_run_if_any(app, empty_run);
-                Self::emit_state(app, &self.snapshot());
+                if let Some(target) = tool_target {
+                    self.release_routed_tool(app, target, process_id, session_id, &tool_call_id);
+                }
             }
             AcpEvent::FleetUpdate { kind, body } => {
                 // Only legacy unstamped events reach this path. Allow a late
@@ -1142,9 +1176,7 @@ impl SessionManager {
                             let _ = s.fsm.crash(detail);
                         }
                         s.acp = None;
-                        s.open_tool_ids.clear();
-                        s.terminal_tool_ids.clear();
-                        s.open_tool_seen_at.clear();
+                        s.reset_turn_tools();
                         s.deferred_prompt_complete = None;
                         s.streaming_message_id = None;
                         s.active_turn_id = None;

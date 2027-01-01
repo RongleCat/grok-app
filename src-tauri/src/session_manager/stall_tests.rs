@@ -113,6 +113,7 @@ fn streaming_session(now: Instant, mut patch: impl FnMut(&mut LiveSession)) -> L
         open_tool_ids: HashSet::new(),
         open_tool_seen_at: HashMap::new(),
         terminal_tool_ids: HashSet::new(),
+        tool_identities: HashMap::new(),
         deferred_prompt_complete: None,
         tools_this_turn: 0,
         saw_model_output: false,
@@ -538,4 +539,218 @@ fn clearing_pending_ask_user_releases_busy_after_stream_markers_drop() {
         !SessionManager::live_session_is_busy(&s),
         "after stop-style clear, pending ask_user must not leave the session busy"
     );
+}
+
+#[test]
+fn closed_turns_release_tool_arguments_even_when_the_chat_stays_open() {
+    with_temp_app_home(|| {
+        let mgr = SessionManager::new();
+        let command = "文🦀".repeat(32 * 1024);
+        let raw = json!({"rawInput":{"command":command}});
+        assert_eq!(extract_tool_input(&raw).as_deref(), Some(command.as_str()));
+        let mut cached_bytes = 0;
+        for i in 0..96 {
+            let sid = format!("temporary-{i}");
+            let mut s = streaming_session(Instant::now(), |s| {
+                s.app_session_id = sid.clone();
+                s.meta.id = sid.clone();
+                s.tools_this_turn = 1;
+            });
+            s.observe_tool("c", "Run", "execute", &raw);
+            let (_, _, _, input) = s.observe_tool("c", "", "", &json!({"status":"completed"}));
+            let input = input.unwrap();
+            assert_eq!(input.chars().count(), TOOL_OUTPUT_MAX);
+            assert!(input.ends_with('…'));
+            s.prompt_in_flight = false;
+            s.deferred_prompt_complete = Some("end_turn".into());
+            assert!(
+                SessionManager::try_finish_deferred_prompt_complete(&mut s, None, None).is_some()
+            );
+            assert!(!s.accepts_tool_event("process-stall", Some("agent-1")));
+            cached_bytes += s
+                .tool_identities
+                .values()
+                .filter_map(|v| v.input.as_deref())
+                .map(str::len)
+                .sum::<usize>();
+            assert!(s.tool_identities.is_empty());
+            mgr.forget_deleted_session(&sid);
+        }
+        assert_eq!(cached_bytes, 0);
+    });
+}
+
+#[test]
+fn sparse_tool_completion_follows_focus_but_never_a_new_turn_or_agent() {
+    let mgr = SessionManager::new();
+    let first = streaming_session(Instant::now(), |s| {
+        s.observe_tool(
+            "shared-id",
+            "Write",
+            "edit",
+            &json!({"rawInput":{"path":"a.txt"}}),
+        );
+    });
+    *mgr.inner.lock() = Some(first);
+    let apply = |process, agent, turn| {
+        mgr.with_tool_turn_mut("stall-session", process, agent, Some(turn), |s| {
+            s.observe_tool("shared-id", "", "", &json!({"status":"completed"}))
+                .3
+        })
+    };
+    let first = mgr.inner.lock().take().unwrap();
+    mgr.background
+        .lock()
+        .insert(first.app_session_id.clone(), first);
+    *mgr.inner.lock() = Some(streaming_session(Instant::now(), |s| {
+        s.app_session_id = "second".into();
+        s.observe_tool(
+            "shared-id",
+            "Read",
+            "read",
+            &json!({"rawInput":{"path":"b.txt"}}),
+        );
+    }));
+    assert_eq!(
+        apply("process-stall", Some("agent-1"), "turn-1"),
+        Some(Some("a.txt".into()))
+    );
+    assert_eq!(
+        mgr.inner.lock().as_ref().unwrap().tool_identities["shared-id"]
+            .input
+            .as_deref(),
+        Some("b.txt")
+    );
+    let first = mgr.background.lock().remove("stall-session").unwrap();
+    *mgr.inner.lock() = Some(first);
+    assert_eq!(
+        apply("process-stall", None, "turn-1"),
+        Some(Some("a.txt".into()))
+    );
+    assert!(apply("another", Some("agent-1"), "turn-1").is_none());
+    assert!(apply("process-stall", Some("other-agent"), "turn-1").is_none());
+    assert!(apply("process-stall", Some("agent-1"), "turn-2").is_none());
+    let mut guard = mgr.inner.lock();
+    let s = guard.as_mut().unwrap();
+    s.reset_turn_tools();
+    assert!(s
+        .observe_tool("shared-id", "Read", "read", &json!({}))
+        .3
+        .is_none());
+}
+
+#[test]
+fn forced_turn_end_drops_open_tool_identities() {
+    with_temp_app_home(|| {
+        let mut s = streaming_session(Instant::now(), |_| {});
+        s.observe_tool(
+            "pending",
+            "Read",
+            "read",
+            &json!({"rawInput":{"path":"a.txt"}}),
+        );
+        s.open_tool_ids.insert("pending".into());
+        s.open_tool_seen_at.insert("pending".into(), Instant::now());
+        SessionManager::force_end_streaming_turn(&mut s, None, "user");
+        assert!(s.open_tool_ids.is_empty() && s.open_tool_seen_at.is_empty());
+        assert!(s.tool_identities.is_empty());
+    });
+}
+
+#[test]
+fn tool_release_targets_the_original_owner_across_both_focus_transitions() {
+    use crate::acp_client::AcpEvent;
+    let mgr = SessionManager::new();
+    let owner = streaming_session(Instant::now(), |s| {
+        s.open_tool_ids.insert("reused".into());
+    });
+    *mgr.inner.lock() = Some(owner);
+    let release = AcpEvent::ToolOpenReleased {
+        tool_call_id: "reused".into(),
+    };
+    let (route, target) = mgr.event_target("process-stall", Some("agent-1"), &release);
+    assert_eq!(route, TurnEventRoute::Live);
+    let target = target.unwrap();
+    let next = streaming_session(Instant::now(), |s| {
+        s.app_session_id = "new-focus".into();
+        s.meta.agent_session_id = Some("agent-2".into());
+        s.open_tool_ids.insert("reused".into());
+    });
+    let moved = mgr.inner.lock().replace(next).unwrap();
+    mgr.background
+        .lock()
+        .insert(moved.app_session_id.clone(), moved);
+    mgr.with_tool_turn_mut(
+        &target.app_sid,
+        "process-stall",
+        Some("agent-1"),
+        target.turn_id.as_deref(),
+        |s| {
+            SessionManager::release_tool_open_on_session(s, "reused");
+        },
+    )
+    .unwrap();
+    assert!(mgr.background.lock()["stall-session"]
+        .open_tool_ids
+        .is_empty());
+    assert!(mgr
+        .inner
+        .lock()
+        .take()
+        .unwrap()
+        .open_tool_ids
+        .contains("reused"));
+    let (route, target) = mgr.event_target("process-stall", Some("agent-1"), &release);
+    assert_eq!(route, TurnEventRoute::Background("stall-session".into()));
+    let target = target.unwrap();
+    assert!(mgr.promote_background_to_live("stall-session"));
+    let check = || {
+        mgr.with_tool_turn_mut(
+            &target.app_sid,
+            "process-stall",
+            Some("agent-1"),
+            target.turn_id.as_deref(),
+            |_| true,
+        )
+    };
+    assert_eq!(check(), Some(true));
+    mgr.inner.lock().as_mut().unwrap().active_turn_id = Some("turn-2".into());
+    assert_eq!(check(), None);
+}
+
+#[test]
+fn routing_cannot_see_the_temporary_gap_during_a_busy_handoff() {
+    use crate::acp_client::AcpEvent;
+    use std::sync::{mpsc, Barrier};
+    let mgr = Arc::new(SessionManager::new());
+    let live = streaming_session(Instant::now(), |_| {});
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let moving = mgr.focus_handoff.write();
+    let worker = {
+        let mgr = mgr.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            let ev = AcpEvent::ToolCall {
+                tool_call_id: "w".into(),
+                title: String::new(),
+                kind: String::new(),
+                status: "completed".into(),
+                raw: json!({"status": "completed"}),
+            };
+            barrier.wait();
+            let (route, target) = mgr.event_target("process-stall", Some("agent-1"), &ev);
+            tx.send((route, target.map(|t| t.app_sid))).unwrap();
+        })
+    };
+    barrier.wait();
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    mgr.background
+        .lock()
+        .insert(live.app_session_id.clone(), live);
+    drop(moving);
+    let (route, owner) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(route, TurnEventRoute::Background("stall-session".into()));
+    assert_eq!(owner.as_deref(), Some("stall-session"));
 }
