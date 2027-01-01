@@ -601,7 +601,7 @@ async fn execute_tool_inner(
             )?;
             // Connect + send on that session (becomes live host).
             let path = snap.project_path.clone();
-            mgr.connect(app.clone(), path, Some(meta.id.clone()), None, None)
+            mgr.connect_for_turn(app.clone(), path, meta.id.clone())
                 .await?;
             mgr.send_message(
                 app.clone(),
@@ -627,14 +627,8 @@ async fn execute_tool_inner(
         voice_tools::VoiceToolName::PromptAgent => {
             let args = voice_tools::parse_prompt_agent_args(args_json)?;
             if let Some(sid) = &args.session_id {
-                mgr.connect(
-                    app.clone(),
-                    snap.project_path.clone(),
-                    Some(sid.clone()),
-                    None,
-                    None,
-                )
-                .await?;
+                mgr.connect_for_turn(app.clone(), snap.project_path.clone(), sid.clone())
+                    .await?;
                 host.push_delegated(sid);
             }
             mgr.send_message(

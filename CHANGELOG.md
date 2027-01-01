@@ -38,6 +38,7 @@ See `docs/llm-wiki/release.md`.
 - Tool results stay with the right turn when a provider reuses a call ID.
 - Earlier replies no longer show a later edit to the same file.
 - Recovering a lost connection restores tool results and clears rejected edits from Review.
+- Sending to two chats at once no longer drops one request while connecting.
 
 **中文 · 修复**
 
@@ -54,6 +55,7 @@ See `docs/llm-wiki/release.md`.
 - 提供商重复使用工具编号时，各轮的执行结果不再相互覆盖。
 - 同一文件改过多次，旧回复里不会再显示后来那次修改。
 - 断线恢复后会补回工具执行结果，已拒绝的改动会从审查面板移除。
+- 同时向两个会话发送消息时，两个请求都会排队连接。
 
 ### Changed
 

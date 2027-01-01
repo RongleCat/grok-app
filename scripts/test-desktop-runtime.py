@@ -7,6 +7,7 @@ Default: Chat Completions soak with WebView2 sampling on Windows.
 project awaiting approval for its first edit (#1401).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -337,7 +338,7 @@ def inspect_transcript(profile, turn):
                    check=True, timeout=20)
 
 
-def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_profile=None):
+def session_client(child, app, sid):
     path = app / "session-api.json"
     deadline = time.monotonic() + 45
     while not path.is_file():
@@ -350,8 +351,8 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
         raise RuntimeError("Unexpected API owner or address")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def call(suffix="", data=None):
-        url = api["url"].rstrip("/") + "/v1/sessions/" + sid + suffix
+    def call(suffix="", data=None, session_id=sid):
+        url = api["url"].rstrip("/") + "/v1/sessions/" + session_id + suffix
         request = urllib.request.Request(url, data=json.dumps(data).encode() if data else None,
                                          headers={"Authorization": "Bearer " + api["token"],
                                                   "Content-Type": "application/json"})
@@ -372,6 +373,93 @@ def exercise(child, app, sid, project, model, turns, policy="accept_edits", insp
 
     time.sleep(25 if os.name == "nt" else 5)
     check_profile(app)
+    return call
+
+
+class ConcurrentModel:
+    """Use the same tool IDs and request keys in two overlapping sessions."""
+
+    def __init__(self, project, sid):
+        self.project = project
+        self.ids = {"A": sid, "B": str(uuid.uuid4())}
+        self.barrier = threading.Barrier(2, timeout=35)
+        self.steps = {}
+
+    def seed(self, app):
+        index = app / "sessions_index.json"
+        rows = json.loads(index.read_text(encoding="utf-8"))
+        rows.append(dict(rows[0], id=self.ids["B"], title="并发会话二"))
+        index.write_text(json.dumps(rows), encoding="utf-8")
+        folder = app / "sessions" / self.ids["B"]
+        folder.mkdir()
+        (folder / "messages.json").write_text("[]", encoding="utf-8")
+        for owner in self.ids:
+            (self.project / f"测试-{owner}.txt").write_text("ORIGINAL", encoding="utf-8")
+
+    def respond(self, request):
+        last = next((r for r in reversed(request["messages"]) if r["role"] == "user"), {})
+        matches = re.findall(r"Pair-([AB])-([0-9]+)-check", str(last.get("content")))
+        if not matches:
+            return [], "local test"
+        owner, n = matches[-1]
+        key = (owner, n)
+        step = self.steps.get(key, 0)
+        self.steps[key] = step + 1
+        self.barrier.wait()
+        if owner == "AB"[int(n) % 2]:
+            time.sleep(.06)
+        marker = f"SAVED-{owner}-{n}"
+        if step == 3:
+            read = request["messages"][-1]
+            if read["role"] != "tool" or marker not in str(read.get("content")):
+                raise RuntimeError("Concurrent readback differs")
+            return [], f"FINISHED-{owner}-{n}"
+        if step > 3:
+            raise RuntimeError("Unexpected concurrent inference")
+        args = {"path": str(self.project / f"测试-{owner}.txt")}
+        if step == 1:
+            args["contents"] = marker
+        return [(f"same_{n}_{step}", "Write" if step == 1 else "Read", args)], None
+
+    def exercise(self, child, app, count):
+        call = session_client(child, app, self.ids["A"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for n in range(1, count + 1):
+                starts = [pool.submit(call, "/turns", {
+                    "prompt": f"Pair-{owner}-{n}-check", "idempotencyKey": f"duplicate-{n}",
+                }, self.ids[owner]) for owner in ("AB" if n % 2 else "BA")]
+                if any(job.result()["status"] != "turn_started" for job in starts):
+                    raise RuntimeError(f"Concurrent pair {n} did not start")
+                deadline = time.monotonic() + 45
+                while True:
+                    check_alive(child)
+                    states = {o: call(session_id=sid) for o, sid in self.ids.items()}
+                    if all(state["status"] == "idle" and f"FINISHED-{o}-{n}" in
+                           str(state.get("lastAssistantMessage")) for o, state in states.items()):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Concurrent pair {n} did not finish")
+                    time.sleep(.2)
+                for owner in self.ids:
+                    target = self.project / f"测试-{owner}.txt"
+                    if target.read_text(encoding="utf-8").strip() != f"SAVED-{owner}-{n}":
+                        raise RuntimeError(f"Concurrent pair {n} disk mismatch")
+                if n % 25 == 0 or n == count:
+                    print(f"Concurrent pairs {n} / {count}", flush=True)
+        time.sleep(3)
+        for owner, sid in self.ids.items():
+            writes = completed_edits(app, sid)
+            if len(writes) != count or not all(f"测试-{owner}.txt" in row for row in writes):
+                raise RuntimeError("Missing or misplaced concurrent writes")
+            other = "A" if owner == "B" else "B"
+            if any(f"测试-{other}.txt" in r["content"] or f"FINISHED-{other}-" in r["content"]
+                   for r in journal_rows(app, sid)):
+                raise RuntimeError("Foreign message in concurrent session")
+            print(f"PASS session {owner}: {count} writes, no foreign rows", flush=True)
+
+
+def exercise(child, app, sid, project, model, turns, policy="accept_edits", inspect_profile=None):
+    call = session_client(child, app, sid)
     start = time.monotonic()
     missing = []
     for turn in range(1, turns + 1):
@@ -499,11 +587,14 @@ def run(args, root, policy):
     project.mkdir(parents=True)
     (project / "MEMORY.md").write_text("PROJECT", encoding="utf-8")
     (project / "__init__.py").write_text("BEFORE", encoding="utf-8")
-    model = RuntimeModel(project, relative=args.project_writes, stream=args.stream)
     sid = str(uuid.uuid4())
+    model = (ConcurrentModel(project, sid) if args.concurrent_pairs else
+             RuntimeModel(project, relative=args.project_writes, stream=args.stream))
     with (responses_relay(model) if args.project_writes else HARNESS["relay"](project, model)) as server:
         env = prepare(root, app, args.cli, sid, server.server_port,
                       project=project if args.project_writes else None, policy=policy)
+        if args.concurrent_pairs:
+            model.seed(app)
         if args.fixed_webview2:
             env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = str(Path(args.fixed_webview2[0]).resolve())
         if args.disable_gpu_compositing:
@@ -520,6 +611,9 @@ def run(args, root, policy):
         with subprocess.Popen([str(args.app)], cwd=root, env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as child:
             try:
+                if args.concurrent_pairs:
+                    model.exercise(child, app, args.concurrent_pairs)
+                    return
                 if os.name == "nt" and not args.project_writes:
                     script = shutil.copy(HERE / "Sample-GrokWebView2.ps1", root)
                     sampler = subprocess.Popen(["powershell.exe", "-NoProfile", "-File", script,
@@ -573,9 +667,14 @@ if __name__ == "__main__":
                         help="Check rendered replies in the isolated Windows test WebView with Node 22")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--turns", type=int, default=100)
+    mode.add_argument("--concurrent-pairs", type=int,
+                      help="Start two overlapping sessions per round, with matching request and tool IDs")
     mode.add_argument("--project-writes", action="store_true",
                       help="Exercise Responses project writes with approval granted and pending")
     args = parser.parse_args()
+    if args.concurrent_pairs is not None and (args.concurrent_pairs <= 0 or args.stream or
+            args.inspect_transcript or args.fixed_webview2 or args.disable_gpu_compositing):
+        parser.error("--concurrent-pairs requires a positive count and no soak options")
     if (args.fixed_webview2 or args.disable_gpu_compositing or args.inspect_transcript) and (os.name != "nt" or args.project_writes):
         parser.error("WebView2 options require a Windows soak with sampling")
     if args.fixed_webview2:

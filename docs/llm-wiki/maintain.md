@@ -309,6 +309,11 @@ Look for these when correlating freezes:
 
 ### Desktop runtime integration
 
+Use `--concurrent-pairs 160` in place of `--turns 350` to exercise two
+simultaneous chats in one project. A barrier forces the two model requests
+to overlap. Each pair shares an idempotency key and tool IDs across chats,
+then reads back both files and checks the journals for misplaced results.
+
 Close other copies of Grok App. Run `python3 scripts/test-desktop-runtime.py --app <desktop-executable> --cli <grok-executable> --turns 350` against a build with the UI embedded. Use a unified CLI with local provider support. The harness uses a fresh temporary home and loopback model, edits an existing file and creates a new one with a Unicode name. It verifies both CLI readbacks against disk and checks the session API, idempotency and journal. It terminates only the test instance and removes its temporary data. This measures completed turns. Check the visible transcript separately.
 
 Replace `--turns 350` with `--project-writes` to test the Responses protocol in two separate trusted projects. Both use relative filenames, shared session mode and workspace sandboxing in disposable homes. The first requires a successful edit and creation, then reuses both the write and read call IDs on another file in turn two. Each result must remain under its own prompt after reconciliation. The second must stop at the first Write approval with the original files intact and no completed edits. Neither test contacts a real inference provider.

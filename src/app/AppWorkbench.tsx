@@ -9848,13 +9848,12 @@ export function AppWorkbench() {
             title?: string;
           };
           createdId = meta.id;
-          const promptBody = buildBatchPromptBody(opts.prompt, {
-            projectName: proj.name,
-          });
+          const promptBody = buildBatchPromptBody(opts.prompt, { projectName: proj.name });
           const snap = await api.sessionConnect({
             projectPath: proj.path || undefined,
             sessionId: createdId,
             mode: "agent",
+            forTurn: true,
             sshAlias: proj.sshAlias ?? null,
           });
           if (

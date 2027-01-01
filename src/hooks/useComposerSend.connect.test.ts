@@ -124,6 +124,7 @@ describe("first composer send during connection", () => {
     vi.mocked(api.sessionSend).mockRejectedValueOnce(new Error("CONNECT_FAILED: no live agent process"));
     await act(async () => { expect(await send()).toBe(true); });
     expect(api.sessionSend).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.sessionConnect).mock.calls.map(([opts]) => opts?.forTurn)).toEqual([true, true]);
     for (const call of vi.mocked(api.sessionSend).mock.calls) {
       expect(call[2]).toBe("new-chat");
       expect(call[4]).toEqual({ modelId: "grok-4.7", enabled: true });

@@ -15,6 +15,37 @@ use crate::store::{self, ChatMessageStored, MessageAttachmentStored};
 
 use super::*;
 
+#[derive(Default)]
+struct TurnOptions {
+    fast_mode: Option<crate::acp_client::FastMode>,
+    accepted: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Before the journal commits, dropping the API request cancels the send.
+/// Afterwards the app owns it. A slow image description must not leave the
+/// turn stuck in Streaming or tell the caller to submit the same prompt again.
+async fn dispatch_until_accepted<F>(
+    send: F,
+    accepted: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let mut send = Box::pin(send);
+    tokio::select! {
+        biased;
+        result = &mut send => result,
+        Ok(()) = accepted => {
+            tokio::spawn(async move {
+                if send.await.is_err() {
+                    tracing::debug!("accepted turn ended before agent dispatch");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
 impl SessionManager {
     /// Validate *before* opening a turn or appending the user row. An alive
     /// process with no route (e.g. after rewind) needs the same single
@@ -62,6 +93,62 @@ impl SessionManager {
         session_id: Option<String>,
         fast_mode: Option<crate::acp_client::FastMode>,
     ) -> Result<SessionSnapshot, String> {
+        self.open_turn(
+            app,
+            text,
+            display_text,
+            attachments,
+            session_id,
+            TurnOptions {
+                fast_mode,
+                accepted: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_message(
+        self: &Arc<Self>,
+        app: AppHandle,
+        text: String,
+        session_id: String,
+    ) -> Result<(), String> {
+        let mgr = Arc::clone(self);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        dispatch_until_accepted(
+            async move {
+                mgr.open_turn(
+                    app,
+                    text,
+                    None,
+                    None,
+                    Some(session_id),
+                    TurnOptions {
+                        accepted: Some(tx),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(drop)
+            },
+            rx,
+        )
+        .await
+    }
+
+    async fn open_turn(
+        self: &Arc<Self>,
+        app: AppHandle,
+        text: String,
+        display_text: Option<String>,
+        attachments: Option<Vec<MessageAttachmentStored>>,
+        session_id: Option<String>,
+        options: TurnOptions,
+    ) -> Result<SessionSnapshot, String> {
+        let TurnOptions {
+            fast_mode,
+            accepted,
+        } = options;
         let app_sid = session_id
             .clone()
             .or_else(|| self.inner.lock().as_ref().map(|s| s.app_session_id.clone()))
@@ -303,6 +390,9 @@ impl SessionManager {
         // connect/send path until that preparation completed.
         drop(fast);
         drop(focus_guard);
+        if let Some(accepted) = accepted {
+            let _ = accepted.send(());
+        }
         // Host side-channels before main model (vision first, then X). Emit tool
         // chips immediately so the UI shows waiting state instead of freezing.
         // Copy is non-technical (no `grok -p` / command lines in chip detail).
@@ -1253,7 +1343,58 @@ fn prefix_goal_command(cmd: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{detach_current_goal_command, prefix_goal_command};
+    use super::{detach_current_goal_command, dispatch_until_accepted, prefix_goal_command};
+
+    #[tokio::test]
+    async fn accepted_send_outlives_the_api_waiter_while_preparation_is_pending() {
+        let (accept, receipt) = tokio::sync::oneshot::channel();
+        let (resume, pause) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let send = async move {
+            accept.send(()).unwrap();
+            pause.await.unwrap();
+            done.send(()).unwrap();
+            Ok(())
+        };
+        let budget = std::time::Duration::from_secs(2);
+        tokio::time::timeout(budget, dispatch_until_accepted(send, receipt))
+            .await
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+        tokio::time::timeout(budget, finished)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unaccepted_send_cancels_with_its_waiter_and_preserves_open_errors() {
+        let (accept, receipt) = tokio::sync::oneshot::channel();
+        let (resume, pause) = tokio::sync::oneshot::channel();
+        let send = async move {
+            pause.await.unwrap();
+            accept.send(()).unwrap();
+            Ok(())
+        };
+        assert!(tokio::time::timeout(
+            std::time::Duration::ZERO,
+            dispatch_until_accepted(send, receipt)
+        )
+        .await
+        .is_err());
+        assert!(resume.send(()).is_err());
+
+        let (accept, receipt) = tokio::sync::oneshot::channel();
+        let failed = async move {
+            drop(accept);
+            Err("journal write failed".to_owned())
+        };
+        assert_eq!(
+            dispatch_until_accepted(failed, receipt).await.unwrap_err(),
+            "journal write failed"
+        );
+    }
 
     fn place(current: &str, wrapped_body: &str) -> String {
         match detach_current_goal_command(current) {

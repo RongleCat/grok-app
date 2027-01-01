@@ -2137,15 +2137,6 @@ pub fn connect_attempt_still_current(current: u64, attempt_gen: u64) -> bool {
     current == attempt_gen
 }
 
-/// Invalidate `attempt_gen` only if it is still the latest connect.
-pub fn next_connect_epoch_on_timeout(current: u64, attempt_gen: u64) -> u64 {
-    if current == attempt_gen {
-        attempt_gen.wrapping_add(1)
-    } else {
-        current
-    }
-}
-
 /// Pure policy: should connect keep the live agent process instead of respawning?
 ///
 /// Terminal states never preserve — leftover busy flags after a failed turn

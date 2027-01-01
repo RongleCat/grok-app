@@ -1009,7 +1009,7 @@ pub async fn dispatch_turn(
         return enqueue_while_busy(app, &sid, &req.prompt);
     }
     let snapshot = match mgr
-        .connect(app.clone(), req.project_path, Some(sid.clone()), None, None)
+        .connect_for_turn(app.clone(), req.project_path, sid.clone())
         .await
     {
         Ok(snapshot) => snapshot,
@@ -1024,13 +1024,7 @@ pub async fn dispatch_turn(
         return failure;
     }
     match mgr
-        .send_message(
-            app.clone(),
-            req.prompt.clone(),
-            None,
-            None,
-            Some(sid.clone()),
-        )
+        .dispatch_message(app.clone(), req.prompt.clone(), sid.clone())
         .await
     {
         // The journal takes the marker before this returns. Drop then finds an

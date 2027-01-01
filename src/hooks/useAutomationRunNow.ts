@@ -275,6 +275,7 @@ export function useAutomationRunNow(
         let snap;
         try {
           snap = await api.sessionConnect({
+            forTurn: true,
             projectPath: proj?.path || generalWorkspacePath || undefined,
             sessionId: sessionId ?? undefined,
             mode: "agent",

@@ -1,6 +1,7 @@
 //! Session connect / mock connect / event-routing helpers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,60 @@ fn emit_host_exit_heal(app: &AppHandle, session_id: &str) {
 }
 
 impl SessionManager {
+    /// Navigation requests supersede older navigation. Explicit sends to
+    /// named sessions share the lock, but never compete for the focus epoch.
+    fn reserve_connect(&self, for_turn: bool) -> Option<u64> {
+        (!for_turn).then(|| {
+            self.connect_epoch
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+        })
+    }
+
+    fn expire_connect(&self, epoch: Option<u64>) {
+        if let Some(ticket) = epoch {
+            let _ = self.connect_epoch.compare_exchange(
+                ticket,
+                ticket.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    async fn acquire_connect(
+        &self,
+        epoch: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let busy = || {
+            format!(
+                "{}: {}",
+                AgentErrorCode::ConnectFailed.as_str(),
+                connect_gave_up_reason(false)
+            )
+        };
+        let guard = tokio::time::timeout_at(deadline, self.connect_lock.clone().lock_owned())
+            .await
+            .map_err(|_| busy())?;
+        if epoch.is_some_and(|ticket| {
+            !connect_attempt_still_current(self.connect_epoch.load(Ordering::SeqCst), ticket)
+        }) {
+            return Err(busy());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn connect_for_turn(
+        self: &Arc<Self>,
+        app: AppHandle,
+        project_path: Option<String>,
+        session_id: String,
+    ) -> Result<SessionSnapshot, String> {
+        self.connect_request(app, project_path, Some(session_id), None, None, true)
+            .await
+    }
+
     pub async fn connect(
         self: &Arc<Self>,
         app: AppHandle,
@@ -65,60 +120,60 @@ impl SessionManager {
         mock_mode: Option<String>,
         ssh_alias: Option<String>,
     ) -> Result<SessionSnapshot, String> {
-        // Enqueue is logged before `connect_lock` so a stuck holder still
-        // leaves a trail. The 90s timer runs *inside* the sibling so dropping
-        // this JoinHandle (HTTP 15s) still reaps the lock.
-        tracing::info!(
-            target: "session",
-            session = ?app_session_id,
-            "connect enqueue"
-        );
+        self.connect_request(
+            app,
+            project_path,
+            app_session_id,
+            mock_mode,
+            ssh_alias,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_request(
+        self: &Arc<Self>,
+        app: AppHandle,
+        project_path: Option<String>,
+        app_session_id: Option<String>,
+        mock_mode: Option<String>,
+        ssh_alias: Option<String>,
+        for_turn: bool,
+    ) -> Result<SessionSnapshot, String> {
+        let epoch = self.reserve_connect(for_turn && app_session_id.is_some());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(CONNECT_WALL_CLOCK_SECS);
+        tracing::info!(target: "session", session = ?app_session_id, for_turn, "connect enqueue");
         crate::logging::sync_diag(&format!("connect enqueue session={:?}", app_session_id));
 
-        let my_gen = self
-            .connect_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            .wrapping_add(1);
-
+        // A cancelled HTTP waiter leaves the queue immediately. Before taking
+        // the lock it owns no slot and must never reap another request's child.
+        let guard = self.acquire_connect(epoch, deadline).await?;
         let mgr = Arc::clone(self);
-        let app_task = app.clone();
-        let sid = app_session_id.clone();
-        // Wall-clock lives *inside* the sibling. HTTP 15s may drop this JoinHandle
-        // (detach, not abort); recovery must not depend on the caller future.
+        // Once a handshake starts it must finish or clean up even if the HTTP
+        // caller has gone away. Keep the original deadline and the same guard
+        // through cleanup, so a newer handshake cannot lose its child.
         let join = tauri::async_runtime::spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(CONNECT_WALL_CLOCK_SECS), async {
-                let _connect_guard = mgr.connect_lock.lock().await;
-                let _holder =
-                    ConnectHolderGuard::enter(Arc::clone(&mgr), sid.clone(), "connect_inner");
-                if !connect_attempt_still_current(
-                    mgr.connect_epoch.load(std::sync::atomic::Ordering::SeqCst),
-                    my_gen,
-                ) {
-                    return Err(format!(
-                        "{}: {}",
-                        crate::error::AgentErrorCode::ConnectFailed.as_str(),
-                        connect_gave_up_reason(false)
-                    ));
-                }
-                mgr.connect_inner(
-                    app_task.clone(),
-                    project_path,
-                    sid.clone(),
-                    mock_mode,
-                    ssh_alias,
-                )
-                .await
-            })
-            .await
-            {
+            let _connect_guard = guard;
+            let _holder = ConnectHolderGuard::enter(
+                Arc::clone(&mgr),
+                app_session_id.clone(),
+                "connect_inner",
+            );
+            let handshake = mgr.connect_inner(
+                app.clone(),
+                project_path,
+                app_session_id.clone(),
+                mock_mode,
+                ssh_alias,
+            );
+            match tokio::time::timeout_at(deadline, handshake).await {
                 Ok(inner) => inner,
                 Err(_) => {
-                    mgr.reap_timed_out_connect(&app_task, sid.as_deref(), my_gen)
+                    mgr.reap_timed_out_connect(&app, app_session_id.as_deref(), epoch)
                         .await
                 }
             }
         });
-
         match join.await {
             Ok(inner) => inner,
             Err(join_err) => {
@@ -128,20 +183,13 @@ impl SessionManager {
         }
     }
 
-    /// Epoch bump + fail stale handshake + reap pending children.
-    /// Runs on the connect sibling so a dropped HTTP waiter cannot cancel it.
-    pub(super) async fn reap_timed_out_connect(
+    async fn reap_timed_out_connect(
         self: &Arc<Self>,
         app: &AppHandle,
         app_session_id: Option<&str>,
-        my_gen: u64,
+        epoch: Option<u64>,
     ) -> Result<SessionSnapshot, String> {
-        let current = self.connect_epoch.load(std::sync::atomic::Ordering::SeqCst);
-        let next = next_connect_epoch_on_timeout(current, my_gen);
-        if next != current {
-            self.connect_epoch
-                .store(next, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.expire_connect(epoch);
         tracing::warn!(
             target: "session",
             session = ?app_session_id,
@@ -2531,12 +2579,49 @@ mod connect_preserve_tests {
 
     #[test]
     fn timed_out_connect_invalidates_only_its_own_generation() {
-        assert!(connect_attempt_still_current(7, 7));
-        assert!(!connect_attempt_still_current(8, 7));
-        // Latest attempt timed out → bump so a waiter cannot start handshake.
-        assert_eq!(next_connect_epoch_on_timeout(7, 7), 8);
-        // A newer connect already owns the epoch → leave it.
-        assert_eq!(next_connect_epoch_on_timeout(9, 7), 9);
+        let mgr = SessionManager::new();
+        let older = mgr.reserve_connect(false);
+        let newer = mgr.reserve_connect(false);
+        mgr.expire_connect(older);
+        mgr.expire_connect(mgr.reserve_connect(true));
+        assert_eq!(mgr.connect_epoch.load(Ordering::SeqCst), newer.unwrap());
+        mgr.expire_connect(newer);
+        assert_ne!(mgr.connect_epoch.load(Ordering::SeqCst), newer.unwrap());
+    }
+
+    #[tokio::test]
+    async fn two_explicit_sends_survive_navigation_while_only_latest_focus_wins() {
+        let mgr = SessionManager::new();
+        let old_view = mgr.reserve_connect(false);
+        let send_a = mgr.reserve_connect(true);
+        let new_view = mgr.reserve_connect(false);
+        let send_b = mgr.reserve_connect(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(mgr.acquire_connect(old_view, deadline).await.is_err());
+        for ticket in [send_a, new_view, send_b] {
+            drop(
+                mgr.acquire_connect(ticket, deadline)
+                    .await
+                    .expect("still queued"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiter_timeout_does_not_displace_the_lock_owner_or_a_queued_focus() {
+        let mgr = SessionManager::new();
+        let guard = mgr.connect_lock.lock().await;
+        let focus = mgr.reserve_connect(false);
+        let now = tokio::time::Instant::now();
+        let blocked = mgr.acquire_connect(mgr.reserve_connect(true), now).await;
+        assert!(blocked.unwrap_err().contains("connect lock busy"));
+        assert!(mgr.connect_lock_busy());
+        drop(guard);
+        drop(
+            mgr.acquire_connect(focus, now + Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
     }
 
     #[test]

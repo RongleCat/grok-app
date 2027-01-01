@@ -33,12 +33,15 @@ export async function sessionConnect(opts?: {
   sessionId?: string;
   mode?: string;
   sshAlias?: string | null;
+  /** Explicit sends must not be superseded by another window's navigation. */
+  forTurn?: boolean;
 }): Promise<SessionSnapshot> {
   const payload = {
     projectPath: opts?.projectPath ?? null,
     sessionId: opts?.sessionId ?? null,
     mode: opts?.mode ?? null,
     sshAlias: opts?.sshAlias?.trim() || null,
+    ...(opts?.forTurn && opts.sessionId ? { forTurn: true } : {}),
   };
   if (isMirrorClient()) {
     return withDeadline(

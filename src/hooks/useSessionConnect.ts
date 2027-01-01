@@ -410,6 +410,7 @@ export function useSessionConnect(opts: {
           sessionId: sessionId ?? undefined,
           mode: h.mode,
           sshAlias: connectProject?.sshAlias ?? null,
+          forTurn: !!sessionId && h.sendInFlightBySessionRef.current.has(queueSessionKey(sessionId)),
         });
         h.setLiveHost(snap);
         h.liveHostRef.current = snap;

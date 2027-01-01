@@ -93,7 +93,7 @@ pub struct SessionManager {
     /// a newer prewarm has taken ownership of the slot.
     pub(super) prewarm_epoch: AtomicU64,
     /// Serialize connect / park / unpark so openSession prefetch cannot race first send.
-    pub(super) connect_lock: tokio::sync::Mutex<()>,
+    pub(super) connect_lock: Arc<tokio::sync::Mutex<()>>,
     /// Latest-wins generation for `session_connect`. A timed-out or superseded
     /// waiter must not enter `connect_inner` after it finally acquires the lock.
     pub(super) connect_epoch: AtomicU64,
@@ -135,7 +135,7 @@ impl SessionManager {
             parked: Mutex::new(HashMap::new()),
             prewarm: Mutex::new(PrewarmState::None),
             prewarm_epoch: AtomicU64::new(0),
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             connect_epoch: AtomicU64::new(0),
             pending_children: Mutex::new(Vec::new()),
             connect_holder: Mutex::new(None),

@@ -1,6 +1,7 @@
 """Offline checks for the desktop runtime sampler and project writes."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -25,6 +26,25 @@ class ProjectWritesTest(unittest.TestCase):
         self.model = runtime["RuntimeModel"](self.project, relative=True)
         runtime["prepare"](self.root, self.app, self.root / "cli", "sid", 12345,
                            project=self.project, policy="ask")
+
+    def test_concurrent_sessions_share_ids_but_require_distinct_readbacks(self):
+        model = runtime["ConcurrentModel"](self.project, "sid")
+        model.seed(self.app)
+        self.assertNotEqual(model.ids["A"], model.ids["B"])
+        requests = [{"messages": [{"role": "user", "content": f"Pair-{owner}-1-check"}]}
+                    for owner in "AB"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for kind in ("Read", "Write", "Read"):
+                left, right = [actions[0] for actions, _ in pool.map(model.respond, requests)]
+                self.assertEqual(left[:2], right[:2])
+                self.assertEqual(left[1], kind)
+                self.assertNotEqual(left[2]["path"], right[2]["path"])
+            for request in requests:
+                request["messages"].append({"role": "tool", "content": "SAVED-A-1"})
+            good, wrong = [pool.submit(model.respond, request) for request in requests]
+            self.assertEqual(good.result()[1], "FINISHED-A-1")
+            with self.assertRaisesRegex(RuntimeError, "readback"):
+                wrong.result()
 
     def test_streamed_replies_are_complete_and_ordered(self):
         model = runtime["RuntimeModel"](self.project, stream=True)

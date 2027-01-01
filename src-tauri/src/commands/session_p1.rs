@@ -38,8 +38,9 @@ pub async fn session_connect(
     session_id: Option<String>,
     mode: Option<String>,
     ssh_alias: Option<String>,
+    for_turn: Option<bool>,
 ) -> Result<SessionSnapshot, String> {
-    mgr.connect(app, project_path, session_id, mode, ssh_alias)
+    mgr.connect_request(app, project_path, session_id, mode, ssh_alias, for_turn.unwrap_or(false))
         .await
 }
 

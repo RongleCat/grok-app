@@ -492,13 +492,7 @@ async fn run_one(
 
     let project_path = proj.map(|p| p.path.clone());
     let snap = mgr
-        .connect(
-            app.clone(),
-            project_path,
-            Some(session_id.clone()),
-            None,
-            None,
-        )
+        .connect_for_turn(app.clone(), project_path, session_id.clone())
         .await
         .map_err(|e| {
             // Drop an empty shell; never delete the chat this task reused.
