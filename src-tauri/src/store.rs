@@ -1057,31 +1057,62 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
     }
 }
 
+/// A failed read during a transaction must never make a partial update
+/// replace an existing journal or index with an empty collection.
+fn read_for_update<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "invalid store data at line {}, column {}",
+                err.line(),
+                err.column()
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(T::default())
+        }
+        Err(err) => Err(format!("read store: {err}")),
+    }
+}
+
 /// Last quarantined store path (corrupt JSON recovered). Taken once by the UI.
 static LAST_STORE_QUARANTINE: Mutex<Option<String>> = Mutex::new(None);
 
-/// Read JSON; if the file exists but is corrupt, quarantine it and return default.
+/// A reader may have opened an older inode before a writer atomically
+/// replaced the file. Never move the replacement out of the way.
+fn quarantine_if_unchanged(path: &Path, failed: &[u8]) -> Result<Option<PathBuf>, String> {
+    crate::store_lock::with_exclusive_lock(path, || {
+        if fs::read(path).map_err(|e| e.to_string())? != failed {
+            return Ok(None);
+        }
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let backup = path.with_extension(format!("corrupt-{stamp}-{}.json", Uuid::new_v4()));
+        fs::rename(path, &backup).map_err(|e| e.to_string())?;
+        Ok(Some(backup))
+    })
+}
+
+/// Read JSON, quarantining malformed data only if still current.
 pub(crate) fn read_json_recover<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
-    match fs::read_to_string(path) {
-        Ok(s) if s.trim().is_empty() => T::default(),
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(
-                    "corrupt store file {} ({e}); quarantining and starting empty",
-                    path.display()
-                );
-                let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-                let bak = path.with_extension(format!("corrupt-{stamp}.json"));
-                let _ = fs::rename(path, &bak);
-                if let Ok(mut g) = LAST_STORE_QUARANTINE.lock() {
-                    *g = Some(bak.display().to_string());
-                }
-                T::default()
-            }
-        },
-        Err(_) => T::default(),
+    // Empty and non-UTF-8 files are also corrupt. Preserve their exact bytes
+    // and surface the backup to the UI, so the next transaction can proceed.
+    let Ok(bytes) = fs::read(path) else {
+        return T::default();
+    };
+    if let Ok(value) = serde_json::from_slice(&bytes) {
+        return value;
     }
+    match quarantine_if_unchanged(path, &bytes) {
+        Ok(None) => return read_json(path),
+        Ok(Some(backup)) => {
+            tracing::error!("quarantined invalid store file {}", path.display());
+            if let Ok(mut g) = LAST_STORE_QUARANTINE.lock() {
+                *g = Some(backup.display().to_string());
+            }
+        }
+        Err(e) => tracing::warn!("could not quarantine invalid store file: {e}"),
+    }
+    T::default()
 }
 
 /// Pop the most recent store quarantine path (if any) for a one-shot UI notice.
@@ -1953,12 +1984,9 @@ pub fn set_project_sandbox_profile(id: &str, profile: Option<String>) -> Result<
 /// A new pin stays where `set_session_pinned` left it, after older pins.
 /// Unpinned chats are newest `updated_at` first. Pin does not use `updated_at`.
 pub fn sort_sessions_by_pin_then_updated(list: &mut [SessionMeta]) {
-    let pinned: Vec<SessionMeta> = list.iter().filter(|s| s.pinned).cloned().collect();
-    let mut unpinned: Vec<SessionMeta> = list.iter().filter(|s| !s.pinned).cloned().collect();
-    unpinned.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-    let mut ordered = pinned;
-    ordered.extend(unpinned);
-    list.clone_from_slice(&ordered);
+    // Stable sort keeps all pins (and ties) in file order, without cloning
+    // every title, history binding, model and project path twice per read.
+    list.sort_by_key(|s| (!s.pinned).then_some(std::cmp::Reverse(s.updated_at)));
 }
 
 pub fn load_sessions_index() -> Vec<SessionMeta> {
@@ -1969,6 +1997,7 @@ pub fn load_sessions_index() -> Vec<SessionMeta> {
     list
 }
 
+#[cfg(test)]
 pub fn save_sessions_index(list: &[SessionMeta]) -> Result<(), String> {
     write_json(&sessions_index_file(), &list)
 }
@@ -1987,18 +2016,18 @@ pub fn update_sessions_index<R>(
     let _ = ensure_app_dirs();
     let path = sessions_index_file();
     crate::store_lock::with_exclusive_lock(&path, || {
-        let mut list: Vec<SessionMeta> = read_json_recover(&path);
+        let mut list: Vec<SessionMeta> = read_for_update(&path)?;
         sort_sessions_by_pin_then_updated(&mut list);
         let before = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
         let result = mutate(&mut list)?;
         sort_sessions_by_pin_then_updated(&mut list);
-        let serialized = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
         // Avoid rewriting the index for no-op migrations (load_projects calls
         // the legacy rehome check on every read), while still keeping the
         // comparison inside the transaction boundary.
         let after = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
         if before != after {
-            crate::store_lock::write_bytes_replace(&path, serialized.as_bytes())?;
+            let serialized = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
+            crate::store_lock::write_bytes_replace(&path, &serialized)?;
         }
         Ok(result)
     })
@@ -2137,12 +2166,7 @@ fn clear_agent_session_id(list: &mut [SessionMeta], id: &str) -> bool {
 /// `session/load` restores process-level model/effort from the old CLI journal,
 /// overriding new `--model` / `--reasoning-effort` spawn flags.
 pub fn clear_session_agent_session_id(id: &str) -> Result<bool, String> {
-    let mut list = load_sessions_index();
-    let changed = clear_agent_session_id(&mut list, id);
-    if changed {
-        save_sessions_index(&list)?;
-    }
-    Ok(changed)
+    update_sessions_index(|list| Ok(clear_agent_session_id(list, id)))
 }
 
 pub fn delete_session(id: &str) -> Result<(), String> {
@@ -2589,61 +2613,71 @@ fn merge_message_snapshots(
 ) -> Vec<ChatMessageStored> {
     use std::collections::{HashMap, HashSet};
 
-    let mut merged = existing.to_vec();
-    let mut positions: HashMap<String, usize> = merged
+    if incoming.is_empty() {
+        return existing.to_vec();
+    }
+    if existing.is_empty() {
+        let mut ids = HashSet::with_capacity(incoming.len());
+        if incoming.iter().all(|row| ids.insert(&row.id)) {
+            return incoming.to_vec();
+        }
+    }
+
+    // Keep stable indices while inserting runs, then copy each final body
+    // just once. The previous implementation shifted all later indices and
+    // scanned for a successor on every insertion, even on an empty import.
+    let mut rows: Vec<_> = existing.iter().collect();
+    let mut positions: HashMap<&str, usize> = existing
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.id.clone(), i))
+        .map(|(index, row)| (row.id.as_str(), index))
         .collect();
-
-    // Apply updates to rows that were already present.  A stale full snapshot
-    // must not roll a newer stream row back to an older body.
-    for message in incoming {
-        if let Some(&index) = positions.get(&message.id) {
-            if message.created_at >= merged[index].created_at {
-                merged[index] = message.clone();
-            }
-        }
+    let mut next: Vec<Option<usize>> = (1..existing.len()).map(Some).collect();
+    if !existing.is_empty() {
+        next.push(None);
     }
-
-    let incoming_ids: HashSet<&str> = incoming.iter().map(|m| m.id.as_str()).collect();
-    for (incoming_index, message) in incoming.iter().enumerate() {
-        if positions.contains_key(&message.id) {
+    let mut head = (!existing.is_empty()).then_some(0);
+    // Only the first incoming row may not have a predecessor. A new prefix
+    // belongs immediately before the first known row or at the very end.
+    let mut previous = incoming
+        .iter()
+        .find_map(|row| positions.get(row.id.as_str()).copied())
+        .unwrap_or(existing.len())
+        .checked_sub(1);
+    // Legacy snapshots only collapsed duplicate disk rows if the incoming
+    // snapshot also repeated an ID. Preserve their displayed order.
+    let dedup_existing = positions.len() < existing.len() && {
+        let mut ids = HashSet::new();
+        incoming.iter().any(|row| !ids.insert(&row.id))
+    };
+    for row in incoming {
+        if let Some(&index) = positions.get(row.id.as_str()) {
+            // A duplicate new ID keeps its first position and body.
+            if index < existing.len() && row.created_at >= rows[index].created_at {
+                rows[index] = row;
+            }
+            previous = Some(index);
             continue;
         }
-
-        // Prefer an existing/injected predecessor, otherwise insert before the
-        // next known incoming row.  This preserves the order of a reconcile
-        // snapshot while retaining concurrent rows not present in it.
-        let predecessor = incoming[..incoming_index]
-            .iter()
-            .rev()
-            .find_map(|candidate| positions.get(&candidate.id).copied());
-        let successor = incoming[incoming_index + 1..]
-            .iter()
-            .find_map(|candidate| positions.get(&candidate.id).copied());
-        let at = if let Some(index) = predecessor {
-            index + 1
-        } else if let Some(index) = successor {
-            index
-        } else {
-            merged.len()
+        let index = rows.len();
+        positions.insert(&row.id, index);
+        rows.push(row);
+        let after = match previous {
+            Some(prev) => next[prev].replace(index),
+            None => head.replace(index),
         };
-        merged.insert(at, message.clone());
-        // Insertion shifts positions at/after `at`.
-        for index in positions.values_mut() {
-            if *index >= at {
-                *index += 1;
-            }
-        }
-        positions.insert(message.id.clone(), at);
+        next.push(after);
+        previous = Some(index);
     }
 
-    // Silence an otherwise easy-to-miss accidental duplicate in malformed
-    // input without dropping the latest row from the normal path.
-    if incoming_ids.len() < incoming.len() {
-        let mut seen = HashSet::new();
-        merged.retain(|m| seen.insert(m.id.clone()));
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(rows.len());
+    while let Some(index) = head {
+        let row = rows[index];
+        if !dedup_existing || seen.insert(&row.id) {
+            merged.push(row.clone());
+        }
+        head = next[index];
     }
     merged
 }
@@ -2655,7 +2689,7 @@ fn merge_message_snapshots(
 pub fn save_messages(session_id: &str, messages: &[ChatMessageStored]) -> Result<(), String> {
     let path = session_dir(session_id).join("messages.json");
     crate::store_lock::with_exclusive_lock(&path, || {
-        let existing: Vec<ChatMessageStored> = read_json_recover(&path);
+        let existing: Vec<ChatMessageStored> = read_for_update(&path)?;
         let merged = merge_message_snapshots(&existing, messages);
         write_messages_locked(&path, &merged)
     })
@@ -2669,7 +2703,7 @@ pub fn update_messages(
 ) -> Result<u32, String> {
     let path = session_dir(session_id).join("messages.json");
     crate::store_lock::with_exclusive_lock(&path, || {
-        let mut messages = read_json_recover(&path);
+        let mut messages = read_for_update(&path)?;
         let changed = update(&mut messages);
         if changed > 0 {
             write_messages_locked(&path, &messages)?;
@@ -2689,14 +2723,15 @@ pub fn replace_messages(session_id: &str, messages: &[ChatMessageStored]) -> Res
 pub fn append_message(session_id: &str, msg: ChatMessageStored) -> Result<(), String> {
     let path = session_dir(session_id).join("messages.json");
     crate::store_lock::with_exclusive_lock(&path, || {
-        let mut msgs: Vec<ChatMessageStored> = read_json_recover(&path);
+        let mut msgs: Vec<ChatMessageStored> = read_for_update(&path)?;
         if let Some(slot) = msgs.iter_mut().find(|m| m.id == msg.id) {
             // `created_at` doubles as a lightweight per-row revision.  A
             // stale append from a delayed task must not roll back newer stream
             // text; equal timestamps are treated as an intentional update.
-            if msg.created_at >= slot.created_at {
-                *slot = msg;
+            if msg.created_at < slot.created_at {
+                return Ok(());
             }
+            *slot = msg;
         } else {
             msgs.push(msg);
         }
@@ -2759,7 +2794,7 @@ pub fn retruncate_child_journal_to_cut(
 ) -> Result<(usize, usize, bool), String> {
     let path = session_dir(session_id).join("messages.json");
     crate::store_lock::with_exclusive_lock(&path, || {
-        let msgs: Vec<ChatMessageStored> = read_json_recover(&path);
+        let msgs: Vec<ChatMessageStored> = read_for_update(&path)?;
         let before_len = msgs.len();
         let truncated = truncate_through_user_prompt(&msgs, through_user_prompt_index)?;
         let after_len = truncated.len();
@@ -3952,6 +3987,9 @@ mod tests {
 
     #[test]
     fn take_store_quarantine_is_one_shot() {
+        let _env = crate::paths::APP_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Seed the static as if a corrupt file was recovered.
         {
             let mut g = LAST_STORE_QUARANTINE.lock().unwrap();
@@ -5658,6 +5696,124 @@ mod tests {
 
         std::env::remove_var("GROK_APP_HOME");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn journal_merge_preserves_unrelated_rows_prefixes_and_revisions() {
+        let row = |id| stored_msg(id, "assistant", id, None);
+        let mut disk = vec![row("old"), row("a"), row("live"), row("b"), row("tail")];
+        let incoming = vec![
+            row("first"),
+            row("second"),
+            row("a"),
+            row("middle1"),
+            row("middle2"),
+            row("b"),
+            row("end"),
+        ];
+        disk[1].created_at = incoming[2].created_at + chrono::Duration::seconds(1);
+        disk[1].content = "newer stream".into();
+        disk[3].created_at = incoming[5].created_at;
+        disk[3].content = "old revision".into();
+        let merged = merge_message_snapshots(&disk, &incoming);
+        let ids: Vec<_> = merged.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["old", "first", "second", "a", "middle1", "middle2", "live", "b", "end", "tail"]
+        );
+        assert_eq!(merged[3].content, "newer stream");
+        assert_eq!(merged[7].content, "b");
+
+        let repeated = [row("new"), row("other"), row("new"), row("last")];
+        let merged = merge_message_snapshots(&[], &repeated);
+        assert_eq!(
+            merged.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["new", "last", "other"]
+        );
+    }
+
+    #[test]
+    fn failed_reads_cannot_replace_an_existing_journal_or_sessions_index() {
+        with_temp_app_home("bad-journal", |_| {
+            let id = create_session(None, None, false).unwrap().id;
+            let path = session_dir(&id).join("messages.json");
+            let row = stored_msg("new", "user", "test", None);
+            for bad in [&b"[{"[..], &[0xff, 0xfe][..], &b""[..]] {
+                fs::write(&path, bad).unwrap();
+                assert!(append_message(&id, row.clone()).is_err());
+                assert!(save_messages(&id, std::slice::from_ref(&row)).is_err());
+                assert!(update_messages(&id, |_| panic!("should not run")).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bad);
+            }
+            let index = sessions_index_file();
+            fs::write(&index, b"[{").unwrap();
+            assert!(update_sessions_index::<()>(|_| panic!("should not mutate")).is_err());
+            assert_eq!(fs::read(&index).unwrap(), b"[{");
+        });
+    }
+
+    #[test]
+    fn corrupt_index_is_recoverable_without_discarding_the_original_bytes() {
+        with_temp_app_home("recover-invalid-index", |_| {
+            let index = sessions_index_file();
+            for bad in [&b""[..], &b"  \n"[..], &[0xff, 0xfe][..], &b"["[..]] {
+                fs::write(&index, bad).unwrap();
+                assert!(clear_session_agent_session_id("missing").is_err());
+                assert_eq!(fs::read(&index).unwrap(), bad);
+                assert!(load_sessions_index().is_empty());
+                let backup = take_store_quarantine().expect("missing recovery notice");
+                assert_eq!(fs::read(backup).unwrap(), bad);
+                assert!(!index.exists());
+                let created = create_session(None, None, false).unwrap();
+                assert_eq!(load_sessions_index()[0].id, created.id);
+            }
+        });
+    }
+
+    #[test]
+    fn stale_read_does_not_quarantine_a_repaired_store() {
+        with_temp_app_home("quarantine", |root| {
+            let path = root.join("bad.json");
+            fs::write(&path, b"[]").unwrap();
+            assert!(quarantine_if_unchanged(&path, b"[").unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), b"[]");
+            fs::write(&path, b"[").unwrap();
+            let first = quarantine_if_unchanged(&path, b"[").unwrap().unwrap();
+            fs::write(&path, b"{").unwrap();
+            let second = quarantine_if_unchanged(&path, b"{").unwrap().unwrap();
+            assert_eq!(fs::read(first).unwrap(), b"[");
+            assert_eq!(fs::read(second).unwrap(), b"{");
+        });
+    }
+
+    #[test]
+    fn overlapping_journal_writers_keep_every_message_once() {
+        with_temp_app_home("parallel-journals", |_| {
+            let id = create_session(None, None, false).unwrap().id;
+            let barrier = std::sync::Barrier::new(6);
+            thread::scope(|scope| {
+                for worker in 0..6 {
+                    let id = &id;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for i in 0..12 {
+                            let key = format!("w{worker}-{i}");
+                            append_message(id, stored_msg(&key, "tool", &key, None)).unwrap();
+                        }
+                    });
+                }
+            });
+            let rows = load_messages(&id);
+            assert_eq!(rows.len(), 72);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| &row.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                72
+            );
+        });
     }
 
     #[test]

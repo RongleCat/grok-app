@@ -4,23 +4,61 @@
 //! We take an exclusive lock around read-modify-write of index files so the
 //! index is not half-written, and use temp+rename for atomic replace.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
+use parking_lot::{Condvar, Mutex};
+use same_file::Handle;
 
-/// How long to wait for a lock before failing with a clear error.
+/// How long to wait for a different process before failing with a clear error.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 const LOCK_POLL: Duration = Duration::from_millis(40);
 
-/// `fs2` locks coordinate separate processes, but some platforms treat a
-/// second descriptor in the same process as re-entrant.  Keep an in-process
-/// guard as well so two threads can never interleave a read-modify-write
-/// transaction (the common path for stream/journal updates).
-static PROCESS_STORE_LOCK: Mutex<()> = Mutex::new(());
+/// Serialize writers of the same sidecar even on platforms where the OS
+/// lock is reentrant within a process. Key by the open file, so aliases
+/// collide too. The registry never holds a guard across I/O or user code.
+type Queues = HashMap<Arc<Handle>, VecDeque<thread::ThreadId>>;
+static ACTIVE: LazyLock<Mutex<Queues>> = LazyLock::new(Mutex::default);
+static RELEASED: Condvar = Condvar::new();
+
+struct LocalLock(Arc<Handle>);
+
+impl LocalLock {
+    fn acquire(handle: Handle) -> Option<Self> {
+        let handle = Arc::new(handle);
+        let me = thread::current().id();
+        let mut active = ACTIVE.lock();
+        let queue = active.entry(Arc::clone(&handle)).or_default();
+        if queue.front() == Some(&me) {
+            return None; // re-entering our own transaction would deadlock
+        }
+        // A final reply can be queued behind many tools. Preserve FIFO and
+        // start the cross-process timeout only once this writer has its turn.
+        queue.push_back(me);
+        while active[&handle].front() != Some(&me) {
+            RELEASED.wait(&mut active);
+        }
+        Some(Self(handle))
+    }
+}
+
+impl Drop for LocalLock {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock();
+        let queue = active.get_mut(&self.0).unwrap();
+        queue.pop_front();
+        if queue.is_empty() {
+            active.remove(&self.0);
+        } else {
+            RELEASED.notify_all();
+        }
+    }
+}
 
 /// Sidecar lock path for `foo.json` → `foo.json.lock`.
 pub fn lock_path_for(target: &Path) -> PathBuf {
@@ -31,25 +69,22 @@ pub fn lock_path_for(target: &Path) -> PathBuf {
 
 /// Holds an exclusive lock until dropped.
 pub struct ExclusiveLock {
-    // The guard must live for the full file-lock lifetime.  A single process
-    // mutex is intentionally conservative: store transactions are short and
-    // correctness matters more than parallel JSON writes.
-    _process_guard: MutexGuard<'static, ()>,
-    _file: File,
+    local: LocalLock,
 }
 
 impl Drop for ExclusiveLock {
     fn drop(&mut self) {
-        // Best-effort unlock; File drop also releases the lock on most OSes.
-        let _ = self._file.unlock();
+        // Release the interprocess lock first, then wake local waiters.
+        let _ = self.local.0.as_file().unlock();
     }
 }
 
 /// Acquire exclusive lock for `target` (creates `target.lock`).
 pub fn lock_exclusive(target: &Path) -> Result<ExclusiveLock, String> {
-    let process_guard = PROCESS_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lock_with_timeout(target, LOCK_WAIT)
+}
+
+fn lock_with_timeout(target: &Path, wait: Duration) -> Result<ExclusiveLock, String> {
     let path = lock_path_for(target);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("lock dir: {e}"))?;
@@ -62,24 +97,23 @@ pub fn lock_exclusive(target: &Path) -> Result<ExclusiveLock, String> {
         .open(&path)
         .map_err(|e| format!("open lock {}: {e}", path.display()))?;
 
-    let deadline = Instant::now() + LOCK_WAIT;
+    let busy = || {
+        format!(
+            "LOCK_BUSY: could not lock {} within {}ms",
+            path.display(),
+            wait.as_millis()
+        )
+    };
+    let handle = Handle::from_file(file).map_err(|e| format!("identify lock: {e}"))?;
+    let local =
+        LocalLock::acquire(handle).ok_or_else(|| format!("{} (recursive write)", busy()))?;
+    let deadline = Instant::now() + wait;
     loop {
-        match file.try_lock_exclusive() {
-            Ok(()) => {
-                return Ok(ExclusiveLock {
-                    _process_guard: process_guard,
-                    _file: file,
-                });
-            }
-            Err(_) if Instant::now() < deadline => {
-                thread::sleep(LOCK_POLL);
-            }
-            Err(e) => {
-                return Err(format!(
-                    "LOCK_BUSY: could not lock {} within {}ms ({e})",
-                    path.display(),
-                    LOCK_WAIT.as_millis()
-                ));
+        match local.0.as_file().try_lock_exclusive() {
+            Ok(()) => return Ok(ExclusiveLock { local }),
+            Err(e) if Instant::now() >= deadline => return Err(format!("{} ({e})", busy())),
+            Err(_) => {
+                thread::sleep(LOCK_POLL.min(deadline.saturating_duration_since(Instant::now())))
             }
         }
     }
@@ -156,6 +190,91 @@ mod tests {
         let s = fs::read_to_string(&path).unwrap();
         assert!(s.contains("ok"));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn unrelated_journals_do_not_share_a_wait_queue() {
+        let a = tmp_file("session-a");
+        let b = tmp_file("session-b");
+        let first = lock_exclusive(&a).unwrap();
+        let path = b.clone();
+        thread::spawn(move || {
+            // No timing-dependent speed assertion. This must succeed while
+            // the first guard remains live, even with a zero wait budget.
+            let _other = lock_with_timeout(&path, Duration::ZERO).unwrap();
+            write_bytes_replace(&path, b"[]").unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(is_lock_busy(
+            &lock_with_timeout(&a, Duration::ZERO).err().unwrap()
+        ));
+        drop(first);
+        assert!(lock_with_timeout(&a, Duration::ZERO).is_ok());
+        assert_eq!(fs::read(&b).unwrap(), b"[]");
+        let _ = fs::remove_file(&b);
+        for path in [a, b] {
+            let _ = fs::remove_file(lock_path_for(&path));
+        }
+    }
+
+    #[test]
+    fn same_file_aliases_and_failed_os_attempts_release_the_local_slot() {
+        let path = tmp_file("alias");
+        let alias = tmp_file("same");
+        let lock_path = lock_path_for(&path);
+        let alias_path = lock_path_for(&alias);
+        let guard = lock_exclusive(&path).unwrap();
+        fs::hard_link(&lock_path, &alias_path).unwrap();
+        let alias_handle = Handle::from_path(&alias_path).unwrap();
+        assert!(ACTIVE.lock().contains_key(&alias_handle));
+        assert!(is_lock_busy(
+            &lock_with_timeout(&alias, Duration::ZERO).err().unwrap()
+        ));
+        drop(guard);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock_exclusive().unwrap();
+        assert!(is_lock_busy(
+            &lock_with_timeout(&path, Duration::ZERO).err().unwrap()
+        ));
+        assert!(!ACTIVE.lock().contains_key(&alias_handle));
+        drop(file);
+        assert!(lock_with_timeout(&alias, Duration::ZERO).is_ok());
+        drop(alias_handle);
+        let _ = fs::remove_file(lock_path);
+        let _ = fs::remove_file(alias_path);
+    }
+
+    #[test]
+    fn local_queue_preserves_order_without_spending_the_os_timeout() {
+        let path = tmp_file("queued");
+        let held = lock_exclusive(&path).unwrap();
+        let key = Handle::from_path(lock_path_for(&path)).unwrap();
+        let order = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            for i in 0..4 {
+                let path = &path;
+                let order = &order;
+                scope.spawn(move || {
+                    let _guard = lock_with_timeout(path, Duration::ZERO).unwrap();
+                    order.lock().push(i);
+                });
+                let start = Instant::now();
+                while ACTIVE.lock()[&key].len() < i + 2 {
+                    assert!(start.elapsed() < LOCK_WAIT);
+                    thread::yield_now();
+                }
+            }
+            drop(held);
+        });
+        assert_eq!(*order.lock(), vec![0, 1, 2, 3]);
+        assert!(!ACTIVE.lock().contains_key(&key));
+        drop(key);
         let _ = fs::remove_file(lock_path_for(&path));
     }
 

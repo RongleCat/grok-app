@@ -83,6 +83,7 @@ arboard = "3"
 # jpeg/gif/webp: chat image thumb disk cache (image_thumb.rs)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 fs2 = "0.4"
+same-file = "1"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 scraper = "0.27"
