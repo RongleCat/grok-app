@@ -29,6 +29,9 @@ See `docs/llm-wiki/release.md`.
 - Background tasks keep their completion status when you switch chats.
 - Rejected edits no longer appear in the list of completed changes.
 - Switching chats while model settings are saving keeps your message in the original chat.
+- Reconnecting the send queue no longer leaves duplicate listeners active.
+- Workspaces check each folder's write permissions for the selected provider.
+- Windows releases old file drop targets when it rebuilds the main window.
 
 **中文 · 修复**
 
@@ -36,6 +39,9 @@ See `docs/llm-wiki/release.md`.
 - 切换会话后，已经完成的后台任务不会重新计时。
 - 已拒绝的文件修改不再列入已完成的变更。
 - 在保存模型设置时切换会话，待发消息会留在原会话里。
+- 发送队列重连时不再重复监听同一类消息。
+- 多目录工作区会按当前提供商逐一核对各目录的写入权限。
+- Windows 重建主窗口时会释放旧窗口的文件拖放资源。
 
 ## [0.2.54] - 2026-12-24
 
