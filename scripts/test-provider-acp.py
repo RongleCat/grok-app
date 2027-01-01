@@ -286,6 +286,15 @@ def check_pipe(app):
     with tempfile.TemporaryDirectory(prefix="grok hook ") as directory:
         root = Path(directory)
         env = isolated_env(root, root / "grok")
+        if sys.platform == "darwin":
+            # macOS uses a Python hook in production. Measure the first
+            # launch of the desktop binary apart from the open-stdin tests.
+            start = time.monotonic()
+            cold = subprocess.run([app, HOOK_FLAG], env=env, cwd=root, check=True,
+                                  input=b'{"toolName":"image_edit"}', stdout=subprocess.PIPE, timeout=10)
+            if json.loads(cold.stdout).get("decision") != "deny":
+                raise RuntimeError("Bad closed-pipe hook decision")
+            print(f"macOS closed-pipe desktop launch: {time.monotonic() - start:.3f}s")
         for data, deny in samples:
             with subprocess.Popen([app, HOOK_FLAG], env=env, cwd=root, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
